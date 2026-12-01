@@ -1,0 +1,18 @@
+{
+  "voice_dur": 77.051,
+  "final_dur": 77.04,
+  "video_dur": 77.04,
+  "audio_dur": 77.02,
+  "dur_diff": 0.0112,
+  "av_diff": 0.02,
+  "video_res": "1080x1920",
+  "video_fps": "25/1",
+  "video_codec": "h264",
+  "audio_codec": "aac",
+  "subtitles_count": 45,
+  "visuals_count": 16,
+  "bgm": "/Users/eason/dsh_cache/pipeline/render/bgm_soft.wav",
+  "contact_jpg": "/Users/eason/dsh_cache/pipeline/assemble/v3/contact.jpg",
+  "desktop_path": "/Users/eason/Desktop/保研成片_v3_视频号.mp4",
+  "final_size_mb": 51.45
+}

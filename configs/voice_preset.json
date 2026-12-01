@@ -1,0 +1,17 @@
+{
+  "说明": "v3 配音参数（按客户+制作方双反馈定版）：移除强制 calm 情绪，保留 v2 音色原生抑扬顿挫；基础语速 1.15（段落动态 1.12–1.17，节奏明快不拖沓）；段落气口 0.16s + 句内微停顿 <#0.12–0.15#>；TTS 文本强制规范化数字读法（985→九八五、211→二一一）。",
+  "model": "speech-2.8-hd",
+  "voice_id": "baoyan_xuejie_v2",
+  "speed": 1.15,
+  "vol": 1.0,
+  "pitch": 0,
+  "emotion": null,
+  "language_boost": "Chinese",
+  "audio_setting": {"sample_rate": 44100, "bitrate": 256000, "format": "wav", "channel": 1},
+  "tts_pronunciation_map": {
+    "985": "九八五",
+    "211": "二一一",
+    "C9": "C九"
+  },
+  "文案风格": "平实自然口语，用逗号/感叹号与 <#0.14#> 微停顿控制抑扬顿挫与快慢对比，整体节奏利落"
+}

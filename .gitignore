@@ -1,0 +1,40 @@
+# macOS / IDE
+.DS_Store
+._*
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv_*/
+venv/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+
+# Media binaries & large generated outputs (kept locally in ~/dsh_cache or out/)
+out/
+runs/
+work/
+rh_chunks/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.otf
+*.ttf
+*.zip

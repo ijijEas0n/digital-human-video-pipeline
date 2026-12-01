@@ -1,0 +1,495 @@
+{
+  "canvas": {
+    "w": 1080,
+    "h": 1920,
+    "fps": 25
+  },
+  "title": {
+    "line1": "双非保研北航的路径",
+    "line2": "早就和你想的不一样",
+    "tagline": "Baoyan / Planning / Major / Career"
+  },
+  "disclaimer": [
+    "本内容为个人经验分享 不构成录取承诺",
+    "具体政策以各院校官方通知为准",
+    "本视频部分采用AI技术"
+  ],
+  "audio": {
+    "voice": "/Users/eason/dsh_cache/pipeline/assemble/v3/voice.wav",
+    "bgm": "/Users/eason/dsh_cache/pipeline/render/bgm_soft.wav",
+    "bgm_gain_db": -29.0
+  },
+  "avatar": {
+    "video": "/Users/eason/dsh_cache/pipeline/assemble/v3/avatar_synced.mp4"
+  },
+  "subtitles": [
+    {
+      "start": 0.0,
+      "end": 1.43,
+      "text": "双非想保研进985",
+      "highlight": [
+        "985"
+      ]
+    },
+    {
+      "start": 1.43,
+      "end": 4.6,
+      "text": "很多时候卡住你的不是第一学历",
+      "highlight": [
+        "第一学历"
+      ]
+    },
+    {
+      "start": 4.6,
+      "end": 5.82,
+      "text": "而是信息差",
+      "highlight": [
+        "信息差"
+      ]
+    },
+    {
+      "start": 5.82,
+      "end": 8.51,
+      "text": "我是从双非机械保研到北航的",
+      "highlight": [
+        "双非",
+        "北航"
+      ]
+    },
+    {
+      "start": 8.51,
+      "end": 10.91,
+      "text": "读研期间又拿了五段大厂实习",
+      "highlight": [
+        "五段大厂实习"
+      ]
+    },
+    {
+      "start": 10.91,
+      "end": 11.98,
+      "text": "其实回头看",
+      "highlight": []
+    },
+    {
+      "start": 11.98,
+      "end": 14.0,
+      "text": "只要提前看懂下面这三件事",
+      "highlight": [
+        "这三件事"
+      ]
+    },
+    {
+      "start": 14.0,
+      "end": 15.86,
+      "text": "普通本科一样有机会",
+      "highlight": [
+        "普通本科"
+      ]
+    },
+    {
+      "start": 16.02,
+      "end": 16.94,
+      "text": "第一件事",
+      "highlight": []
+    },
+    {
+      "start": 16.94,
+      "end": 17.94,
+      "text": "选对学院",
+      "highlight": [
+        "选对学院"
+      ]
+    },
+    {
+      "start": 17.94,
+      "end": 18.75,
+      "text": "很多时候比你",
+      "highlight": []
+    },
+    {
+      "start": 18.75,
+      "end": 20.18,
+      "text": "在本专业死磕还要关键",
+      "highlight": []
+    },
+    {
+      "start": 20.18,
+      "end": 22.17,
+      "text": "很多人学机械就只报机械学院",
+      "highlight": []
+    },
+    {
+      "start": 22.17,
+      "end": 23.32,
+      "text": "其实不少工科名校",
+      "highlight": []
+    },
+    {
+      "start": 23.32,
+      "end": 24.9,
+      "text": "都是各院系独立招生的",
+      "highlight": [
+        "独立招生"
+      ]
+    },
+    {
+      "start": 24.9,
+      "end": 26.84,
+      "text": "像机械电子这类工科",
+      "highlight": []
+    },
+    {
+      "start": 26.84,
+      "end": 29.02,
+      "text": "在北航能投十个左右学院",
+      "highlight": [
+        "十个左右学院"
+      ]
+    },
+    {
+      "start": 29.02,
+      "end": 30.94,
+      "text": "有些冷门院系门槛低",
+      "highlight": [
+        "冷门院系"
+      ]
+    },
+    {
+      "start": 30.94,
+      "end": 32.498,
+      "text": "出路并不差",
+      "highlight": []
+    },
+    {
+      "start": 32.658,
+      "end": 33.52,
+      "text": "第二件事",
+      "highlight": []
+    },
+    {
+      "start": 33.52,
+      "end": 34.92,
+      "text": "大学时间有限",
+      "highlight": [
+        "时间有限"
+      ]
+    },
+    {
+      "start": 34.92,
+      "end": 37.7,
+      "text": "别把精力全耗在长周期的竞赛上",
+      "highlight": [
+        "竞赛"
+      ]
+    },
+    {
+      "start": 37.7,
+      "end": 40.0,
+      "text": "准备一场比赛动辄两三个月",
+      "highlight": []
+    },
+    {
+      "start": 40.0,
+      "end": 41.58,
+      "text": "但是保研复试时",
+      "highlight": []
+    },
+    {
+      "start": 41.58,
+      "end": 43.84,
+      "text": "导师更看重你的科研经历和论文",
+      "highlight": [
+        "科研经历",
+        "论文"
+      ]
+    },
+    {
+      "start": 43.84,
+      "end": 45.66,
+      "text": "在稳住绩点排名",
+      "highlight": [
+        "绩点排名"
+      ]
+    },
+    {
+      "start": 45.66,
+      "end": 47.04,
+      "text": "和英语六级的前提下",
+      "highlight": [
+        "英语六级"
+      ]
+    },
+    {
+      "start": 47.04,
+      "end": 49.18,
+      "text": "尽早进组出科研成果",
+      "highlight": [
+        "科研成果"
+      ]
+    },
+    {
+      "start": 49.18,
+      "end": 50.611,
+      "text": "性价比高很多",
+      "highlight": []
+    },
+    {
+      "start": 50.771,
+      "end": 51.58,
+      "text": "第三件事",
+      "highlight": []
+    },
+    {
+      "start": 51.58,
+      "end": 52.96,
+      "text": "选学校和专业时",
+      "highlight": []
+    },
+    {
+      "start": 52.96,
+      "end": 55.12,
+      "text": "把城市和地域资源排在前面",
+      "highlight": [
+        "城市",
+        "地域资源"
+      ]
+    },
+    {
+      "start": 55.12,
+      "end": 57.2,
+      "text": "我当年也拿过其他985的录取",
+      "highlight": []
+    },
+    {
+      "start": 57.2,
+      "end": 58.22,
+      "text": "还是选了北京",
+      "highlight": [
+        "北京"
+      ]
+    },
+    {
+      "start": 58.22,
+      "end": 59.54,
+      "text": "就是因为周边大厂",
+      "highlight": [
+        "大厂"
+      ]
+    },
+    {
+      "start": 59.54,
+      "end": 60.52,
+      "text": "和实习机会密集",
+      "highlight": [
+        "实习机会"
+      ]
+    },
+    {
+      "start": 60.52,
+      "end": 62.44,
+      "text": "我研究生能刷出五段实习",
+      "highlight": [
+        "五段实习"
+      ]
+    },
+    {
+      "start": 62.44,
+      "end": 64.56,
+      "text": "很大程度上就是学校离产业近",
+      "highlight": [
+        "离产业近"
+      ]
+    },
+    {
+      "start": 64.56,
+      "end": 65.969,
+      "text": "课余就能去面试",
+      "highlight": []
+    },
+    {
+      "start": 66.129,
+      "end": 68.42,
+      "text": "保研拼的从来不只是埋头苦学",
+      "highlight": []
+    },
+    {
+      "start": 68.42,
+      "end": 70.1,
+      "text": "更考验你提前看清规则",
+      "highlight": [
+        "看清规则"
+      ]
+    },
+    {
+      "start": 70.1,
+      "end": 71.22,
+      "text": "和选择的能力",
+      "highlight": [
+        "选择"
+      ]
+    },
+    {
+      "start": 71.22,
+      "end": 73.18,
+      "text": "如果你也在准备保研或大学规划",
+      "highlight": []
+    },
+    {
+      "start": 73.18,
+      "end": 75.12,
+      "text": "点击左下角关注并预约直播",
+      "highlight": [
+        "关注",
+        "预约直播"
+      ]
+    },
+    {
+      "start": 75.12,
+      "end": 77.051,
+      "text": "我在直播间把细节讲给你听",
+      "highlight": []
+    }
+  ],
+  "visuals": [
+    {
+      "start": 5.82,
+      "end": 8.365,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/photos/photo_05.jpg",
+      "motion": "kenburns_in"
+    },
+    {
+      "start": 8.365,
+      "end": 10.91,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_21.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 10.91,
+      "end": 13.385,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_10.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 13.385,
+      "end": 15.86,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/photos/photo_20.jpg",
+      "motion": "pan_left"
+    },
+    {
+      "start": 20.18,
+      "end": 22.54,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_04.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 22.54,
+      "end": 24.9,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/photos/photo_11.jpg",
+      "motion": "pan_right"
+    },
+    {
+      "start": 24.9,
+      "end": 28.699,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_05.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 28.699,
+      "end": 32.498,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/photos/photo_09.jpg",
+      "motion": "kenburns_out"
+    },
+    {
+      "start": 37.7,
+      "end": 40.77,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_17.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 40.77,
+      "end": 43.84,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_19.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 43.84,
+      "end": 47.225,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_18.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 47.225,
+      "end": 50.611,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/i2v/i2v_02.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 55.12,
+      "end": 57.82,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/ai/ai_11.png",
+      "motion": "kenburns_in"
+    },
+    {
+      "start": 57.82,
+      "end": 60.52,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/images/photos/photo_33.jpg",
+      "motion": "pan_left"
+    },
+    {
+      "start": 60.52,
+      "end": 63.245,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_09.mp4",
+      "motion": "none"
+    },
+    {
+      "start": 63.245,
+      "end": 65.969,
+      "type": "broll_full",
+      "src": "/Users/eason/dsh_cache/pipeline/broll/clips/videos/video_11.mp4",
+      "motion": "none"
+    }
+  ],
+  "guides": [
+    {
+      "start": 10.91,
+      "end": 12.21,
+      "text": "这三件事"
+    },
+    {
+      "start": 16.02,
+      "end": 17.32,
+      "text": "第一件事"
+    },
+    {
+      "start": 32.658,
+      "end": 33.958,
+      "text": "第二件事"
+    },
+    {
+      "start": 50.771,
+      "end": 52.071,
+      "text": "第三件事"
+    }
+  ],
+  "cta": {
+    "start": 71.22,
+    "end": 77.051,
+    "avatar_image": "/Users/eason/Desktop/头像.jpg",
+    "cta_text": "点击左下角关注"
+  }
+}
