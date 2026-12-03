@@ -15,6 +15,7 @@ venv/
 # Frontend build artifacts
 node_modules/
 dist/
+*.tsbuildinfo
 
 # Secrets & local env
 .env
