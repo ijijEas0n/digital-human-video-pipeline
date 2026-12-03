@@ -24,6 +24,10 @@ AI_CLICHE_BANNED = [
     "首先", "其次", "再者", "综上所述", "总而言之", "值得注意的是",
     "众所周知", "不仅如此", "不可否认", "换言之", "底层逻辑",
     "赋能", "抓手", "闭环", "显而易见", "毋庸置疑", "由此可见",
+    "最贵的坑", "少走一整年弯路", "先说第一件", "再说第二件", "最后说第三件",
+    "更有说服力",
+    # Anti-fake-colloquialism ("cosplaying human" fillers that Flash overuses)
+    "我跟你说", "我再说一遍", "别客气", "挺现实", "真想转", "，难。", "，行。", "打公屏",
 ]
 
 
@@ -148,6 +152,11 @@ def _check_script_quality(script: dict[str, Any], profile: dict[str, Any]) -> li
     if zh_chars < 340 or zh_chars > 475:
         errs.append(f"Spoken length {zh_chars} chars outside ideal 75s window [340, 475]")
 
+    # Check hard-sell / traffic diversion words that trigger short-video throttling
+    diversion_hits = [w for w in ("后台私信", "私信我", "保研辅导", "加微信", "加我", "打公屏", "公屏上") if w in full_text]
+    if diversion_hits:
+        errs.append(f"Contains public-feed throttling/livestream words (remove): {diversion_hits}")
+
     return errs
 
 
@@ -158,10 +167,12 @@ def generate_script_three_stage(
     profile: dict[str, Any],
     model: str = "deepseek-flash",
 ) -> dict[str, Any]:
-    """Three-stage grounded copywriting:
-    Stage 1: deepseek-v4-pro grounded 4:6 draft with Few-Shot gold examples
-    Stage 2: deepseek-v4-pro ruthless anti-AI-smell spoken rewrite
-    Stage 3: Deterministic Python validator + up to 2 surgical auto-repair rounds
+    """Single-pass Calm Few-Shot generation + Deterministic Python Validator (auto-repair only on violation).
+
+    Empirical finding (2026-12-03): running a second 'make it colloquial' rewrite pass on Flash degrades quality
+    by introducing telegraphic fragments and fake-colloquial fillers. Grounding directly on 2 approved gold
+    examples + verbatim livestream quotes in one clean pass is ~2.5x faster, ~2.5x cheaper (~¥0.04), and matches
+    the approved v4 calm spoken cadence.
     """
     t0 = time.perf_counter()
     out_run_dir = out_run_dir.resolve()
@@ -173,37 +184,29 @@ def generate_script_three_stage(
     total_cost = 0.0
 
     try:
-        # ---------- Stage 1: Grounded Draft ----------
-        stage1_prompt = f"""你是顶尖的工科保研短视频口播编剧（人设：从双非机械保研到北航、读研拿五段大厂实习的学姐，说话实诚、犀利、有干货、像面对面给学弟学妹和家长交底）。
+        prompt = f"""你是工科保研短视频口播撰稿人。请严格模仿下面两篇【已验收定稿】的说话语气、句子完整度和克制感，基于【直播原话】写出一条 75 秒左右的 4:6 口播稿（精确 14 句，5 个逻辑段）。
 
-请严格依据下面提供的【选题】和【真实直播原话】，撰写一篇 75 秒左右的 4:6 固定结构口播稿。
+【核心风格要求：平静、清楚、克制的正常高学历学姐说话】
+1. 每一句都必须是自然完整的正常中文句子，严禁为了“装口语”故意拆成电报碎句（绝不能出现「转码的少，难。」「具身智能，行。」这种单字断句）；
+2. 严禁任何表演性语气词和伪口语口头禅（绝不能出现：说白了、我跟你说、真的、挺现实、真想转、我再说一遍、别客气、咋办、其实吧、老实说）；
+3. 也不要用公文连接词和营销套话（首先、其次、综上所述、值得注意的是、不仅如此、底层逻辑、赋能、最贵的坑、少走一整年弯路）；
+4. 所有事实、专业、案例只取自【直播原话】，不要把直播间里的听众名字或“打公屏上 / 后台私信 / 保研辅导”等直播引流词带进短视频，不要重复讲同一个案例两遍，相邻句子逻辑自洽；
+5. 严格按 14 句 4:6 排布：`seg_01, 04, 07, 10, 13, 14` 为 `avatar`，其余 8 句（`seg_02, 03, 05, 06, 08, 09, 11, 12`）为 `broll_full`（每句附 2–3 个中文画面标签 `broll_tags`）；
+6. 全篇有效字数严格控制在 **375–435 字**，不要写 `<#0.14#>` 停顿标签，禁止绝对化违禁词（100%/保过/稳进/最牛）；`seg_14` 统一为自然引导点击左下角关注并预约直播（`guide_text="点击左下角关注"`）。
 
-【绝对红线】
-1. 所有案例、学校、比例、论文类型、真实细节必须源自【真实直播原话】，严禁凭空编造数据或写空洞鸡汤；
-2. 全篇必须精确拆成 14 句（`seg_01` ~ `seg_14`），组成 5 个逻辑段：
-   - 第1段（开场）：`seg_01`(avatar, 前3秒强反常识钩子), `seg_02`(broll_full, 现实佐证/人设带入), `seg_03`(broll_full, 引出“下面这三件事”，guide_text="这三件事")
-   - 第2段（第一件事）：`seg_04`(avatar, 核心判断，guide_text="第一件事"), `seg_05`(broll_full, 展开原因), `seg_06`(broll_full, 真实后果/对比)
-   - 第3段（第二件事）：`seg_07`(avatar, 核心判断，guide_text="第二件事"), `seg_08`(broll_full, 展开原因), `seg_09`(broll_full, 真实案例/对比)
-   - 第4段（第三件事）：`seg_10`(avatar, 核心判断，guide_text="第三件事"), `seg_11`(broll_full, 实操做法), `seg_12`(broll_full, 落地结果)
-   - 第5段（收尾+引导）：`seg_13`(avatar, 一句话金句收尾), `seg_14`(avatar, 引导关注预约直播，guide_text="点击左下角关注")
-3. 全篇有效字数严格控制在 **390–440 字**（每句 22–38 字，适合 75 秒干练口播）；
-4. 严禁使用任何 AI 味书面词（首先/其次/再者/综上所述/值得注意的是/众所周知/不仅如此/底层逻辑/赋能/抓手）；
-5. 严禁使用绝对化违禁词（100%/百分之百/保过/稳进/包进/最牛/绝对能）；
-6. 文案中不要写 `<#0.14#>` 之类的停顿标签，直接用自然中文标点；展示文案里正常写 `985`/`211`/`SCI`/`EI`。
-
-【标杆范文参考（请模仿其短句节奏、口语质感与信息密度）】
+【已验收定稿（严格对照这种平实自然的语气与节奏）】
 {ex_text}
 
 【本次选题】
 {topic_brief}
 
-【真实直播原话（唯一事实依据）】
+【直播原话（唯一事实依据）】
 {evidence_quotes}
 
-请严格输出纯 JSON（不要额外解释）：
+请严格输出纯 JSON（不要额外文字）：
 {{
   "title_recommended": {{"id": "opt_1", "line1": "主标(8-11字)", "line2": "副标(8-12字)"}},
-  "tagline": "4个英文关键词用 / 分隔，如 Baoyan / Lab / Paper / Research",
+  "tagline": "4个英文关键词用 / 分隔，如 Baoyan / AI / Research / Paper",
   "segments": [
     {{
       "id": "seg_01",
@@ -217,35 +220,20 @@ def generate_script_three_stage(
   ]
 }}"""
 
-        print(f"[script Stage 1/3] Drafting grounded 4:6 script via {model}...", flush=True)
-        draft, m1 = chat_json([{"role": "user", "content": stage1_prompt}], model=model, max_tokens=12288)
+        print(f"[script] Generating calm Few-Shot 4:6 script via {model}...", flush=True)
+        script, m1 = chat_json([{"role": "user", "content": prompt}], model=model, max_tokens=12288)
         total_cost += m1["est_cny"]
 
-        # ---------- Stage 2: Ruthless Anti-AI-Smell Spoken Polish ----------
-        stage2_prompt = f"""你是极其挑剔的短视频口播主编。你的唯一任务是把下面这份初稿**洗掉所有 AI 味和书面腔**，改得像真实北航学姐面对面跟学弟/家长聊天交底一样顺口、有画面感、一针见血。
-
-【逐条执行改写标准】
-1. **黄金 3 秒（seg_01）**：前 25 个字必须直接抛出「具体人群/场景 + 反常识打脸」，不要任何废话铺垫；
-2. **彻底口语化**：把所有偏书面的长定语劈成 10–16 字的短句，用自然口语连接（如“说白了 / 其实回头看 / 很多人以为 / 别傻傻地 / 真到面试时”），绝不能出现「首先/其次/综上所述/值得注意的是/不仅如此/底层逻辑/赋能」；
-3. **保留所有真实细节与数据**：不得删掉或篡改原话里的院校、论文类型、时间周期、真实案例；
-4. **严守结构与字数**：保持精确 14 句（`seg_01`~`seg_14`）、原有 `visual_type` 和 `guide_text` 不变，总字数严格落在 **380–445 字**，且 `broll_full` 段落给出 2–3 个精准中文画面标签（如 `实验室`/`论文`/`代码`/`校园`/`面试`/`图书馆`）。
-
-请直接输出改写后的完整纯 JSON（结构与输入完全一致）：
-{json.dumps(draft, ensure_ascii=False, indent=2)}"""
-
-        print(f"[script Stage 2/3] Polishing spoken rhythm & stripping AI clichés via {model}...", flush=True)
-        polished, m2 = chat_json([{"role": "user", "content": stage2_prompt}], model=model, max_tokens=12288)
-        total_cost += m2["est_cny"]
-
-        # ---------- Stage 3: Deterministic Validator + Auto-Repair Loop ----------
-        script = polished
+        # Deterministic validator + surgical auto-repair ONLY when a rule fails
+        repair_rounds = 0
         for repair_round in range(1, 3):
             errs = _check_script_quality(script, profile)
             if not errs:
                 break
-            print(f"[script Stage 3/3] Repair round {repair_round} for errors: {errs}", flush=True)
+            repair_rounds = repair_round
+            print(f"[script] Auto-repair round {repair_round} for: {errs}", flush=True)
             fix_prompt = (
-                "你输出的口播稿 JSON 未通过自动化质检，请仅修复以下具体问题，保持原有口语风格和真实细节不变，输出完整修复后的纯 JSON：\n"
+                "你输出的口播稿 JSON 未通过自动化质检，请仅修复以下具体问题，保持平实克制的完整正常句子（严禁改成碎句或加伪口语词），输出完整修复后的纯 JSON：\n"
                 + "\n".join(f"- {e}" for e in errs)
                 + "\n\n当前 JSON：\n"
                 + json.dumps(script, ensure_ascii=False, indent=2)
@@ -259,8 +247,9 @@ def generate_script_three_stage(
 
         script["tts_text_full"] = "".join(s["text"] for s in script["segments"])
         script["generated_by"] = {
-            "engine": "deepseek_3stage_v4",
+            "engine": "deepseek_calm_fewshot_v4",
             "model": model,
+            "repair_rounds": repair_rounds,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "est_cost_cny": round(total_cost, 4),
         }

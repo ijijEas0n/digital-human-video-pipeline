@@ -36,14 +36,14 @@ $PY -m pipeline.v4.broll_manager ingest /path/to/clip.mp4 \
   --tags "实验室,科研,论文" --desc "高校实验台科研操作特写"
 ```
 
-### 2. 自动挖选题 & 三段式出稿（纯 `deepseek-flash` API，不依赖 Agent）
+### 2. 自动挖选题 & 单步平实 Few-Shot 出稿（纯 `deepseek-flash` API，不依赖 Agent）
 ```bash
 # Step 1：从直播转写自动分块挖观点并汇总选题表（产出 topics.json + topics_review.md）
 $PY -m pipeline.v4.step_script_gen mine-topics \
   --transcript "/path/to/normalized.txt" \
   --out-dir runs/zb7_auto_topics
 
-# Step 2：针对单个选题跑三段式防 AI 味出稿（原话初稿 → 口语洗稿 → Python 硬校验）
+# Step 2：针对单个选题跑单步平实 Few-Shot 出稿（~19s / ¥0.04；禁伪口语碎句，仅在不合规时触发自动修补）
 $PY -m pipeline.v4.step_script_gen write-script \
   --model deepseek-flash \
   --out-run-dir runs/zb7_batch01/topic_04 \
