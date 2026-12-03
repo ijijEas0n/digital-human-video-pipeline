@@ -1134,18 +1134,29 @@ def render_video(timeline_path: str, output_path: str) -> float:
             "-i", "pipe:0",
             "-i", voice_path,
         ]
+        voice_is_mono = False
+        try:
+            ch_out = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=noprint_wrappers=1:nokey=1", voice_path],
+                text=True,
+            ).strip()
+            voice_is_mono = (int(ch_out) == 1)
+        except Exception:
+            pass
+        voice_pan = "pan=stereo|c0=c0|c1=c0," if voice_is_mono else ""
+
         if bgm_path and os.path.isfile(bgm_path):
             ffmpeg_cmd += ["-stream_loop", "-1", "-i", bgm_path]
             filter_complex = (
-                f"[1:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=2[v_main][v_sc];"
+                f"[1:a]{voice_pan}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=2[v_main][v_sc];"
                 f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={bgm_gain_db}dB[bgm_att];"
                 f"[bgm_att][v_sc]sidechaincompress=threshold=0.02:ratio=6:attack=50:release=400:makeup=1[bgm_ducked];"
-                f"[v_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+                f"[v_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:attack=2:release=40:level=disabled[aout]"
             )
             ffmpeg_cmd += ["-filter_complex", filter_complex, "-map", "0:v:0", "-map", "[aout]"]
         else:
             ffmpeg_cmd += [
-                "-af", "aresample=44100,aformat=channel_layouts=stereo",
+                "-af", f"{voice_pan}aresample=44100,aformat=channel_layouts=stereo",
                 "-map", "0:v:0",
                 "-map", "1:a:0",
             ]

@@ -1,17 +1,44 @@
 {
-  "说明": "v3 配音参数（按客户+制作方双反馈定版）：移除强制 calm 情绪，保留 v2 音色原生抑扬顿挫；基础语速 1.15（段落动态 1.12–1.17，节奏明快不拖沓）；段落气口 0.16s + 句内微停顿 <#0.12–0.15#>；TTS 文本强制规范化数字读法（985→九八五、211→二一一）。",
+  "version": "v4_fred_clear",
+  "说明": "定版清透播客声音标准（2026-12-03 验收通过，以保研成片_v4_Fred清透修复版为准）：使用 base01 贴麦干声克隆的 baoyan_xuejie_clean_v4，严禁开启砍高频的 voice_modify；语速 1.08-1.10；套用 FredTalk 女声清透母带链（-14 LUFS / peak -1.0dB）；render.py 单声道转立体声必须使用 pan=stereo|c0=c0|c1=c0 保持 0dB 无损增益，BGM -32dB 侧链避让。",
   "model": "speech-2.8-hd",
-  "voice_id": "baoyan_xuejie_v2",
-  "speed": 1.15,
+  "voice_id": "baoyan_xuejie_clean_v4",
+  "voice_modify": null,
+  "speed": 1.09,
+  "speed_range": [1.08, 1.10],
   "vol": 1.0,
   "pitch": 0,
   "emotion": null,
   "language_boost": "Chinese",
-  "audio_setting": {"sample_rate": 44100, "bitrate": 256000, "format": "wav", "channel": 1},
+  "para_gap_sec": 0.16,
+  "audio_setting": {
+    "sample_rate": 44100,
+    "bitrate": 256000,
+    "format": "wav",
+    "channel": 1
+  },
+  "mastering_ffmpeg_af": "highpass=f=85,equalizer=f=165:width_type=q:w=1.1:g=1.8,equalizer=f=380:width_type=q:w=1.3:g=-2.4,equalizer=f=950:width_type=q:w=1.1:g=-2.8,equalizer=f=4500:width_type=q:w=0.9:g=4.5,treble=g=5.0:f=7500:t=s,acompressor=threshold=-18dB:ratio=2.8:attack=8:release=110:makeup=2.2dB,loudnorm=I=-14:TP=-1.0:LRA=6",
+  "mix_spec": {
+    "mono_to_stereo": "pan=stereo|c0=c0|c1=c0",
+    "bgm_gain_db": -32.0,
+    "sidechain_compress": "threshold=0.02:ratio=6:attack=50:release=400:makeup=1",
+    "post_limiter": "alimiter=limit=0.95:attack=2:release=40:level=disabled",
+    "target_rms_db": -16.0,
+    "target_peak_db": -1.0
+  },
   "tts_pronunciation_map": {
     "985": "九八五",
     "211": "二一一",
-    "C9": "C九"
+    "C9": "C九",
+    "GPA": "G P A",
+    "SCI": "S C I",
+    "EI": "E I",
+    "AI": "A I",
+    "PK": "比下去"
   },
-  "文案风格": "平实自然口语，用逗号/感叹号与 <#0.14#> 微停顿控制抑扬顿挫与快慢对比，整体节奏利落"
+  "tts_safety_rules": [
+    "禁止在感叹号句前硬插 <#0.14#> 等微停顿标签后直接接强重音词（易触发 MiniMax 假音劈叉），改用自然逗号/句号断句",
+    "所有数字与缩写先过 tts_pronunciation_map 规范化，字幕仍保留原文写法",
+    "每条配音完成后必须先过 Whisper 回译校字 + 高频尖峰/响度质检，确认无雷再进 RunningHub 对口型"
+  ]
 }
