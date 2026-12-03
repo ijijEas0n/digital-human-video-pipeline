@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Step 6 (Phase B-2): Timeline builder + 0dB render.py + automated audio/sync verification + contact sheet."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .common import analyze_wav_metrics, load_profile, load_voice_preset, resolve_repo_path, set_step_status
+
+
+def ffprobe_json(path: pathlib.Path) -> dict[str, Any]:
+    return json.loads(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+            text=True,
+        )
+    )
+
+
+def build_contact_sheet(video_path: pathlib.Path, out_jpg: pathlib.Path) -> None:
+    cap = cv2.VideoCapture(str(video_path))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    indices = [int(round(i * max(0, total_frames - 1) / 11.0)) for i in range(12)]
+    cell_w, cell_h = 360, 640
+    grid = np.zeros((cell_h * 3, cell_w * 4, 3), dtype=np.uint8)
+    for k, fidx in enumerate(indices):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        thumb = cv2.resize(frame, (cell_w, cell_h), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(thumb, (6, 6), (138, 36), (0, 0, 0), -1)
+        cv2.putText(thumb, f"t={fidx / fps:5.1f}s", (12, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        r, c = divmod(k, 4)
+        grid[r * cell_h : (r + 1) * cell_h, c * cell_w : (c + 1) * cell_w] = thumb
+    cap.release()
+    cv2.imwrite(str(out_jpg), grid, [cv2.IMWRITE_JPEG_QUALITY, 88])
+
+
+def run_render_step(
+    run_dir: pathlib.Path,
+    profile: dict[str, Any],
+    preview_no_lipsync: bool = False,
+    export_dir: pathlib.Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    final_mp4 = run_dir / ("preview.mp4" if preview_no_lipsync else "final.mp4")
+    verify_path = run_dir / "verify_result.json"
+
+    if not force and not preview_no_lipsync and final_mp4.is_file() and verify_path.is_file():
+        print(f"[render] final.mp4 already rendered & verified in {run_dir.name}, skipping.", flush=True)
+        return json.loads(verify_path.read_text(encoding="utf-8"))
+
+    set_step_status(run_dir, "render", "running")
+    t0 = time.perf_counter()
+    try:
+        script = json.loads((run_dir / "script.json").read_text(encoding="utf-8"))
+        subs_data = json.loads((run_dir / "subtitles_aligned.json").read_text(encoding="utf-8"))
+        broll_plan = json.loads((run_dir / "broll_plan.json").read_text(encoding="utf-8"))
+        voice_meta = json.loads((run_dir / "voice_meta.json").read_text(encoding="utf-8"))
+        voice_preset = load_voice_preset(profile)
+
+        seg_timings = subs_data["seg_timings"]
+        struct = profile["structure"]
+        pkg = profile["packaging"]
+
+        # Guides: per-segment guide_text overrides default_guides
+        guide_map = dict(struct.get("default_guides") or {})
+        for s in script["segments"]:
+            if s.get("guide_text") and s["id"] != struct["cta_seg"]:
+                guide_map[s["id"]] = s["guide_text"]
+        guides = [
+            {
+                "start": round(float(seg_timings[sid]["start"]), 3),
+                "end": round(float(seg_timings[sid]["start"]) + 1.3, 3),
+                "text": gtxt,
+            }
+            for sid, gtxt in guide_map.items()
+            if sid in seg_timings
+        ]
+
+        cta_seg = struct["cta_seg"]
+        cta_start = float(seg_timings[cta_seg]["start"])
+        cta_end = float(voice_meta["total_duration"])
+
+        # Pick BGM from pool deterministically per topic
+        bgm_pool = [p for p in (profile["paths"].get("bgm_pool") or []) if pathlib.Path(p).is_file()]
+        bgm_path = None
+        if bgm_pool:
+            h = int(hashlib.md5(run_dir.name.encode("utf-8")).hexdigest()[:8], 16)
+            bgm_path = bgm_pool[h % len(bgm_pool)]
+
+        bgm_gain_db = float(voice_preset.get("mix_spec", {}).get("bgm_gain_db", -32.0))
+        avatar_video = run_dir / ("avatar_base.mp4" if preview_no_lipsync else "avatar_synced.mp4")
+        if not avatar_video.is_file():
+            raise FileNotFoundError(f"Missing avatar video: {avatar_video}")
+
+        title = script["title_recommended"]
+        tl = {
+            "canvas": {"w": int(struct["canvas_w"]), "h": int(struct["canvas_h"]), "fps": int(struct["fps"])},
+            "title": {
+                "line1": title["line1"],
+                "line2": title["line2"],
+                "tagline": script.get("tagline") or pkg["default_tagline"],
+            },
+            "disclaimer": pkg["disclaimer"],
+            "audio": {
+                "voice": str(run_dir / "voice.wav"),
+                "bgm": bgm_path,
+                "bgm_gain_db": bgm_gain_db,
+            },
+            "avatar": {"video": str(avatar_video)},
+            "subtitles": [
+                {"start": s["start"], "end": s["end"], "text": s["text"], "highlight": s.get("highlight") or []}
+                for s in subs_data["subtitles"]
+            ],
+            "visuals": broll_plan["visuals"],
+            "guides": guides,
+            "cta": {
+                "start": round(cta_start, 3),
+                "end": round(cta_end, 3),
+                "avatar_image": profile["paths"]["cta_avatar"],
+                "cta_text": pkg["cta_text"],
+            },
+        }
+        tl_path = run_dir / "timeline.json"
+        tl_path.write_text(json.dumps(tl, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        render_py = resolve_repo_path(profile["paths"]["render_py"])
+        subprocess.run([sys.executable, str(render_py), str(tl_path), str(final_mp4)], check=True, stdin=subprocess.DEVNULL)
+
+        # Verify A/V sync & audio loudness
+        chk_wav = run_dir / "final_check_16s.wav"
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final_mp4), "-t", "16", "-vn", "-ac", "1", "-ar", "44100", str(chk_wav)],
+            check=True,
+        )
+        aud_m = analyze_wav_metrics(chk_wav)
+        v_info = ffprobe_json(run_dir / "voice.wav")
+        f_info = ffprobe_json(final_mp4)
+        voice_dur = float(v_info["format"]["duration"])
+        final_dur = float(f_info["format"]["duration"])
+        vs = [s for s in f_info["streams"] if s["codec_type"] == "video"][0]
+        as_ = [s for s in f_info["streams"] if s["codec_type"] == "audio"][0]
+        dur_diff = abs(final_dur - voice_dur)
+        av_diff = abs(float(vs.get("duration", final_dur)) - float(as_.get("duration", final_dur)))
+
+        contact_jpg = run_dir / "contact.jpg"
+        build_contact_sheet(final_mp4, contact_jpg)
+
+        broll_sec = sum(float(v["end"]) - float(v["start"]) for v in tl["visuals"])
+        body_sec = max(0.1, cta_start)
+        avatar_sec = max(0.0, body_sec - broll_sec)
+
+        warnings = []
+        if dur_diff > 0.12 or av_diff > 0.12:
+            warnings.append(f"Sync drift: dur_diff={dur_diff:.3f}s av_diff={av_diff:.3f}s")
+        if aud_m["clips"] > 0:
+            warnings.append(f"Audio clipping: {aud_m['clips']} samples")
+        if not (-17.5 <= aud_m["rms_db"] <= -14.2):
+            warnings.append(f"Final RMS out of target range: {aud_m['rms_db']} dB")
+
+        exported_path = None
+        if export_dir:
+            export_dir.mkdir(parents=True, exist_ok=True)
+            safe_title = f"{run_dir.name}_{title['line1']}_{title['line2']}".replace("/", "_")[:60]
+            dst = export_dir / f"{safe_title}.mp4"
+            shutil.copy2(final_mp4, dst)
+            exported_path = str(dst)
+
+        report = {
+            "mode": "preview" if preview_no_lipsync else "final",
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+            "voice_dur": round(voice_dur, 3),
+            "final_dur": round(final_dur, 3),
+            "dur_diff": round(dur_diff, 4),
+            "av_diff": round(av_diff, 4),
+            "avatar_body_pct": round(avatar_sec / body_sec * 100, 1),
+            "broll_body_pct": round(broll_sec / body_sec * 100, 1),
+            "subtitles_count": len(tl["subtitles"]),
+            "visuals_count": len(tl["visuals"]),
+            "final_audio": aud_m,
+            "final_size_mb": round(final_mp4.stat().st_size / (1024 * 1024), 2),
+            "contact_jpg": str(contact_jpg),
+            "final_mp4": str(final_mp4),
+            "exported_path": exported_path,
+            "warnings": warnings,
+            "pass": len(warnings) == 0,
+        }
+        verify_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        set_step_status(run_dir, "render", "done" if report["pass"] else "waiting_review", summary=report)
+        print(
+            f"[render DONE] {final_mp4.name} ({report['final_size_mb']}MB, {final_dur:.2f}s, "
+            f"RMS={aud_m['rms_db']}dB, clips={aud_m['clips']}, av_diff={av_diff:.3f}s)",
+            flush=True,
+        )
+        return report
+    except Exception as e:
+        set_step_status(run_dir, "render", "failed", error=str(e))
+        raise
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Run v4 Render & Verify step")
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--profile", default=None)
+    ap.add_argument("--preview", action="store_true", help="Render fast preview using avatar_base without lipsync")
+    ap.add_argument("--export-dir", default=None)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    profile = load_profile(args.profile)
+    run_render_step(
+        pathlib.Path(args.run_dir),
+        profile,
+        preview_no_lipsync=args.preview,
+        export_dir=pathlib.Path(args.export_dir) if args.export_dir else None,
+        force=args.force,
+    )
+
+
+if __name__ == "__main__":
+    main()

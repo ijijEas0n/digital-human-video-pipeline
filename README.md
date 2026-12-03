@@ -31,6 +31,7 @@
    - 底片轮换（`base01~06`）+ 空镜冷却防重（`broll_usage.json`，连续 3 条不撞主镜）→ RunningHub 2 并发稀疏对口型（断点续跑 + 预算熔断）→ `render.py` 批量渲染 → 自动质检并生成一屏审片页 `batch_review.html`。
 
 > 详细方法论、每个阶段实际运行的脚本/API/输入输出清单见：
+> - **`pipeline/v4/` 使用手册与工作台对接协议**：[docs/pipeline_v4_usage.md](docs/pipeline_v4_usage.md)
 > - 批量化架构与执行清单：[成片流水线规划.md](成片流水线规划.md)
 > - 声音克隆、母带与混音定版标准：[docs/audio_standard.md](docs/audio_standard.md)
 
@@ -43,8 +44,10 @@
 ├── README.md                            # 项目总览与 v4 定版指标
 ├── 成片流水线规划.md                      # v1→v4 复盘、两段式批量化架构与实际运行清单
 ├── configs/
+│   ├── account_baoyan.json              # 账号模板配置（底片轮换池/空镜库/BGM/4:6结构/禁词）
 │   └── voice_preset.json                # 定版 v4 清透播客声音、母带滤镜、混音与发音规范
 ├── docs/
+│   ├── pipeline_v4_usage.md             # v4 批量流水线使用手册与工作台 state.json 协议
 │   ├── audio_standard.md                # v4 声音克隆/清透母带/0dB混音标准与排雷记录
 │   ├── avatar_base_clips.md             # 数字人底片筛选与声音采集记录
 │   ├── broll_library.md                 # 高校实拍 + AI 补位空镜库建设报告
@@ -57,7 +60,18 @@
 ├── pipeline/
 │   ├── render/
 │   │   └── render.py                    # 竖屏包装渲染器（已修复连续空镜透脸与单声道 -3dB bug）
-│   └── v3/                              # 已验证的单条端到端原型脚本（待收拢升级至 pipeline/v4/）
+│   ├── v4/                              # ★ 正式 v4 批量化 & 工作台友好状态机流水线
+│   │   ├── common.py                    # 配置加载、state.json 状态机、TTS 规范化、声学体检
+│   │   ├── step_audio.py                # Phase A：MiniMax + FredTalk 母带 + Whisper + 音频体检
+│   │   ├── whisper_align.py             # 离线 faster-whisper small 词级字幕对齐 worker
+│   │   ├── broll_manager.py             # 素材库整合入库 + 跨视频防重冷却 16 镜调度器
+│   │   ├── step_lipsync.py              # Phase B-1：底片轮换 + 稀疏 5 锚点对口型 + 单段补丁
+│   │   ├── step_render.py               # Phase B-2：0dB 混音渲染 + 自动验收 + 12 帧接触表
+│   │   ├── review_builder.py            # 生成一屏静态批量审片页 batch_review.html
+│   │   ├── import_md_batch.py           # Markdown 审定稿件批量转 script.json
+│   │   ├── run_one.py                   # 单条按步骤/Phase/单段补丁统一 CLI
+│   │   └── run_batch.py                 # 批量两段式调度（断点续跑 + 预算熔断 + 审片页）
+│   └── v3/                              # 早期单条原型脚本（留档参考）
 ├── scripts/
 │   ├── scan_clean_segments.py           # 直播原片正脸干净片段扫描
 │   └── remove_title.py                  # 底片顶部原字幕去除

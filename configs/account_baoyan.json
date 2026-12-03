@@ -1,0 +1,98 @@
+{
+  "account_id": "baoyan_xuejie",
+  "display_name": "保研学姐（工科北航）",
+  "voice_preset": "configs/voice_preset.json",
+  "paths": {
+    "broll_dir": "/Users/eason/dsh_cache/pipeline/broll",
+    "broll_index": "/Users/eason/dsh_cache/pipeline/broll/index.json",
+    "broll_usage": "/Users/eason/dsh_cache/pipeline/broll/broll_usage.json",
+    "avatar_base_dir": "/Users/eason/Desktop/数字人底片_去字",
+    "bgm_pool": [
+      "/Users/eason/dsh_cache/pipeline/render/bgm_soft.wav"
+    ],
+    "cta_avatar": "/Users/eason/Desktop/头像.jpg",
+    "render_py": "pipeline/render/render.py",
+    "venv_main_python": "/Users/eason/dsh_cache/.venv/bin/python",
+    "venv_audio_python": "/Users/eason/dsh_cache/.venv_audio/bin/python"
+  },
+  "avatar_rotation_pairs": [
+    {
+      "id": "rot_01",
+      "clips": [
+        {"file": "base02_710_clean.mp4", "start": 1.0, "dur": 40.0},
+        {"file": "base03_959_clean.mp4", "start": 1.0, "dur": 41.0}
+      ]
+    },
+    {
+      "id": "rot_02",
+      "clips": [
+        {"file": "base06_1466_clean.mp4", "start": 1.0, "dur": 40.0},
+        {"file": "base04_235_clean.mp4", "start": 2.5, "dur": 38.0},
+        {"file": "base03_959_clean.mp4", "start": 5.0, "dur": 12.0}
+      ]
+    },
+    {
+      "id": "rot_03",
+      "clips": [
+        {"file": "base01_1028_clean.mp4", "start": 4.0, "dur": 45.0},
+        {"file": "base06_1466_clean.mp4", "start": 2.0, "dur": 40.0}
+      ]
+    },
+    {
+      "id": "rot_04",
+      "clips": [
+        {"file": "base03_959_clean.mp4", "start": 1.5, "dur": 39.0},
+        {"file": "base01_1028_clean.mp4", "start": 35.0, "dur": 45.0}
+      ]
+    }
+  ],
+  "structure": {
+    "fps": 25,
+    "canvas_w": 1080,
+    "canvas_h": 1920,
+    "avatar_segs": ["seg_01", "seg_04", "seg_07", "seg_10", "seg_13"],
+    "broll_segs": ["seg_02", "seg_03", "seg_05", "seg_06", "seg_08", "seg_09", "seg_11", "seg_12"],
+    "cta_seg": "seg_14",
+    "shots_per_broll_seg": 2,
+    "broll_cooldown_videos": 3,
+    "pad_frames": 8,
+    "paragraphs": [
+      {"para_id": "para_01", "seg_ids": ["seg_01", "seg_02", "seg_03"], "speed": 1.09},
+      {"para_id": "para_02", "seg_ids": ["seg_04", "seg_05", "seg_06"], "speed": 1.10},
+      {"para_id": "para_03", "seg_ids": ["seg_07", "seg_08", "seg_09"], "speed": 1.09},
+      {"para_id": "para_04", "seg_ids": ["seg_10", "seg_11", "seg_12"], "speed": 1.10},
+      {"para_id": "para_05", "seg_ids": ["seg_13", "seg_14"], "speed": 1.08}
+    ],
+    "default_guides": {
+      "seg_03": "这三件事",
+      "seg_04": "第一件事",
+      "seg_07": "第二件事",
+      "seg_10": "第三件事"
+    }
+  },
+  "packaging": {
+    "disclaimer": [
+      "本内容为个人经验分享 不构成录取承诺",
+      "具体政策以各院校官方通知为准",
+      "本视频部分采用AI技术"
+    ],
+    "cta_text": "点击左下角关注",
+    "default_tagline": "Baoyan / 985 / Research / Planning"
+  },
+  "runninghub": {
+    "webapp_id": "1979966169551638530",
+    "max_concurrent": 2
+  },
+  "banned_words": [
+    "100%",
+    "百分之百",
+    "保过",
+    "稳进",
+    "包进",
+    "绝对能",
+    "最牛",
+    "第一名校",
+    "国家级",
+    "稳录"
+  ]
+}
