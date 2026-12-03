@@ -76,8 +76,12 @@ def run_render_step(
         struct = profile["structure"]
         pkg = profile["packaging"]
 
-        # Guides: per-segment guide_text overrides default_guides
-        guide_map = dict(struct.get("default_guides") or {})
+        # Guides: use explicit guide_text from script.json; only apply default_guides if the phrase appears in segment text
+        seg_text_by_id = {s["id"]: str(s.get("text", "")) for s in script["segments"]}
+        guide_map = {}
+        for sid, gtxt in (struct.get("default_guides") or {}).items():
+            if gtxt and gtxt in seg_text_by_id.get(sid, ""):
+                guide_map[sid] = gtxt
         for s in script["segments"]:
             if s.get("guide_text") and s["id"] != struct["cta_seg"]:
                 guide_map[s["id"]] = s["guide_text"]
