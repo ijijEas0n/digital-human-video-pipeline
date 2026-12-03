@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+
+  --wb-outer-bg: #e7e8eb;
+  --wb-canvas: #f8f8f9;
+  --wb-sidebar-bg: #f2f2f4;
+  --wb-card-bg: #ffffff;
+  --wb-subcard-bg: #f4f4f6;
+  --wb-ink: #161618;
+  --wb-text-secondary: #3f3f46;
+  --wb-text-muted: #71717a;
+  --wb-text-dim: #9c9ca5;
+  --wb-border: rgba(0, 0, 0, 0.08);
+  --wb-border-subtle: rgba(0, 0, 0, 0.05);
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--wb-outer-bg);
+  color: var(--wb-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.xm-floating-frame {
+  background-color: var(--wb-canvas);
+  border: 1px solid rgba(0, 0, 0, 0.075);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    0 20px 52px -24px rgba(0, 0, 0, 0.14),
+    0 2px 6px rgba(0, 0, 0, 0.03);
+}
+
+.xm-sidebar {
+  background-color: var(--wb-sidebar-bg);
+  border-right: 1px solid rgba(0, 0, 0, 0.055);
+}
+
+.xm-dot-grid {
+  background-color: #f8f8f9;
+  background-image: radial-gradient(rgba(22, 22, 24, 0.09) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.xm-node-card {
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.085);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025), 0 4px 12px -8px rgba(0, 0, 0, 0.07);
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.xm-node-card:hover {
+  border-color: rgba(22, 22, 24, 0.28);
+  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.12);
+  transform: translateY(-1px);
+}
+
+.xm-node-card-active {
+  border-color: #161618;
+  box-shadow: 0 0 0 1.5px #161618, 0 8px 20px -10px rgba(0, 0, 0, 0.18);
+}
+
+.xm-drawer {
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(20px);
+  border-left: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: -12px 0 36px -22px rgba(0, 0, 0, 0.16);
+}
