@@ -441,6 +441,66 @@ def run_broll_step(
         raise
 
 
+def _extract_3frame_strip(src_path: pathlib.Path, out_jpg: pathlib.Path) -> pathlib.Path:
+    """Extract 20%/50%/80% frames from a video into a 3-panel horizontal JPG for vision QC."""
+    ext = src_path.suffix.lower()
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v"):
+        return src_path
+    cap = cv2.VideoCapture(str(src_path))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    frames = []
+    for ratio in (0.2, 0.5, 0.8):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, min(max(0, total - 1), int(total * ratio)))
+        ret, fr = cap.read()
+        if ret:
+            h, w = fr.shape[:2]
+            tw = 360
+            th = max(1, int(round(h * tw / float(w))))
+            frames.append(cv2.resize(fr, (tw, th), interpolation=cv2.INTER_AREA))
+    cap.release()
+    if not frames:
+        raise RuntimeError(f"Could not read frames from {src_path}")
+    strip = np.hstack(frames)
+    cv2.imwrite(str(out_jpg), strip, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return out_jpg
+
+
+def vision_ingest_asset(
+    src_path: pathlib.Path,
+    profile: dict[str, Any],
+    dry_run: bool = False,
+    source_name: str = "VisionIngest",
+) -> dict[str, Any]:
+    """Use deepseek-flash vision to QC & tag a candidate video/image, auto-rejecting western faces / foreign landmarks."""
+    import tempfile
+    from .deepseek_client import vision_inspect_broll
+
+    src_path = src_path.resolve()
+    with tempfile.TemporaryDirectory(prefix="dsh_vqc_") as td:
+        inspect_img = _extract_3frame_strip(src_path, pathlib.Path(td) / "strip.jpg")
+        qc, meta = vision_inspect_broll(inspect_img, model="deepseek-flash")
+
+    approved = bool(qc.get("approved")) and not bool(qc.get("western_face")) and not bool(qc.get("foreign_landmark"))
+    print(
+        f"[vision-qc] {src_path.name}: approved={approved} | western={qc.get('western_face')} | "
+        f"foreign={qc.get('foreign_landmark')} | tags={qc.get('tags')} | desc={qc.get('description')} | est ¥{meta['est_cny']}",
+        flush=True,
+    )
+    if dry_run or not approved:
+        return {"qc": qc, "approved": approved, "ingested": False, "est_cny": meta["est_cny"]}
+
+    entry = ingest_asset(
+        src_path,
+        profile,
+        tags=list(qc.get("tags") or ["通用"]),
+        description=str(qc.get("description") or src_path.stem),
+        school=str(qc.get("school") or ""),
+        approve=True,
+        source_name=source_name,
+    )
+    return {"qc": qc, "approved": True, "ingested": True, "entry": entry, "est_cny": meta["est_cny"]}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="v4 B-roll Asset Manager & Anti-dup Picker")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -456,6 +516,11 @@ def main() -> None:
     p_ing.add_argument("--pending", action="store_true", help="Mark approved=False until reviewed")
     p_ing.add_argument("--profile", default=None)
 
+    p_ving = sub.add_parser("vision-ingest", help="Auto QC & tag via deepseek-flash vision, then ingest if clean")
+    p_ving.add_argument("src", help="Path to raw video or image")
+    p_ving.add_argument("--dry-run", action="store_true", help="Only run vision QC without writing to library")
+    p_ving.add_argument("--profile", default=None)
+
     p_pick = sub.add_parser("pick", help="Select 16 anti-dup B-roll shots for a run directory")
     p_pick.add_argument("--run-dir", required=True)
     p_pick.add_argument("--no-commit-usage", action="store_true")
@@ -469,6 +534,8 @@ def main() -> None:
     elif args.cmd == "ingest":
         tags = [t.strip() for t in args.tags.replace("，", ",").split(",") if t.strip()]
         ingest_asset(pathlib.Path(args.src), profile, tags=tags, description=args.desc, school=args.school, approve=not args.pending)
+    elif args.cmd == "vision-ingest":
+        vision_ingest_asset(pathlib.Path(args.src), profile, dry_run=args.dry_run)
     elif args.cmd == "pick":
         run_broll_step(pathlib.Path(args.run_dir), profile, commit_usage=not args.no_commit_usage, force=args.force)
 

@@ -1,0 +1,543 @@
+{
+  "说明": "金牌口播范文库（Few-Shot）。DeepSeek 出稿时自动抽取 2 篇标杆样本模仿短句节奏、反常识钩子与 4:6 段落结构；后续在工作台点击『存为标杆范文』即可持续追加。",
+  "examples": [
+    {
+      "example_id": "gold_00_v4_approved",
+      "status": "approved_production",
+      "title": {
+        "id": "opt_1",
+        "line1": "双非保研北航的路径",
+        "line2": "早就和你想的不一样"
+      },
+      "tagline": "Baoyan / Planning / Major / Career",
+      "segments": [
+        {
+          "id": "seg_01",
+          "visual_type": "avatar",
+          "text": "双非想保研进985，很多时候卡住你的不是第一学历，而是信息差。",
+          "highlight": [
+            "985",
+            "第一学历",
+            "信息差"
+          ]
+        },
+        {
+          "id": "seg_02",
+          "visual_type": "broll_full",
+          "text": "我是从双非机械保研到北航的，读研期间又拿了五段大厂实习。",
+          "highlight": [
+            "双非",
+            "北航",
+            "五段大厂实习"
+          ]
+        },
+        {
+          "id": "seg_03",
+          "visual_type": "avatar",
+          "text": "其实回头看，只要提前看懂下面这三件事，普通本科一样有机会。",
+          "highlight": [
+            "这三件事",
+            "普通本科"
+          ]
+        },
+        {
+          "id": "seg_04",
+          "visual_type": "avatar",
+          "text": "第一件事，选对学院，很多时候比你在本专业死磕还要关键。",
+          "highlight": [
+            "选对学院"
+          ]
+        },
+        {
+          "id": "seg_05",
+          "visual_type": "broll_full",
+          "text": "很多人学机械就只报机械学院，其实不少工科名校都是各院系独立招生的。",
+          "highlight": [
+            "独立招生"
+          ]
+        },
+        {
+          "id": "seg_06",
+          "visual_type": "avatar",
+          "text": "像机械电子这类工科，在北航能投十个左右学院，有些冷门院系门槛低，出路并不差。",
+          "highlight": [
+            "十个左右学院",
+            "冷门院系"
+          ]
+        },
+        {
+          "id": "seg_07",
+          "visual_type": "avatar",
+          "text": "第二件事，大学时间有限，别把精力全耗在长周期的竞赛上。",
+          "highlight": [
+            "时间有限",
+            "竞赛"
+          ]
+        },
+        {
+          "id": "seg_08",
+          "visual_type": "broll_full",
+          "text": "准备一场比赛动辄两三个月，但是保研复试时，导师更看重你的科研经历和论文。",
+          "highlight": [
+            "科研经历",
+            "论文"
+          ]
+        },
+        {
+          "id": "seg_09",
+          "visual_type": "avatar",
+          "text": "在稳住绩点排名和英语六级的前提下，尽早进组出科研成果，性价比高很多。",
+          "highlight": [
+            "绩点排名",
+            "英语六级",
+            "科研成果"
+          ]
+        },
+        {
+          "id": "seg_10",
+          "visual_type": "avatar",
+          "text": "第三件事，选学校和专业时，把城市和地域资源排在前面。",
+          "highlight": [
+            "城市",
+            "地域资源"
+          ]
+        },
+        {
+          "id": "seg_11",
+          "visual_type": "broll_pip",
+          "text": "我当年也拿过其他985的录取，还是选了北京，就是因为周边大厂和实习机会密集。",
+          "highlight": [
+            "北京",
+            "大厂",
+            "实习机会"
+          ]
+        },
+        {
+          "id": "seg_12",
+          "visual_type": "avatar",
+          "text": "我研究生能刷出五段实习，很大程度上就是学校离产业近，课余就能去面试。",
+          "highlight": [
+            "五段实习",
+            "离产业近"
+          ]
+        },
+        {
+          "id": "seg_13",
+          "visual_type": "broll_full",
+          "text": "保研拼的从来不只是埋头苦学，更考验你提前看清规则和选择的能力。",
+          "highlight": [
+            "看清规则",
+            "选择"
+          ]
+        },
+        {
+          "id": "seg_14",
+          "visual_type": "avatar",
+          "text": "如果你也在准备保研或大学规划，点击左下角关注并预约直播，我在直播间把细节讲给你听。",
+          "highlight": [
+            "关注",
+            "预约直播"
+          ]
+        }
+      ]
+    },
+    {
+      "example_id": "gold_01_zb7",
+      "status": "approved_draft",
+      "title": {
+        "id": "opt_1",
+        "line1": "985本科生保研",
+        "line2": "为什么反被双非PK掉"
+      },
+      "tagline": "Baoyan / 985 / Research / Planning",
+      "segments": [
+        {
+          "id": "seg_01",
+          "visual_type": "avatar",
+          "text": "很多985家长以为，孩子考进名校保研就稳了，其实面试场上，本校生被外校双非比下去的案例每年一大堆！",
+          "highlight": [
+            "985",
+            "双非",
+            "保研"
+          ]
+        },
+        {
+          "id": "seg_02",
+          "visual_type": "broll_full",
+          "text": "我做工科保研辅导四年多，每年都有不少985本校的家长来找我，甚至有的已经拿到保研名额，还是很焦虑。",
+          "highlight": [
+            "985",
+            "保研"
+          ]
+        },
+        {
+          "id": "seg_03",
+          "visual_type": "broll_full",
+          "text": "其实回头看，名校本科生在保研里容易踩的坑，主要集中在下面这三件事。",
+          "highlight": [
+            "保研",
+            "名校"
+          ]
+        },
+        {
+          "id": "seg_04",
+          "visual_type": "avatar",
+          "text": "第一件事，很多985本科生心态太稳，反而导致简历空白。",
+          "highlight": [
+            "985",
+            "简历"
+          ]
+        },
+        {
+          "id": "seg_05",
+          "visual_type": "broll_full",
+          "text": "不少本校同学觉得，自己怎么着都能保底留本校，平时就不太重视发论文、做科研。",
+          "highlight": [
+            "论文",
+            "科研"
+          ]
+        },
+        {
+          "id": "seg_06",
+          "visual_type": "broll_full",
+          "text": "但是外校双非和211想冲名校，论文、排名和科研几乎全部拉满，面试时导师拿两份简历一对比，往往更愿意要成果扎实的外校生。",
+          "highlight": [
+            "211",
+            "双非",
+            "论文"
+          ]
+        },
+        {
+          "id": "seg_07",
+          "visual_type": "avatar",
+          "text": "第二件事，名校的普通保研率，其实远没有家长想的那么高。",
+          "highlight": [
+            "保研",
+            "名校"
+          ]
+        },
+        {
+          "id": "seg_08",
+          "visual_type": "broll_full",
+          "text": "就拿北航举个例子，普通保研率其实只有百分之二十多，后面一大批名额都要走卓工计划重新面试竞争。",
+          "highlight": [
+            "北航",
+            "保研",
+            "卓工计划"
+          ]
+        },
+        {
+          "id": "seg_09",
+          "visual_type": "broll_full",
+          "text": "985本身生源强、竞争特别激烈，只要大一大二不小心挂一门课，排名往下掉一大截，马上就会变成保研边缘人。",
+          "highlight": [
+            "985",
+            "保研"
+          ]
+        },
+        {
+          "id": "seg_10",
+          "visual_type": "avatar",
+          "text": "第三件事，千万别抱着保不上就考本校的念头去赌。",
+          "highlight": []
+        },
+        {
+          "id": "seg_11",
+          "visual_type": "broll_full",
+          "text": "现在考研的不确定性太强，分数线一年一个样，很多985本校生连导师名额都留好了，结果初试分数线一涨，还是没考上本校！",
+          "highlight": [
+            "985",
+            "考研",
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_12",
+          "visual_type": "broll_full",
+          "text": "所以哪怕已经进了985，也要趁大一大二稳住绩点排名，提前补齐科研和论文，按外校冲刺的标准去准备。",
+          "highlight": [
+            "985",
+            "论文",
+            "科研"
+          ]
+        },
+        {
+          "id": "seg_13",
+          "visual_type": "avatar",
+          "text": "名校光环只是敲门砖，保研真正拼的，还是你手里实打实的排名和科研产出。",
+          "highlight": [
+            "保研",
+            "科研",
+            "名校"
+          ]
+        },
+        {
+          "id": "seg_14",
+          "visual_type": "avatar",
+          "text": "如果你家孩子也在985或211准备保研，点击左下角关注并预约直播，我在直播间把避坑细节讲给你听。",
+          "highlight": [
+            "985",
+            "211",
+            "保研"
+          ]
+        }
+      ]
+    },
+    {
+      "example_id": "gold_02_zb7",
+      "status": "approved_draft",
+      "title": {
+        "id": "opt_1",
+        "line1": "保研选学校别只看校名",
+        "line2": "选错校区等于白去大城市"
+      },
+      "tagline": "Baoyan / Campus / City / Internship",
+      "segments": [
+        {
+          "id": "seg_01",
+          "visual_type": "avatar",
+          "text": "保研选学校，很多人只盯着是不是985，却忽略了一个能直接决定你毕业出路的细节，那就是学院到底在哪个校区！",
+          "highlight": [
+            "985",
+            "保研",
+            "校区"
+          ]
+        },
+        {
+          "id": "seg_02",
+          "visual_type": "broll_full",
+          "text": "我当年是从双非保研到北航的，读研期间刷了五段大厂实习，对校区位置的影响体会特别深。",
+          "highlight": [
+            "双非",
+            "北航",
+            "保研"
+          ]
+        },
+        {
+          "id": "seg_03",
+          "visual_type": "broll_full",
+          "text": "选学校和学院前，一定要先搞懂下面这三个和校区有关的现实问题。",
+          "highlight": [
+            "校区"
+          ]
+        },
+        {
+          "id": "seg_04",
+          "visual_type": "avatar",
+          "text": "第一件事，偏远新校区，往往意味着读研期间很难出去实习。",
+          "highlight": [
+            "实习",
+            "校区"
+          ]
+        },
+        {
+          "id": "seg_05",
+          "visual_type": "broll_full",
+          "text": "现在很多名校都在郊区或者异地建了新校区，看着牌子很响，但周围既没有大厂也没有产业带。",
+          "highlight": [
+            "大厂",
+            "校区",
+            "名校"
+          ]
+        },
+        {
+          "id": "seg_06",
+          "visual_type": "broll_full",
+          "text": "平时进城单程就要一两个小时，别说日常去公司坐班了，连课余请半天假去线下面试都特别折腾。",
+          "highlight": []
+        },
+        {
+          "id": "seg_07",
+          "visual_type": "avatar",
+          "text": "第二件事，去北京上海读研，核心价值在于离产业近。",
+          "highlight": []
+        },
+        {
+          "id": "seg_08",
+          "visual_type": "broll_full",
+          "text": "拿北航来说，学院路老校区旁边全是头部科技和互联网大厂，步行或者坐几站地铁就能到。",
+          "highlight": [
+            "北航",
+            "大厂",
+            "校区"
+          ]
+        },
+        {
+          "id": "seg_09",
+          "visual_type": "broll_full",
+          "text": "同样是读研三年，住在市中心老校区的同学能多刷两三段高质量实习，秋招简历的厚度完全不在一个量级！",
+          "highlight": [
+            "实习",
+            "校区",
+            "简历"
+          ]
+        },
+        {
+          "id": "seg_10",
+          "visual_type": "avatar",
+          "text": "第三件事，同一所985的不同学院，可能分布在不同校区。",
+          "highlight": [
+            "985",
+            "校区"
+          ]
+        },
+        {
+          "id": "seg_11",
+          "visual_type": "broll_full",
+          "text": "比如有的学院在市中心本部，有的学院却常年在郊区甚至外地研究院，如果你只看学校大名就盲报，录取了才发现位置偏，就很难再换。",
+          "highlight": []
+        },
+        {
+          "id": "seg_12",
+          "visual_type": "broll_full",
+          "text": "除非你目标非常明确，只为了拿名校头衔或者冲扩招降难度，否则填报前一定要先查清培养地点。",
+          "highlight": [
+            "名校"
+          ]
+        },
+        {
+          "id": "seg_13",
+          "visual_type": "avatar",
+          "text": "来大城市读研不是为了挂个城市名，而是为了把身边的产业资源真正变成自己的履历。",
+          "highlight": []
+        },
+        {
+          "id": "seg_14",
+          "visual_type": "avatar",
+          "text": "如果你正在纠结保研选校和学院填报，点击左下角关注并预约直播，我在直播间帮你逐个分析。",
+          "highlight": [
+            "保研"
+          ]
+        }
+      ]
+    },
+    {
+      "example_id": "gold_03_zb7",
+      "status": "approved_draft",
+      "title": {
+        "id": "opt_1",
+        "line1": "同一所985毕业差出3倍薪资",
+        "line2": "决定命运的其实是导师方向"
+      },
+      "tagline": "Baoyan / Advisor / AI / Career",
+      "segments": [
+        {
+          "id": "seg_01",
+          "visual_type": "avatar",
+          "text": "同一所985、同一个学院毕业，有人进大厂拿六七十万，有人只能拿十几万甚至被迫考公，拉开差距的不是学校，而是导师方向！",
+          "highlight": [
+            "985",
+            "大厂",
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_02",
+          "visual_type": "broll_full",
+          "text": "越是工科交叉类的学院，这种两极分化就越明显，甚至比你本科出身的影响还要大得多。",
+          "highlight": []
+        },
+        {
+          "id": "seg_03",
+          "visual_type": "broll_full",
+          "text": "保研选导师之前，下面这三件事一定要提前看明白，不然三年读完很容易走弯路。",
+          "highlight": [
+            "保研",
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_04",
+          "visual_type": "avatar",
+          "text": "第一件事，读研之后，导师的研究方向基本就是你的就业方向。",
+          "highlight": [
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_05",
+          "visual_type": "broll_full",
+          "text": "像生医工、仪器这类交叉学院，里面既有做人工智能和算法的组，也有偏传统生物和硬件的组。",
+          "highlight": [
+            "人工智能",
+            "算法"
+          ]
+        },
+        {
+          "id": "seg_06",
+          "visual_type": "broll_full",
+          "text": "同样背景的学生，跟对算法方向的同学能直接进大厂拿高薪，而沾了传统冷门方向的，毕业时岗位选择面会窄一大截。",
+          "highlight": [
+            "大厂",
+            "算法"
+          ]
+        },
+        {
+          "id": "seg_07",
+          "visual_type": "avatar",
+          "text": "第二件事，一定要警惕那些主页写着做人工智能、其实半路出家的导师。",
+          "highlight": [
+            "导师",
+            "人工智能"
+          ]
+        },
+        {
+          "id": "seg_08",
+          "visual_type": "broll_full",
+          "text": "因为现在人工智能方向相对好发文章，很多原本做机械、制造或传统工科的老师，主页上全写着深度学习、神经网络。",
+          "highlight": [
+            "人工智能"
+          ]
+        },
+        {
+          "id": "seg_09",
+          "visual_type": "broll_full",
+          "text": "但其实他们自己并没有真正的算法项目积累，进去以后指导非常有限，很多学生三年做完传统项目，最后还是转不了行！",
+          "highlight": [
+            "算法"
+          ]
+        },
+        {
+          "id": "seg_10",
+          "visual_type": "avatar",
+          "text": "第三件事，判断导师方向真假，别光看主页介绍，要看他往届学生的真实去向。",
+          "highlight": [
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_11",
+          "visual_type": "broll_full",
+          "text": "你可以提前打听这个课题组近三年毕业的师兄师姐，到底去了哪些公司、干的是什么岗位。",
+          "highlight": []
+        },
+        {
+          "id": "seg_12",
+          "visual_type": "broll_full",
+          "text": "如果十个毕业生里只有一两个转成算法或开发，说明那只是学生自己硬卷出来的，千万别指望进组就能带你转行。",
+          "highlight": [
+            "算法"
+          ]
+        },
+        {
+          "id": "seg_13",
+          "visual_type": "avatar",
+          "text": "保研不是拿到录取通知书就结束了，选对导师方向，才真正决定了你三年后的起点。",
+          "highlight": [
+            "保研",
+            "导师"
+          ]
+        },
+        {
+          "id": "seg_14",
+          "visual_type": "avatar",
+          "text": "如果你也在准备工科保研或纠结怎么套磁选导师，点击左下角关注并预约直播，我在直播间把方法讲透。",
+          "highlight": [
+            "保研",
+            "导师"
+          ]
+        }
+      ]
+    }
+  ]
+}

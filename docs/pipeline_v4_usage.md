@@ -23,18 +23,35 @@
 
 > 统一使用主环境 Python：`PY=/Users/eason/dsh_cache/.venv/bin/python`
 
-### 1. 整合/扩充可复用素材库
+### 1. 整合/扩充可复用素材库（含 `deepseek-flash` 自动看图体检入库）
 ```bash
 # 合并已质检的 Mixkit 新实拍进 broll/index.json（幂等）
 $PY -m pipeline.v4.broll_manager merge-fresh
 
-# 将新找的本地视频或图片标准化裁切为 1080×1366 并沉淀入库
+# ★ 推荐：调用 deepseek-flash 看图自动质检（过滤欧美正脸/国外地标/水印）并打中文标签入库
+$PY -m pipeline.v4.broll_manager vision-ingest /path/to/raw_clip.mp4
+
+# 或手工指定标签标准化裁切为 1080×1366 沉淀入库
 $PY -m pipeline.v4.broll_manager ingest /path/to/clip.mp4 \
   --tags "实验室,科研,论文" --desc "高校实验台科研操作特写"
 ```
 
-### 2. 导入一批待产口播稿
+### 2. 自动挖选题 & 三段式出稿（纯 `deepseek-flash` API，不依赖 Agent）
 ```bash
+# Step 1：从直播转写自动分块挖观点并汇总选题表（产出 topics.json + topics_review.md）
+$PY -m pipeline.v4.step_script_gen mine-topics \
+  --transcript "/path/to/normalized.txt" \
+  --out-dir runs/zb7_auto_topics
+
+# Step 2：针对单个选题跑三段式防 AI 味出稿（原话初稿 → 口语洗稿 → Python 硬校验）
+$PY -m pipeline.v4.step_script_gen write-script \
+  --model deepseek-flash \
+  --out-run-dir runs/zb7_batch01/topic_04 \
+  --topic-brief "选题要点..." \
+  --transcript "/path/to/normalized.txt" \
+  --line-ranges "[[1230,1340],[2080,2110],[2425,2465]]"
+
+# 或导入人工审核通过的 Markdown 稿件
 $PY -m pipeline.v4.import_md_batch \
   --md batches/zb7_batch01/前三条口播稿审核.md \
   --out-batch runs/zb7_batch01

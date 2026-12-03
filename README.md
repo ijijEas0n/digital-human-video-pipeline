@@ -45,6 +45,7 @@
 ├── 成片流水线规划.md                      # v1→v4 复盘、两段式批量化架构与实际运行清单
 ├── configs/
 │   ├── account_baoyan.json              # 账号模板配置（底片轮换池/空镜库/BGM/4:6结构/禁词）
+│   ├── script_examples.json             # 金牌口播范文库（4 篇 Few-Shot 标杆稿，可持续沉淀）
 │   └── voice_preset.json                # 定版 v4 清透播客声音、母带滤镜、混音与发音规范
 ├── docs/
 │   ├── pipeline_v4_usage.md             # v4 批量流水线使用手册与工作台 state.json 协议
@@ -62,9 +63,11 @@
 │   │   └── render.py                    # 竖屏包装渲染器（已修复连续空镜透脸与单声道 -3dB bug）
 │   ├── v4/                              # ★ 正式 v4 批量化 & 工作台友好状态机流水线
 │   │   ├── common.py                    # 配置加载、state.json 状态机、TTS 规范化、声学体检
+│   │   ├── deepseek_client.py           # DeepSeek API 客户端（全链路默认 deepseek-flash 文本+看图）
+│   │   ├── step_script_gen.py           # Step 1-2：直播挖选题 + 三段式防 AI 味 4:6 出稿器
 │   │   ├── step_audio.py                # Phase A：MiniMax + FredTalk 母带 + Whisper + 音频体检
 │   │   ├── whisper_align.py             # 离线 faster-whisper small 词级字幕对齐 worker
-│   │   ├── broll_manager.py             # 素材库整合入库 + 跨视频防重冷却 16 镜调度器
+│   │   ├── broll_manager.py             # 素材库整合 + deepseek-flash 看图体检入库 + 跨视频防重调度
 │   │   ├── step_lipsync.py              # Phase B-1：底片轮换 + 稀疏 5 锚点对口型 + 单段补丁
 │   │   ├── step_render.py               # Phase B-2：0dB 混音渲染 + 自动验收 + 12 帧接触表
 │   │   ├── review_builder.py            # 生成一屏静态批量审片页 batch_review.html
