@@ -1,214 +1,248 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   Archive,
   Check,
   ChevronRight,
-  Film,
+  Copy,
+  FileText,
+  FolderOpen,
+  Loader2,
   MoreHorizontal,
   Play,
   Plus,
-  Radio,
-  Sparkles,
+  RefreshCw,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import type { ReviewStatus, RunSummary } from '../types'
+import { api } from '../api'
+import type { BatchJob, ReviewStatus, RunSummary, TranscriptOption } from '../types'
 
-type FilterTab = 'all' | 'script_pending' | 'producing' | 'video_pending' | 'approved' | 'archived'
-
-const FILTER_TABS: Array<{ id: FilterTab; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'script_pending', label: '待审文案' },
-  { id: 'producing', label: '制作中' },
-  { id: 'video_pending', label: '待审成片' },
-  { id: 'approved', label: '已完成' },
-  { id: 'archived', label: '历史归档' },
-]
-
-const LIFECYCLE_STAGES = ['文案', '制作', '成片', '完成'] as const
-
-function stageIndexOf(status: ReviewStatus): { activeIdx: number; doneCount: number; isError?: boolean; isSpinning?: boolean } {
-  switch (status) {
-    case 'script_pending':
-      return { activeIdx: 0, doneCount: 0 }
-    case 'producing':
-      return { activeIdx: 1, doneCount: 1, isSpinning: true }
-    case 'video_pending':
-      return { activeIdx: 2, doneCount: 2 }
-    case 'reworking':
-      return { activeIdx: 2, doneCount: 2, isSpinning: true }
-    case 'approved':
-      return { activeIdx: 3, doneCount: 4 }
-    case 'failed':
-      return { activeIdx: 1, doneCount: 1, isError: true }
-    case 'script_rejected':
-      return { activeIdx: 0, doneCount: 0 }
-  }
-}
-
-function primaryActionLabel(status: ReviewStatus): { label: string; target: 'script' | 'video' } {
-  if (status === 'video_pending' || status === 'approved' || status === 'reworking') {
-    return { label: status === 'approved' ? '查看成片' : '审核成片', target: 'video' }
-  }
-  return { label: '审核文案', target: 'script' }
-}
-
-function statusPillLabel(status: ReviewStatus): { text: string; tone: string } {
-  switch (status) {
-    case 'script_pending':
-      return { text: '待审文案', tone: 'bg-black/[0.055] text-[#27272a]' }
-    case 'producing':
-      return { text: '制作中', tone: 'bg-[#161618] text-white' }
-    case 'video_pending':
-      return { text: '待审成片', tone: 'bg-black/[0.08] text-[#161618]' }
-    case 'reworking':
-      return { text: '返工中', tone: 'bg-[#161618] text-white' }
-    case 'approved':
-      return { text: '已完成', tone: 'bg-emerald-50 text-emerald-700' }
-    case 'failed':
-      return { text: '异常', tone: 'bg-red-50 text-red-700' }
-    case 'script_rejected':
-      return { text: '不采用', tone: 'bg-black/[0.04] text-[#9c9ca5]' }
-  }
-}
-
-function LifecycleTrack({ status }: { status: ReviewStatus }) {
-  const { activeIdx, doneCount, isError, isSpinning } = stageIndexOf(status)
-  return (
-    <div className="flex items-center gap-0">
-      {LIFECYCLE_STAGES.map((label, idx) => {
-        const isDone = idx < doneCount
-        const isCurrent = idx === activeIdx && !isDone
-        const lineFilled = idx < doneCount
-        return (
-          <div key={label} className="flex items-center">
-            <div className="flex flex-col items-center gap-1">
-              <div
-                className={`relative flex size-4 items-center justify-center rounded-full transition-colors ${
-                  isError && isCurrent
-                    ? 'bg-red-600 text-white'
-                    : isDone
-                      ? 'bg-[#161618] text-white'
-                      : isCurrent
-                        ? 'border-[1.5px] border-[#161618] bg-white'
-                        : 'border border-black/[0.15] bg-[#f4f4f6]'
-                }`}
-              >
-                {isDone ? (
-                  <Check className="size-2.5 stroke-[2.8]" />
-                ) : isError && isCurrent ? (
-                  <AlertCircle className="size-2.5" />
-                ) : isCurrent ? (
-                  <span
-                    className={`size-1.5 rounded-full bg-[#161618] ${isSpinning ? 'animate-pulse' : ''}`}
-                  />
-                ) : null}
-              </div>
-              <span
-                className={`text-[10.5px] leading-none ${
-                  isDone || isCurrent ? 'font-medium text-[#161618]' : 'text-[#a1a1aa]'
-                }`}
-              >
-                {label}
-              </span>
-            </div>
-            {idx < LIFECYCLE_STAGES.length - 1 && (
-              <div className="mx-1.5 -mt-3.5 h-[1.5px] w-9 overflow-hidden rounded-full bg-black/[0.08]">
-                {lineFilled ? (
-                  <div className="h-full w-full bg-[#161618]" />
-                ) : isSpinning && idx === activeIdx ? (
-                  <div className="xm-progress-shimmer h-full w-full" />
-                ) : null}
-              </div>
-            )}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
+type FilterTab = 'all' | 'script_pending' | 'producing' | 'video_pending' | 'approved' | 'failed' | 'archived'
 
 interface Props {
   runs: RunSummary[]
-  transcripts: Array<{ path: string; label: string }>
+  archivedRuns: RunSummary[]
+  batchJobs: BatchJob[]
+  loading: boolean
   onOpenScript: (runId: string) => void
   onOpenVideo: (runId: string) => void
+  onRefresh: () => void
 }
 
-export function OverviewPage({ runs, transcripts, onOpenScript, onOpenVideo }: Props) {
+const STAGE_STEPS = ['文案', '制作', '成片', '完成']
+
+function getStageProgress(status: ReviewStatus, hasVideo: boolean): {
+  completed: number
+  activeIdx: number
+  isRunning: boolean
+  isFailed: boolean
+} {
+  switch (status) {
+    case 'script_pending':
+    case 'script_rejected':
+      return { completed: 0, activeIdx: 0, isRunning: false, isFailed: false }
+    case 'producing':
+      return { completed: 1, activeIdx: 1, isRunning: true, isFailed: false }
+    case 'reworking':
+      return { completed: 2, activeIdx: 2, isRunning: true, isFailed: false }
+    case 'video_pending':
+      return { completed: 2, activeIdx: 2, isRunning: false, isFailed: false }
+    case 'approved':
+      return { completed: 4, activeIdx: 3, isRunning: false, isFailed: false }
+    case 'failed':
+      return { completed: hasVideo ? 2 : 1, activeIdx: hasVideo ? 2 : 1, isRunning: false, isFailed: true }
+  }
+}
+
+function primaryCtaLabel(status: ReviewStatus): string {
+  switch (status) {
+    case 'script_pending':
+      return '审核文案'
+    case 'producing':
+    case 'reworking':
+      return '查看进度'
+    case 'video_pending':
+      return '审核成片'
+    case 'approved':
+      return '查看成片'
+    case 'failed':
+      return '查看问题'
+    case 'script_rejected':
+      return '查看文案'
+  }
+}
+
+function statusMetaLabel(run: RunSummary): string {
+  if (run.review_status === 'producing') return run.active_job?.progress_label || '正在制作'
+  if (run.review_status === 'reworking') return run.active_job?.progress_label || '正在返工'
+  if (run.review_status === 'failed') return '制作异常'
+  if (run.review_status === 'approved') return `已通过 · v${run.approved_video_version || run.video_version || 1}`
+  if (run.review_status === 'video_pending') return '待审成片'
+  if (run.review_status === 'script_rejected') return '已放弃'
+  return '待审文案'
+}
+
+export function OverviewPage({
+  runs,
+  archivedRuns,
+  batchJobs,
+  loading,
+  onOpenScript,
+  onOpenVideo,
+  onRefresh,
+}: Props) {
   const prefersReduced = useReducedMotion()
   const [tab, setTab] = useState<FilterTab>('all')
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null)
-  const [advancedId, setAdvancedId] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
-  const [selectedLive, setSelectedLive] = useState(transcripts[0]?.path || '')
-  const [batchCount, setBatchCount] = useState<3 | 5 | 8>(5)
-  const [phase2Toast, setPhase2Toast] = useState<string | null>(null)
+  const [transcripts, setTranscripts] = useState<TranscriptOption[]>([])
+  const [selectedTranscript, setSelectedTranscript] = useState('')
+  const [topicCount, setTopicCount] = useState(5)
+  const [submittingBatch, setSubmittingBatch] = useState(false)
+  const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [toast, setToast] = useState<string | null>(null)
 
-  const counts = useMemo(() => {
-    const map: Record<FilterTab, number> = {
+  const flash = (msg: string) => {
+    setToast(msg)
+    setTimeout(() => setToast(null), 3200)
+  }
+
+  useEffect(() => {
+    if (!createOpen) return
+    api
+      .listTranscripts()
+      .then((r) => {
+        setTranscripts(r.transcripts || [])
+        const firstValid = (r.transcripts || []).find((t) => t.valid)
+        if (!selectedTranscript && firstValid) {
+          setSelectedTranscript(firstValid.path)
+        }
+      })
+      .catch(() => {})
+  }, [createOpen])
+
+  // Formal homepage counts NEVER include archived legacy runs
+  const counts = useMemo(
+    () => ({
       all: runs.length,
       script_pending: runs.filter((r) => r.review_status === 'script_pending').length,
       producing: runs.filter((r) => r.review_status === 'producing' || r.review_status === 'reworking').length,
       video_pending: runs.filter((r) => r.review_status === 'video_pending').length,
       approved: runs.filter((r) => r.review_status === 'approved').length,
-      archived: runs.filter((r) => r.is_archived).length,
-    }
-    return map
-  }, [runs])
+      failed: runs.filter((r) => r.review_status === 'failed').length,
+      archived: archivedRuns.length,
+    }),
+    [runs, archivedRuns]
+  )
 
-  const visibleRuns = useMemo(() => {
+  const filtered = useMemo(() => {
+    if (tab === 'archived') return archivedRuns
     if (tab === 'all') return runs
-    if (tab === 'archived') return runs.filter((r) => r.is_archived)
-    if (tab === 'producing') return runs.filter((r) => r.review_status === 'producing' || r.review_status === 'reworking')
+    if (tab === 'producing') {
+      return runs.filter((r) => r.review_status === 'producing' || r.review_status === 'reworking')
+    }
     return runs.filter((r) => r.review_status === tab)
-  }, [runs, tab])
+  }, [runs, archivedRuns, tab])
 
-  const notifyPhase2 = (msg: string) => {
-    setPhase2Toast(msg)
-    setTimeout(() => setPhase2Toast(null), 2600)
+  const activeBatchJobs = useMemo(
+    () => batchJobs.filter((b) => b.status === 'queued' || b.status === 'running' || b.status === 'failed').slice(0, 2),
+    [batchJobs]
+  )
+
+  const handleCardPrimary = (run: RunSummary) => {
+    if (run.review_status === 'producing' || run.review_status === 'reworking' || run.review_status === 'failed') {
+      setExpandedRunId((cur) => (cur === run.run_id ? null : run.run_id))
+      return
+    }
+    if (run.review_status === 'video_pending' || run.review_status === 'approved') {
+      onOpenVideo(run.run_id)
+      return
+    }
+    onOpenScript(run.run_id)
   }
 
-  return (
-    <motion.div
-      initial={prefersReduced ? false : { opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={prefersReduced ? undefined : { opacity: 0, y: -6 }}
-      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-      className="flex h-full flex-col overflow-hidden"
-    >
-      {/* Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/75 px-7 py-4 backdrop-blur-md">
-        <div className="flex items-center gap-4">
-          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[#161618]">
-            数字人口播
-          </h1>
+  const handleRetry = async (runId: string) => {
+    setRetryingId(runId)
+    try {
+      await api.retryRun(runId)
+      flash('已从断点重新启动任务')
+      onRefresh()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '重试失败')
+    } finally {
+      setRetryingId(null)
+    }
+  }
 
-          {/* Animated Segmented Filter Pills */}
+  const handleCreateBatch = async () => {
+    if (!selectedTranscript) {
+      flash('请先选择一场可用的直播文字稿')
+      return
+    }
+    setSubmittingBatch(true)
+    try {
+      await api.createLivestreamBatch(selectedTranscript, topicCount)
+      setCreateOpen(false)
+      setTab('all')
+      flash('已开始从直播提炼并批量写稿，完成后将逐条出现在待审文案中')
+      onRefresh()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '提交失败')
+    } finally {
+      setSubmittingBatch(false)
+    }
+  }
+
+  const handleExportUtility = async (run: RunSummary, action: 'copy_clipboard' | 'reveal_finder') => {
+    setMenuOpenId(null)
+    try {
+      const res = await api.runApprovedAction(run.run_id, action)
+      flash(action === 'copy_clipboard' ? `已复制成品文件：${res.path}` : '已在访达中定位成品文件')
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '操作未允许')
+    }
+  }
+
+  const tabs: { id: FilterTab; label: string; count: number }[] = [
+    { id: 'all', label: '全部', count: counts.all },
+    { id: 'script_pending', label: '待审文案', count: counts.script_pending },
+    { id: 'producing', label: '制作中', count: counts.producing },
+    { id: 'video_pending', label: '待审成片', count: counts.video_pending },
+    { id: 'approved', label: '已完成', count: counts.approved },
+    ...(counts.failed > 0 ? [{ id: 'failed' as const, label: '异常', count: counts.failed }] : []),
+  ]
+
+  return (
+    <div className="flex h-full flex-col">
+      {/* Top Bar */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/80 px-6 py-3.5 backdrop-blur-md">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-[17px] font-semibold tracking-[-0.02em] text-[#141416]">数字人口播</h1>
           <div className="flex items-center gap-0.5 rounded-full bg-[#efeff2] p-1">
-            {FILTER_TABS.map((t) => {
+            {tabs.map((t) => {
               const active = tab === t.id
               return (
                 <button
                   key={t.id}
                   type="button"
                   onClick={() => setTab(t.id)}
-                  className={`relative flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors ${
-                    active ? 'text-[#161618]' : 'text-[#71717a] hover:text-[#161618]'
+                  className={`relative flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+                    active ? 'text-[#141416]' : 'text-[#71717a] hover:text-[#141416]'
                   }`}
                 >
                   {active && (
                     <motion.span
                       layoutId="overview-filter-pill"
-                      transition={prefersReduced ? { duration: 0 } : { type: 'spring', stiffness: 420, damping: 34 }}
-                      className="absolute inset-0 rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                      className="absolute inset-0 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
                     />
                   )}
                   <span className="relative z-10">{t.label}</span>
-                  {counts[t.id] > 0 && (
-                    <span className={`relative z-10 font-mono text-[10.5px] ${active ? 'text-[#52525b]' : 'text-[#a1a1aa]'}`}>
-                      {counts[t.id]}
+                  {t.count > 0 && (
+                    <span className={`relative z-10 font-mono text-[11px] ${active ? 'text-[#141416]/65' : 'text-[#a1a1aa]'}`}>
+                      {t.count}
                     </span>
                   )}
                 </button>
@@ -217,317 +251,536 @@ export function OverviewPage({ runs, transcripts, onOpenScript, onOpenVideo }: P
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            if (!selectedLive && transcripts[0]) setSelectedLive(transcripts[0].path)
-            setCreateOpen(true)
-          }}
-          className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[13px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
-        >
-          <Plus className="size-4" />
-          从直播创作
-        </button>
+        <div className="flex items-center gap-2">
+          {/* Isolated Historical Archive Entry */}
+          <button
+            type="button"
+            onClick={() => setTab(tab === 'archived' ? 'all' : 'archived')}
+            className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium transition ${
+              tab === 'archived'
+                ? 'border-[#161618] bg-[#161618] text-white'
+                : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25 hover:text-[#161618]'
+            }`}
+          >
+            <Archive className="size-3.5" />
+            历史归档
+            {counts.archived > 0 && (
+              <span className={`font-mono text-[11px] ${tab === 'archived' ? 'text-white/75' : 'text-[#9c9ca5]'}`}>
+                {counts.archived}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[13px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
+          >
+            <Plus className="size-4" />
+            从直播创作
+          </button>
+        </div>
       </header>
 
-      {/* Honest Phase 2 Notice Toast */}
+      {/* Toast */}
       <AnimatePresence>
-        {phase2Toast && (
+        {toast && (
           <motion.div
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
-            className="mx-7 mt-3 flex items-center justify-between rounded-xl border border-black/[0.08] bg-[#161618] px-4 py-2 text-[12.5px] text-white"
+            className="mx-6 mt-3 flex items-center justify-between rounded-xl bg-[#161618] px-4 py-2.5 text-[12.5px] text-white"
           >
-            <span>{phase2Toast}</span>
-            <button type="button" onClick={() => setPhase2Toast(null)} className="text-white/60 hover:text-white">
+            <span>{toast}</span>
+            <button type="button" onClick={() => setToast(null)} className="text-white/60 hover:text-white">
               <X className="size-3.5" />
             </button>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Horizontal Long Cards List */}
-      <div className="flex-1 overflow-y-auto px-7 py-5">
-        <div className="mx-auto flex max-w-[1180px] flex-col gap-3">
-          {visibleRuns.map((run, idx) => {
-            const cta = primaryActionLabel(run.review_status)
-            const pill = statusPillLabel(run.review_status)
-            const latestVer = run.versions[run.versions.length - 1]?.version
-            const isMenuOpen = menuOpenId === run.run_id
-            const showAdvanced = advancedId === run.run_id
+      {/* Active Livestream Creation Batch Banner */}
+      {activeBatchJobs.length > 0 && tab !== 'archived' && (
+        <div className="mx-auto w-full max-w-[1040px] space-y-2 px-6 pt-4">
+          {activeBatchJobs.map((bj) => (
+            <div
+              key={bj.job_id}
+              className="flex items-center justify-between gap-3 rounded-2xl border border-black/[0.08] bg-white px-4 py-3 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.08)]"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                {bj.status === 'failed' ? (
+                  <AlertCircle className="size-4 shrink-0 text-red-600" />
+                ) : (
+                  <Loader2 className="size-4 shrink-0 animate-spin text-[#161618]" />
+                )}
+                <div className="min-w-0">
+                  <div className="truncate text-[13px] font-medium text-[#161618]">
+                    {bj.live_name} · {bj.progress_label}
+                  </div>
+                  <div className="mt-0.5 text-[11.5px] text-[#71717a]">
+                    已生成 {bj.created_runs.length} / {bj.num_topics} 条
+                    {bj.failed_topics.length > 0 ? ` · ${bj.failed_topics.length} 条需单独重试` : ''}
+                  </div>
+                </div>
+              </div>
+              {bj.status === 'failed' && (
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(true)}
+                  className="shrink-0 cursor-pointer rounded-full border border-black/[0.12] px-3 py-1 text-[12px] font-medium text-[#161618] hover:bg-[#f2f2f4]"
+                >
+                  重新提交
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
-            return (
-              <motion.article
-                key={run.run_id}
-                initial={prefersReduced ? false : { opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.22, delay: Math.min(idx * 0.03, 0.18), ease: [0.22, 1, 0.36, 1] }}
-                className="xm-card-outer"
-              >
-                <div className="xm-card-inner px-4 py-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-4 lg:flex-nowrap">
-                    {/* Left: Vertical 3:4 Cover + Title + Meta */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => (cta.target === 'video' ? onOpenVideo(run.run_id) : onOpenScript(run.run_id))}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') cta.target === 'video' ? onOpenVideo(run.run_id) : onOpenScript(run.run_id)
-                      }}
-                      className="group flex min-w-0 flex-1 cursor-pointer items-center gap-4 outline-none"
-                    >
-                      {/* Cover */}
-                      <div className="relative h-[72px] w-[54px] shrink-0 overflow-hidden rounded-[10px] border border-black/[0.07] bg-[#f1f1f3]">
-                        {run.cover_url ? (
-                          <>
-                            <img src={run.cover_url} alt="" className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]" />
-                            <span className="absolute right-1 bottom-1 flex size-4.5 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-xs">
-                              <Play className="ml-0.5 size-2.5 fill-current" />
-                            </span>
-                          </>
-                        ) : (
-                          <div className="flex h-full w-full flex-col justify-between p-2">
-                            <div className="flex items-center justify-between">
-                              <span className="size-1.5 rounded-full bg-[#161618]/30" />
-                              <Film className="size-2.5 text-[#a1a1aa]" />
-                            </div>
-                            <div className="space-y-1">
-                              <div className="h-1 w-full rounded-full bg-black/[0.12]" />
-                              <div className="h-1 w-4/5 rounded-full bg-black/[0.08]" />
-                              <div className="h-1 w-3/5 rounded-full bg-black/[0.06]" />
+      {/* Archive Context Sub-bar */}
+      {tab === 'archived' && (
+        <div className="mx-auto flex w-full max-w-[1040px] items-center justify-between px-6 pt-4 text-[12.5px] text-[#71717a]">
+          <div className="flex items-center gap-2">
+            <Archive className="size-3.5" />
+            <span>历史归档仅用于回看与只读体验，不计入正式待办队列，也不会被新操作覆盖。</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTab('all')}
+            className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-3 py-1 text-[12px] text-[#161618] hover:bg-[#f4f4f6]"
+          >
+            返回正式列表
+          </button>
+        </div>
+      )}
+
+      {/* Horizontal Long Cards Feed */}
+      <div className="flex-1 overflow-y-auto px-6 py-5">
+        <div className="mx-auto max-w-[1040px] space-y-3">
+          {loading && runs.length === 0 && archivedRuns.length === 0 ? (
+            <div className="flex items-center justify-center py-24 text-[13px] text-[#9c9ca5]">
+              <Loader2 className="mr-2 size-4 animate-spin" />
+              正在加载任务…
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="xm-surface-card flex flex-col items-center justify-center px-6 py-20 text-center">
+              <div className="flex size-12 items-center justify-center rounded-2xl bg-[#f2f2f4] text-[#52525b]">
+                <FileText className="size-5" />
+              </div>
+              <div className="mt-4 text-[15px] font-semibold text-[#161618]">
+                {tab === 'all' ? '还没有正式生产中的视频' : '该分类下暂无任务'}
+              </div>
+              <p className="mt-1.5 text-[13px] text-[#71717a]">
+                {tab === 'all'
+                  ? '从一场已有直播提炼选题并批量出稿，审核通过后自动出片'
+                  : '切换筛选条件或从直播新建一批口播稿'}
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(true)}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[13px] font-medium text-white hover:bg-[#2c2c30]"
+                >
+                  <Plus className="size-4" />
+                  从直播创作
+                </button>
+                {tab !== 'archived' && archivedRuns.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTab('archived')}
+                    className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.1] bg-white px-4 text-[13px] font-medium text-[#3f3f46] hover:border-black/25 hover:text-[#161618]"
+                  >
+                    <Archive className="size-3.5" />
+                    查看历史归档（{archivedRuns.length}）
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            filtered.map((run, idx) => {
+              const prog = getStageProgress(run.review_status, run.has_cover)
+              const ctaText = primaryCtaLabel(run.review_status)
+              const isVideoStage = run.review_status === 'video_pending' || run.review_status === 'approved'
+              const isExpanded = expandedRunId === run.run_id
+              const versionLabel =
+                run.versions.length > 1
+                  ? `v1–${run.versions[run.versions.length - 1].version}`
+                  : run.versions.length === 1
+                    ? run.versions[0].version
+                    : null
+
+              return (
+                <motion.div
+                  key={run.run_id}
+                  initial={prefersReduced ? false : { opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.2) }}
+                  className="xm-card-outer"
+                >
+                  <div className="xm-card-inner relative overflow-hidden">
+                    <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:flex-nowrap">
+                      {/* Left: Compact Cover / Doc Thumbnail + Title + Single Concise Meta Line */}
+                      <button
+                        type="button"
+                        onClick={() => handleCardPrimary(run)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3.5 text-left"
+                      >
+                        {run.has_cover && run.cover_url ? (
+                          <div className="relative h-[62px] w-[46px] shrink-0 overflow-hidden rounded-[9px] bg-[#161618] ring-1 ring-black/[0.08]">
+                            <img src={run.cover_url} alt="" className="h-full w-full object-cover" />
+                            <div className="absolute right-1 bottom-1 flex size-4 items-center justify-center rounded-full bg-black/65 text-white">
+                              <Play className="size-2.5 fill-current" />
                             </div>
                           </div>
+                        ) : (
+                          <div className="flex h-[62px] w-[46px] shrink-0 items-center justify-center rounded-[9px] border border-black/[0.06] bg-[#f4f4f6] text-[#8a8a92]">
+                            <FileText className="size-4" />
+                          </div>
                         )}
-                      </div>
 
-                      {/* Title & Compact Metadata */}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h2 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[#161618] group-hover:text-black">
-                            {run.title_line1}
-                          </h2>
-                          {run.title_line2 && (
-                            <span className="truncate text-[13px] font-normal text-[#71717a]">
-                              {run.title_line2}
-                            </span>
-                          )}
-                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <h2 className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-[#141416]">
+                              {run.title_line1}
+                            </h2>
+                            {run.title_line2 && (
+                              <span className="truncate text-[13px] text-[#71717a]">{run.title_line2}</span>
+                            )}
+                          </div>
 
-                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-[#71717a]">
-                          <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${pill.tone}`}>
-                            {pill.text}
-                          </span>
-                          <span>{run.live_name}</span>
-                          {run.duration_sec > 0 ? (
-                            <>
-                              <span className="text-black/20">·</span>
-                              <span className="font-mono text-[11.5px]">{Math.round(run.duration_sec)}秒</span>
-                            </>
-                          ) : run.spoken_chars > 0 ? (
-                            <>
-                              <span className="text-black/20">·</span>
-                              <span className="font-mono text-[11.5px]">{run.spoken_chars}字</span>
-                            </>
-                          ) : null}
-                          {latestVer && (
-                            <>
-                              <span className="text-black/20">·</span>
-                              <span className="rounded bg-[#f2f2f4] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[#3f3f46]">
-                                {run.versions.length > 1 ? `v1–${latestVer}` : latestVer}
-                              </span>
-                            </>
-                          )}
-                          {run.is_archived && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-black/[0.08] bg-[#f8f8f9] px-2 py-0.5 text-[10.5px] text-[#71717a]">
-                              <Archive className="size-2.5" />
-                              历史样本
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Middle: Lightweight 4-Stage Lifecycle Track */}
-                    <div className="hidden shrink-0 xl:block">
-                      <LifecycleTrack status={run.review_status} />
-                    </div>
-
-                    {/* Right: Primary Action + Quiet Overflow Menu */}
-                    <div className="relative flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => (cta.target === 'video' ? onOpenVideo(run.run_id) : onOpenScript(run.run_id))}
-                        className={`flex h-9 cursor-pointer items-center gap-1 rounded-full px-4 text-[12.5px] font-medium transition active:scale-[0.98] ${
-                          cta.target === 'video'
-                            ? 'bg-[#161618] text-white hover:bg-[#2c2c30]'
-                            : 'border border-black/[0.12] bg-white text-[#161618] hover:border-black/25 hover:bg-[#f8f8f9]'
-                        }`}
-                      >
-                        {cta.label}
-                        <ChevronRight className="size-3.5 opacity-70" />
-                      </button>
-
-                      <button
-                        type="button"
-                        aria-label="更多操作"
-                        onClick={() => setMenuOpenId(isMenuOpen ? null : run.run_id)}
-                        className="flex size-9 cursor-pointer items-center justify-center rounded-full border border-black/[0.07] bg-white text-[#71717a] transition hover:border-black/20 hover:text-[#161618]"
-                      >
-                        <MoreHorizontal className="size-4" />
-                      </button>
-
-                      {/* Quiet Overflow Popover */}
-                      <AnimatePresence>
-                        {isMenuOpen && (
-                          <motion.div
-                            initial={{ opacity: 0, scale: 0.96, y: -4 }}
-                            animate={{ opacity: 1, scale: 1, y: 0 }}
-                            exit={{ opacity: 0, scale: 0.96, y: -4 }}
-                            transition={{ duration: 0.14 }}
-                            className="absolute top-11 right-0 z-30 w-40 rounded-2xl border border-black/[0.08] bg-white/95 p-1.5 shadow-[0_12px_32px_-12px_rgba(0,0,0,0.18)] backdrop-blur-md"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMenuOpenId(null)
-                                onOpenScript(run.run_id)
-                              }}
-                              className="flex w-full cursor-pointer items-center rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f4f4f6]"
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[#71717a]">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                                run.review_status === 'failed'
+                                  ? 'bg-red-50 text-red-700'
+                                  : run.review_status === 'approved'
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : prog.isRunning
+                                      ? 'bg-[#161618] text-white'
+                                      : 'bg-[#f2f2f4] text-[#3f3f46]'
+                              }`}
                             >
-                              查看文案
-                            </button>
-                            {run.has_cover && (
+                              {prog.isRunning && <Loader2 className="size-2.5 animate-spin" />}
+                              {statusMetaLabel(run)}
+                            </span>
+                            <span>{run.live_name}</span>
+                            {run.duration_sec > 0 ? (
+                              <>
+                                <span className="text-black/15">·</span>
+                                <span className="font-mono">{Math.round(run.duration_sec)}秒</span>
+                              </>
+                            ) : run.spoken_chars > 0 ? (
+                              <>
+                                <span className="text-black/15">·</span>
+                                <span className="font-mono">{run.spoken_chars}字</span>
+                              </>
+                            ) : null}
+                            {versionLabel && (
+                              <>
+                                <span className="text-black/15">·</span>
+                                <span className="font-mono text-[#52525b]">{versionLabel}</span>
+                              </>
+                            )}
+                            {run.is_archived && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-black/[0.08] px-1.5 py-0.5 text-[10.5px] text-[#8a8a92]">
+                                只读归档
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+
+                      {/* Middle: Lightweight 4-Stage Lifecycle Track */}
+                      <div className="hidden items-center gap-1 lg:flex">
+                        {STAGE_STEPS.map((label, sIdx) => {
+                          const done = sIdx < prog.completed
+                          const active = sIdx === prog.activeIdx && !done
+                          const failedHere = active && prog.isFailed
+                          return (
+                            <div key={label} className="flex items-center">
+                              <div className="flex flex-col items-center gap-1">
+                                <div
+                                  className={`flex size-[18px] items-center justify-center rounded-full transition-colors ${
+                                    done
+                                      ? 'bg-[#161618] text-white'
+                                      : failedHere
+                                        ? 'border-[1.5px] border-red-600 bg-red-50 text-red-600'
+                                        : active
+                                          ? 'border-[1.5px] border-[#161618] bg-white'
+                                          : 'border border-black/[0.15] bg-white'
+                                  }`}
+                                >
+                                  {done ? (
+                                    <Check className="size-2.5 stroke-[2.8]" />
+                                  ) : failedHere ? (
+                                    <span className="text-[9px] font-bold">!</span>
+                                  ) : active ? (
+                                    <span className={`size-1.5 rounded-full bg-[#161618] ${prog.isRunning ? 'animate-pulse' : ''}`} />
+                                  ) : null}
+                                </div>
+                                <span
+                                  className={`text-[10.5px] ${
+                                    failedHere
+                                      ? 'font-medium text-red-600'
+                                      : done || active
+                                        ? 'font-medium text-[#161618]'
+                                        : 'text-[#a1a1aa]'
+                                  }`}
+                                >
+                                  {label}
+                                </span>
+                              </div>
+                              {sIdx < STAGE_STEPS.length - 1 && (
+                                <div className="relative -mt-4 mx-1.5 h-[1.5px] w-7 overflow-hidden rounded-full bg-black/[0.09]">
+                                  {sIdx < prog.completed - 1 && <div className="h-full w-full bg-[#161618]" />}
+                                  {sIdx === prog.activeIdx - 1 && prog.isRunning && (
+                                    <div className="xm-progress-shimmer h-full w-full" />
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      {/* Right: Stage-Accurate Primary CTA + Compact Overflow Menu */}
+                      <div className="relative flex shrink-0 items-center gap-1.5">
+                        {run.review_status === 'failed' && !run.is_archived && (
+                          <button
+                            type="button"
+                            disabled={retryingId === run.run_id}
+                            onClick={() => handleRetry(run.run_id)}
+                            className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full bg-[#161618] px-3.5 text-[12.5px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
+                          >
+                            {retryingId === run.run_id ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="size-3.5" />
+                            )}
+                            重试
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleCardPrimary(run)}
+                          className={`flex h-[34px] cursor-pointer items-center gap-1 rounded-full px-3.5 text-[12.5px] font-medium transition active:scale-[0.98] ${
+                            isVideoStage
+                              ? 'bg-[#161618] text-white hover:bg-[#2c2c30]'
+                              : 'border border-black/[0.11] bg-white text-[#161618] hover:border-black/30 hover:bg-[#f6f6f7]'
+                          }`}
+                        >
+                          {ctaText}
+                          <ChevronRight className="size-3.5 opacity-65" />
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-label="更多操作"
+                          onClick={() => setMenuOpenId((cur) => (cur === run.run_id ? null : run.run_id))}
+                          className="flex size-[34px] cursor-pointer items-center justify-center rounded-full text-[#71717a] transition hover:bg-black/[0.045] hover:text-[#161618]"
+                        >
+                          <MoreHorizontal className="size-4" />
+                        </button>
+
+                        <AnimatePresence>
+                          {menuOpenId === run.run_id && (
+                            <motion.div
+                              initial={{ opacity: 0, scale: 0.96, y: -4 }}
+                              animate={{ opacity: 1, scale: 1, y: 0 }}
+                              exit={{ opacity: 0, scale: 0.96, y: -4 }}
+                              transition={{ duration: 0.14 }}
+                              className="absolute top-10 right-0 z-30 w-44 rounded-2xl border border-black/[0.08] bg-white/95 p-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.16)] backdrop-blur-md"
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
                                   setMenuOpenId(null)
-                                  onOpenVideo(run.run_id)
+                                  onOpenScript(run.run_id)
                                 }}
-                                className="flex w-full cursor-pointer items-center rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f4f4f6]"
+                                className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f2f2f4]"
                               >
-                                查看成片
+                                <FileText className="size-3.5 text-[#71717a]" />
+                                查看文案
                               </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMenuOpenId(null)
-                                setAdvancedId(showAdvanced ? null : run.run_id)
-                              }}
-                              className="flex w-full cursor-pointer items-center rounded-xl px-3 py-2 text-left text-[12.5px] text-[#71717a] hover:bg-[#f4f4f6] hover:text-[#161618]"
-                            >
-                              {showAdvanced ? '收起高级详情' : '高级详情'}
-                            </button>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+                              {run.has_cover && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMenuOpenId(null)
+                                    onOpenVideo(run.run_id)
+                                  }}
+                                  className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f2f2f4]"
+                                >
+                                  <Play className="size-3.5 text-[#71717a]" />
+                                  查看成片
+                                </button>
+                              )}
+                              {run.review_status === 'approved' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportUtility(run, 'reveal_finder')}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f2f2f4]"
+                                  >
+                                    <FolderOpen className="size-3.5 text-[#71717a]" />
+                                    在访达中显示
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportUtility(run, 'copy_clipboard')}
+                                    className="flex w-full cursor-pointer items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] text-[#27272a] hover:bg-[#f2f2f4]"
+                                  >
+                                    <Copy className="size-3.5 text-[#71717a]" />
+                                    复制成品文件
+                                  </button>
+                                </>
+                              )}
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
                     </div>
-                  </div>
 
-                  {/* Optional Folded Technical Details (hidden by default!) */}
-                  <AnimatePresence>
-                    {showAdvanced && (
-                      <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: 'auto' }}
-                        exit={{ opacity: 0, height: 0 }}
-                        className="overflow-hidden"
-                      >
-                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.05] pt-2.5 font-mono text-[11px] text-[#71717a]">
-                          <div className="flex flex-wrap items-center gap-3">
-                            <span>ID: {run.name}</span>
-                            <span>配音: {run.nodes.audio.metric}</span>
-                            <span>画面: {run.nodes.broll.metric}</span>
-                            <span>成片: {run.nodes.render.metric}</span>
-                            <span>累计费用: ¥{run.cost_total.toFixed(2)}</span>
+                    {/* Subtle Shimmer Bottom Rail When Producing / Reworking */}
+                    {prog.isRunning && <div className="xm-progress-shimmer h-[2px] w-full" />}
+
+                    {/* Expandable Live Progress / Error Detail Panel */}
+                    <AnimatePresence>
+                      {isExpanded && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          exit={{ opacity: 0, height: 0 }}
+                          className="overflow-hidden border-t border-black/[0.055] bg-[#fafafa]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-[12.5px]">
+                            {run.review_status === 'failed' ? (
+                              <>
+                                <div className="flex min-w-0 items-start gap-2.5 text-red-700">
+                                  <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                                  <div>
+                                    <div className="font-medium">
+                                      {run.error_info?.message_zh || '制作过程出现异常，已安全暂停'}
+                                    </div>
+                                    <div className="mt-0.5 text-[11.5px] text-[#71717a]">
+                                      已完成的步骤结果均已保留，可直接从断点重试或查看文案调整。
+                                    </div>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenScript(run.run_id)}
+                                    className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3 text-[12px] text-[#3f3f46] hover:text-[#161618]"
+                                  >
+                                    查看文案
+                                  </button>
+                                  {!run.is_archived && (
+                                    <button
+                                      type="button"
+                                      disabled={retryingId === run.run_id}
+                                      onClick={() => handleRetry(run.run_id)}
+                                      className="h-8 cursor-pointer rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+                                    >
+                                      从断点继续
+                                    </button>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex items-center gap-2.5 text-[#27272a]">
+                                  <Loader2 className="size-4 animate-spin text-[#161618]" />
+                                  <span>{run.active_job?.progress_label || '后台正在依次完成配音、画面与成片合成'}</span>
+                                </div>
+                                <div className="flex items-center gap-2 text-[11.5px] text-[#71717a]">
+                                  <span>配音：{run.nodes.audio.status === 'done' ? '完成' : run.nodes.audio.status === 'running' ? '进行中' : '等待'}</span>
+                                  <span>·</span>
+                                  <span>画面：{run.nodes.broll.status === 'done' ? '完成' : run.nodes.broll.status === 'running' ? '进行中' : '等待'}</span>
+                                  <span>·</span>
+                                  <span>口型：{run.nodes.lipsync.status === 'done' ? '完成' : run.nodes.lipsync.status === 'running' ? '进行中' : '等待'}</span>
+                                  <span>·</span>
+                                  <span>合成：{run.nodes.render.status === 'done' ? '完成' : run.nodes.render.status === 'running' ? '进行中' : '等待'}</span>
+                                </div>
+                              </>
+                            )}
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => setAdvancedId(null)}
-                            className="cursor-pointer font-sans text-[#71717a] hover:text-[#161618]"
-                          >
-                            收起
-                          </button>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
-              </motion.article>
-            )
-          })}
-
-          {visibleRuns.length === 0 && (
-            <div className="xm-surface-card py-16 text-center text-[13px] text-[#9c9ca5]">
-              暂无匹配视频
-            </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                </motion.div>
+              )
+            })
           )}
         </div>
       </div>
 
-      {/* Create from Livestream Modal */}
+      {/* Create From Livestream Modal */}
       <AnimatePresence>
         {createOpen && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/20 p-4 backdrop-blur-xs"
             onClick={() => setCreateOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
           >
             <motion.div
-              initial={prefersReduced ? false : { opacity: 0, scale: 0.96, y: 8 }}
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={prefersReduced ? undefined : { opacity: 0, scale: 0.96, y: 6 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
               transition={{ duration: 0.18 }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-[440px] rounded-[20px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_64px_-24px_rgba(0,0,0,0.24)]"
+              className="w-full max-w-[460px] rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)]"
             >
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="flex size-8 items-center justify-center rounded-xl bg-[#f2f2f4] text-[#161618]">
-                    <Radio className="size-4" />
-                  </span>
-                  <h2 className="text-[15.5px] font-semibold text-[#161618]">从直播创作</h2>
-                </div>
+                <h2 className="text-[16px] font-semibold text-[#141416]">从直播创作</h2>
                 <button
                   type="button"
                   onClick={() => setCreateOpen(false)}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-full text-[#71717a] hover:bg-black/[0.05] hover:text-[#161618]"
+                  className="flex size-8 cursor-pointer items-center justify-center rounded-full text-[#71717a] hover:bg-[#f2f2f4] hover:text-[#141416]"
                 >
                   <X className="size-4" />
                 </button>
               </div>
 
               <div className="mt-5 space-y-4">
-                <label className="block space-y-1.5">
-                  <span className="text-[12px] font-medium text-[#52525b]">原始直播</span>
-                  <select
-                    value={selectedLive}
-                    onChange={(e) => setSelectedLive(e.target.value)}
-                    className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#161618] outline-none focus:border-[#161618] focus:bg-white"
-                  >
-                    {transcripts.map((t) => (
-                      <option key={t.path} value={t.path}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div>
+                  <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择已有直播</label>
+                  {transcripts.length === 0 ? (
+                    <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
+                      本地配置目录下暂未发现可用的直播转写文件
+                    </div>
+                  ) : (
+                    <select
+                      value={selectedTranscript}
+                      onChange={(e) => setSelectedTranscript(e.target.value)}
+                      className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                    >
+                      {transcripts.map((t) => (
+                        <option key={t.path} value={t.path} disabled={!t.valid}>
+                          {t.label}
+                          {!t.valid ? '（内容不足）' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
 
-                <div className="space-y-1.5">
-                  <span className="text-[12px] font-medium text-[#52525b]">生成条数</span>
+                <div>
+                  <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">提炼并生成条数</label>
                   <div className="grid grid-cols-3 gap-2">
-                    {([3, 5, 8] as const).map((n) => (
+                    {[3, 5, 8].map((n) => (
                       <button
                         key={n}
                         type="button"
-                        onClick={() => setBatchCount(n)}
+                        onClick={() => setTopicCount(n)}
                         className={`h-9 cursor-pointer rounded-xl border text-[13px] font-medium transition ${
-                          batchCount === n
+                          topicCount === n
                             ? 'border-[#161618] bg-[#161618] text-white'
-                            : 'border-black/[0.09] bg-white text-[#3f3f46] hover:border-black/25'
+                            : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25'
                         }`}
                       >
                         {n} 条
@@ -535,28 +788,30 @@ export function OverviewPage({ runs, transcripts, onOpenScript, onOpenVideo }: P
                     ))}
                   </div>
                 </div>
+              </div>
 
-                <div className="flex items-center justify-between pt-2">
-                  <span className="rounded-full bg-[#f2f2f4] px-2.5 py-1 text-[11px] text-[#71717a]">
-                    Phase 2 接入自动批量出稿
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCreateOpen(false)
-                      notifyPhase2(`已记录「${batchCount}条」创作意图（Phase 2 接入后端后自动批量提炼并写稿，当前未触发扣费）`)
-                    }}
-                    className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30]"
-                  >
-                    <Sparkles className="size-3.5" />
-                    开始生成
-                  </button>
-                </div>
+              <div className="mt-6 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(false)}
+                  className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={submittingBatch || !selectedTranscript}
+                  onClick={handleCreateBatch}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                >
+                  {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
+                  开始提炼并写稿
+                </button>
               </div>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
-    </motion.div>
+    </div>
   )
 }

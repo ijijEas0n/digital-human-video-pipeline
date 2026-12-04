@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
 import re
+import tempfile
+import threading
 import wave
 from typing import Any
 
@@ -22,6 +25,79 @@ PIPELINE_STEPS = [
     "lipsync",  # Step 5: Avatar base rotation + Sparse 5-anchor LatentSync
     "render",   # Step 6: render.py 0dB mix + verify + 12-frame contact sheet
 ]
+
+REVIEW_STATUSES = {
+    "script_pending",
+    "script_rejected",
+    "producing",
+    "video_pending",
+    "reworking",
+    "approved",
+    "failed",
+}
+
+_STATE_LOCKS_GUARD = threading.Lock()
+_STATE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_run_lock(run_dir: pathlib.Path) -> threading.Lock:
+    key = str(run_dir.resolve())
+    with _STATE_LOCKS_GUARD:
+        lk = _STATE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _STATE_LOCKS[key] = lk
+        return lk
+
+
+def atomic_write_text(path: pathlib.Path, text: str) -> None:
+    """Crash-safe atomic write via temp file in same directory + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def atomic_write_json(path: pathlib.Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def compute_script_hash(script: dict[str, Any]) -> str:
+    """Deterministic fingerprint of spoken script content, title, and segment visual structure."""
+    canonical = {
+        "title": script.get("title_recommended") or {},
+        "tagline": script.get("tagline") or "",
+        "segments": [
+            {
+                "id": s.get("id"),
+                "text": s.get("text", ""),
+                "visual_type": s.get("visual_type"),
+                "guide_text": s.get("guide_text"),
+            }
+            for s in (script.get("segments") or [])
+        ],
+    }
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def compute_file_sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 
 def utc_now_iso() -> str:
@@ -75,34 +151,92 @@ def state_path(run_dir: pathlib.Path) -> pathlib.Path:
     return run_dir / "state.json"
 
 
-def init_or_load_state(run_dir: pathlib.Path, topic_id: str | None = None, profile_id: str | None = None) -> dict[str, Any]:
-    run_dir.mkdir(parents=True, exist_ok=True)
+def read_state_readonly(run_dir: pathlib.Path) -> dict[str, Any] | None:
+    """Read state.json without creating or mutating any files (safe for legacy archive dirs)."""
     sp = state_path(run_dir)
-    if sp.is_file():
+    if not sp.is_file():
+        return None
+    try:
         return json.loads(sp.read_text(encoding="utf-8"))
-    state = {
-        "schema_version": "v4.1",
-        "topic_id": topic_id or run_dir.name,
-        "profile_id": profile_id or "baoyan_xuejie",
-        "created_at": utc_now_iso(),
-        "updated_at": utc_now_iso(),
-        "overall_status": "pending",
-        "cost_cny": {
-            "minimax_est": 0.0,
-            "runninghub_actual": 0.0,
-            "deepseek_est": 0.0,
-            "total": 0.0,
-        },
-        "steps": {
-            s: {"status": "pending", "updated_at": None, "summary": {}, "error": None}
-            for s in PIPELINE_STEPS
-        },
-    }
-    save_state(run_dir, state)
-    return state
+    except Exception:
+        return None
 
 
-def save_state(run_dir: pathlib.Path, state: dict[str, Any]) -> None:
+def is_legacy_archived_state(state: dict[str, Any] | None) -> bool:
+    """Legacy runs lack explicit review_status or are marked is_archived=True."""
+    if not state:
+        return True
+    if state.get("is_archived") is True:
+        return True
+    if not state.get("review_status"):
+        return True
+    return False
+
+
+def init_or_load_state(
+    run_dir: pathlib.Path,
+    topic_id: str | None = None,
+    profile_id: str | None = None,
+    review_status: str | None = None,
+    source: dict[str, Any] | None = None,
+    is_archived: bool | None = None,
+) -> dict[str, Any]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with _get_run_lock(run_dir):
+        sp = state_path(run_dir)
+        if sp.is_file():
+            state = json.loads(sp.read_text(encoding="utf-8"))
+            dirty = False
+            if review_status and not state.get("review_status"):
+                state["review_status"] = review_status
+                dirty = True
+            if source and not state.get("source"):
+                state["source"] = source
+                dirty = True
+            if is_archived is not None and "is_archived" not in state:
+                state["is_archived"] = is_archived
+                dirty = True
+            if dirty:
+                _save_state_unlocked(run_dir, state)
+            return state
+        state: dict[str, Any] = {
+            "schema_version": "v4.2",
+            "topic_id": topic_id or run_dir.name,
+            "profile_id": profile_id or "baoyan_xuejie",
+            "created_at": utc_now_iso(),
+            "updated_at": utc_now_iso(),
+            "overall_status": "pending",
+            "review_status": review_status or "script_pending",
+            "is_archived": bool(is_archived) if is_archived is not None else False,
+            "source": source or {},
+            "script_rev": 1,
+            "approved_script_rev": None,
+            "approved_script_hash": None,
+            "script_locked": False,
+            "video_version": 0,
+            "approved_video_version": None,
+            "approved_at": None,
+            "exported_path": None,
+            "active_job": None,
+            "error_info": None,
+            "rework_history": [],
+            "external_tasks": [],
+            "cost_cny": {
+                "minimax_est": 0.0,
+                "runninghub_actual": 0.0,
+                "deepseek_est": 0.0,
+                "total": 0.0,
+            },
+            "steps": {
+                s: {"status": "pending", "updated_at": None, "summary": {}, "error": None}
+                for s in PIPELINE_STEPS
+            },
+        }
+        _save_state_unlocked(run_dir, state)
+        return state
+
+
+def _save_state_unlocked(run_dir: pathlib.Path, state: dict[str, Any]) -> None:
     state["updated_at"] = utc_now_iso()
     costs = state.setdefault("cost_cny", {})
     costs["total"] = round(
@@ -111,19 +245,45 @@ def save_state(run_dir: pathlib.Path, state: dict[str, Any]) -> None:
         + float(costs.get("deepseek_est", 0.0)),
         4,
     )
-    # Derive overall status for workbench badges
-    statuses = [state["steps"][s]["status"] for s in PIPELINE_STEPS if s in state["steps"]]
+    # Derive overall machine status for workbench badges
+    statuses = [state["steps"][s]["status"] for s in PIPELINE_STEPS if s in state.get("steps", {})]
     if any(st == "failed" for st in statuses):
         state["overall_status"] = "failed"
     elif any(st == "running" for st in statuses):
         state["overall_status"] = "running"
-    elif all(st == "done" for st in statuses):
+    elif statuses and all(st == "done" for st in statuses):
         state["overall_status"] = "done"
     elif any(st == "waiting_review" for st in statuses):
         state["overall_status"] = "waiting_review"
     else:
         state["overall_status"] = "in_progress" if any(st == "done" for st in statuses) else "pending"
-    state_path(run_dir).write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(state_path(run_dir), state)
+
+
+def save_state(run_dir: pathlib.Path, state: dict[str, Any]) -> None:
+    with _get_run_lock(run_dir):
+        _save_state_unlocked(run_dir, state)
+
+
+def update_state_atomic(run_dir: pathlib.Path, mutator: Any) -> dict[str, Any]:
+    """Thread-safe atomic read-modify-write on state.json."""
+    with _get_run_lock(run_dir):
+        sp = state_path(run_dir)
+        state = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {}
+        if not state:
+            state = {
+                "schema_version": "v4.2",
+                "topic_id": run_dir.name,
+                "profile_id": "baoyan_xuejie",
+                "created_at": utc_now_iso(),
+                "updated_at": utc_now_iso(),
+                "overall_status": "pending",
+                "cost_cny": {"minimax_est": 0.0, "runninghub_actual": 0.0, "deepseek_est": 0.0, "total": 0.0},
+                "steps": {s: {"status": "pending", "updated_at": None, "summary": {}, "error": None} for s in PIPELINE_STEPS},
+            }
+        mutator(state)
+        _save_state_unlocked(run_dir, state)
+        return state
 
 
 def set_step_status(
@@ -134,18 +294,20 @@ def set_step_status(
     error: str | None = None,
     cost_update: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    state = init_or_load_state(run_dir)
-    entry = state["steps"].setdefault(step, {"status": "pending", "updated_at": None, "summary": {}, "error": None})
-    entry["status"] = status
-    entry["updated_at"] = utc_now_iso()
-    if summary is not None:
-        entry["summary"] = summary
-    entry["error"] = error
-    if cost_update:
-        for k, v in cost_update.items():
-            state["cost_cny"][k] = round(float(v), 4)
-    save_state(run_dir, state)
-    return state
+    def _mut(state: dict[str, Any]) -> None:
+        steps = state.setdefault("steps", {})
+        entry = steps.setdefault(step, {"status": "pending", "updated_at": None, "summary": {}, "error": None})
+        entry["status"] = status
+        entry["updated_at"] = utc_now_iso()
+        if summary is not None:
+            entry["summary"] = summary
+        entry["error"] = error
+        if cost_update:
+            costs = state.setdefault("cost_cny", {})
+            for k, v in cost_update.items():
+                costs[k] = round(float(v), 4)
+
+    return update_state_atomic(run_dir, _mut)
 
 
 # ---------------------------------------------------------------------------
@@ -256,3 +418,47 @@ def analyze_wav_metrics(wav_path: str | pathlib.Path) -> dict[str, Any]:
         "max_hf_spike": round(max_hf, 3),
         "max_hf_spike_at_sec": round(max_hf_t, 2),
     }
+
+
+def analyze_wav_windows(wav_path: str | pathlib.Path, window_sec: float = 15.0) -> list[dict[str, Any]]:
+    """Compute per-window loudness/clipping metrics across the entire WAV (not just first 16s)."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr, ch, nf = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+        x = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1:
+        x = x.reshape(-1, ch).mean(axis=1)
+    win_n = max(1, int(round(window_sec * sr)))
+    total_n = len(x)
+    windows: list[dict[str, Any]] = []
+    pos = 0
+    idx = 1
+    while pos < total_n:
+        end = min(total_n, pos + win_n)
+        seg = x[pos:end]
+        if len(seg) < int(0.5 * sr) and windows:
+            # Merge tiny trailing tail (<0.5s) into last window
+            prev = windows[-1]
+            prev_s = int(round(prev["start_sec"] * sr))
+            seg = x[prev_s:end]
+            rms_db = float(20 * np.log10(np.sqrt(np.mean(seg**2)) + 1e-12))
+            peak_db = float(20 * np.log10(np.max(np.abs(seg)) + 1e-12))
+            clips = int(np.sum(np.abs(seg) >= 0.999))
+            prev["end_sec"] = round(end / float(sr), 2)
+            prev["rms_db"] = round(rms_db, 2)
+            prev["peak_db"] = round(peak_db, 2)
+            prev["clips"] = clips
+            break
+        rms_db = float(20 * np.log10(np.sqrt(np.mean(seg**2)) + 1e-12))
+        peak_db = float(20 * np.log10(np.max(np.abs(seg)) + 1e-12))
+        clips = int(np.sum(np.abs(seg) >= 0.999))
+        windows.append({
+            "window": idx,
+            "start_sec": round(pos / float(sr), 2),
+            "end_sec": round(end / float(sr), 2),
+            "rms_db": round(rms_db, 2),
+            "peak_db": round(peak_db, 2),
+            "clips": clips,
+        })
+        pos = end
+        idx += 1
+    return windows

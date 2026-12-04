@@ -1,36 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
+  FolderOpen,
   Headphones,
+  Loader2,
   MessageSquarePlus,
   Send,
-  Sparkles,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { api } from '../api'
-import type { BrollItem, Phase0Samples, RunDetail } from '../types'
+import { ApiError, api } from '../api'
+import type { BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail } from '../types'
 
-interface ReworkItem {
-  id: string
-  timeSec: number
-  kind: 'broll' | 'audio' | 'subtitle' | 'lipsync' | 'clarify' | 'unsupported'
-  label: string
-  detailText?: string
-  // Optional advanced fields (collapsed by default!)
-  selectedAssetId?: string
-  speedPreset?: '偏慢' | '标准' | '偏快'
-  subtitleText?: string
-  // For clarify / unsupported
-  quickChoices?: Array<{ label: string; hint?: string }>
-  reason?: string
-  alternatives?: Array<{ label: string }>
+interface Props {
+  detail: RunDetail
+  siblingIds: string[]
+  onBack: () => void
+  onSwitchRun: (runId: string) => void
+  onSwitchVersion: (ver: string) => void
+  onUpdated: () => void
 }
 
 function fmtTime(sec: number): string {
@@ -40,227 +36,387 @@ function fmtTime(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
 }
 
-interface Props {
-  detail: RunDetail
-  siblingIds: string[]
-  phase0Samples: Phase0Samples | null
-  onBack: () => void
-  onSwitchRun: (runId: string) => void
-}
-
 export function VideoReviewPage({
   detail,
   siblingIds,
-  phase0Samples,
   onBack,
   onSwitchRun,
+  onSwitchVersion,
+  onUpdated,
 }: Props) {
   const prefersReduced = useReducedMotion()
   const videoRef = useRef<HTMLVideoElement>(null)
   const audioRef = useRef<HTMLAudioElement>(null)
 
-  const versions = detail.versions?.length
-    ? detail.versions
-    : [{ version: 'v1', file: 'final.mp4', size_mb: detail.verify_result?.final_size_mb || 0 }]
-  const [activeVer, setActiveVer] = useState(versions[versions.length - 1].version)
+  const versions = detail.versions || []
+  const activeVer = detail.active_version || versions[versions.length - 1]?.version || 'v1'
+  const latestVer = versions[versions.length - 1]?.version || activeVer
+  const isLatestVer = activeVer === latestVer
+  const isReadOnlyArchive = detail.is_archived
+  const isApproved = detail.review_status === 'approved'
+  const isWorking = detail.review_status === 'producing' || detail.review_status === 'reworking'
+
   const [audioOnly, setAudioOnly] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
 
-  // Minimal Rework Composer & Queue
+  // Minimal "Modify Here" composer state (strictly localized; NEVER defaults to seg_01)
   const [composerOpen, setComposerOpen] = useState(false)
-  const [composerTime, setComposerTime] = useState(0)
+  const [composerLoc, setComposerLoc] = useState<LocateResult | null>(null)
   const [noteInput, setNoteInput] = useState('')
-  const [reworkItems, setReworkItems] = useState<ReworkItem[]>([])
-  const [expandedItemId, setExpandedItemId] = useState<string | null>(null)
+  const [compiling, setCompiling] = useState(false)
+
+  // Consolidated rework draft isolated per (run_id, activeVer)
+  const [reworkItems, setReworkItems] = useState<ReworkItem[]>(detail.rework_draft || [])
+  const [plan, setPlan] = useState<ReworkPlan | null>(null)
+  const [expandedDetailId, setExpandedDetailId] = useState<string | null>(null)
   const [brollChoices, setBrollChoices] = useState<BrollItem[]>([])
-  const [showPhase0Menu, setShowPhase0Menu] = useState(false)
+
+  // Confirmations & submit states
+  const [submittingRework, setSubmittingRework] = useState(false)
+  const [confirmModal, setConfirmModal] = useState<{
+    kind: 'unsupported' | 'budget' | 'overflow'
+    message: string
+    extra?: string
+  } | null>(null)
+  const [approvingExport, setApprovingExport] = useState(false)
+
+  const draftSyncTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
-    const vs = detail.versions?.length
-      ? detail.versions
-      : [{ version: 'v1', file: 'final.mp4', size_mb: detail.verify_result?.final_size_mb || 0 }]
-    setActiveVer(vs[vs.length - 1].version)
-    setAudioOnly(false)
-    setCurrentTime(0)
+    setReworkItems(detail.rework_draft || [])
     setComposerOpen(false)
-    setReworkItems([])
-    setExpandedItemId(null)
-  }, [detail.run_id])
+    setComposerLoc(null)
+    setExpandedDetailId(null)
+    setConfirmModal(null)
+    setCurrentTime(0)
+  }, [detail.run_id, activeVer])
 
-  // Lazy load reusable B-roll pool ONLY when user opens advanced tweak on a broll item
+  // Auto-persist rework draft per (run_id, activeVer) and refresh consolidated plan preview
   useEffect(() => {
-    const target = reworkItems.find((x) => x.id === expandedItemId)
-    if (target?.kind === 'broll' && brollChoices.length === 0) {
-      api.listBroll('all', '').then((r) => setBrollChoices(r.items.slice(0, 12))).catch(() => {})
+    if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current)
+    draftSyncTimerRef.current = window.setTimeout(() => {
+      if (!isReadOnlyArchive) {
+        api.saveReworkDraft(detail.run_id, activeVer, reworkItems).catch(() => {})
+      }
+      if (reworkItems.length > 0) {
+        api
+          .planRework(detail.run_id, { version: activeVer, items: reworkItems })
+          .then(setPlan)
+          .catch(() => {})
+      } else {
+        setPlan(null)
+      }
+    }, 350)
+    return () => {
+      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current)
     }
-  }, [expandedItemId, reworkItems, brollChoices.length])
+  }, [reworkItems, detail.run_id, activeVer, isReadOnlyArchive])
+
+  // Load real B-roll candidates only on demand when user expands "微调"
+  useEffect(() => {
+    if (!expandedDetailId || brollChoices.length > 0) return
+    api
+      .listBroll('all', '')
+      .then((r) => setBrollChoices(r.items.slice(0, 18)))
+      .catch(() => {})
+  }, [expandedDetailId, brollChoices.length])
 
   const flash = (msg: string) => {
     setToast(msg)
-    setTimeout(() => setToast(null), 2800)
+    setTimeout(() => setToast(null), 3400)
   }
 
-  const activeFile = versions.find((v) => v.version === activeVer)?.file || 'final.mp4'
-  const segTimings = detail.subtitles_aligned?.seg_timings || {}
+  const totalDur = useMemo(() => {
+    if (detail.voice_meta?.total_duration) return detail.voice_meta.total_duration
+    const subs = detail.subtitles_aligned?.subtitles || []
+    if (subs.length) return subs[subs.length - 1].end
+    return 1
+  }, [detail.voice_meta, detail.subtitles_aligned])
 
-  // Determine which segment is playing at currentTime
+  const segTimings = detail.subtitles_aligned?.seg_timings || {}
   const activeSegId = useMemo(() => {
-    for (const seg of detail.script?.segments || []) {
-      const tm = segTimings[seg.id]
-      if (tm && currentTime >= tm.start - 0.05 && currentTime < tm.end) {
-        return seg.id
+    for (const [sid, tm] of Object.entries(segTimings)) {
+      if (currentTime >= tm.start && currentTime <= tm.end + 0.05) return sid
+    }
+    return null
+  }, [segTimings, currentTime])
+
+  const seekTo = (sec: number) => {
+    setCurrentTime(sec)
+    if (audioOnly && audioRef.current) {
+      audioRef.current.currentTime = sec
+      audioRef.current.play().catch(() => {})
+    } else if (videoRef.current) {
+      videoRef.current.currentTime = sec
+    }
+  }
+
+  const openComposerAt = async (sec: number) => {
+    if (videoRef.current && !videoRef.current.paused) videoRef.current.pause()
+    if (audioRef.current && !audioRef.current.paused) audioRef.current.pause()
+    try {
+      const loc = await api.locateRework(detail.run_id, sec, activeVer)
+      if (!loc.valid) {
+        flash(loc.error || '当前位置无法定位，请点击右侧具体句子后再标记')
+        return
+      }
+      setComposerLoc(loc)
+      setNoteInput('')
+      setComposerOpen(true)
+    } catch {
+      flash('无法定位当前时间点，请点击右侧具体句子后再标记')
+    }
+  }
+
+  const addQuickItem = async (action: 'swap_broll' | 'reroll_audio' | 'edit_subtitle' | 'patch_lipsync') => {
+    if (!composerLoc?.valid) return
+    const t = composerLoc.time_sec ?? currentTime
+    let draftItem: ReworkItem
+    if (action === 'swap_broll') {
+      draftItem = {
+        id: `rw_${Date.now()}`,
+        kind: 'executable',
+        action: 'swap_broll',
+        time_sec: t,
+        seg_id: composerLoc.seg_id,
+        label: '画面不搭 · 替换实拍素材',
+        params: { shot_idx: composerLoc.shot_idx, query_tags: ['校园', '实验室'] },
+      }
+    } else if (action === 'reroll_audio') {
+      draftItem = {
+        id: `rw_${Date.now()}`,
+        kind: 'executable',
+        action: 'reroll_audio',
+        time_sec: t,
+        seg_id: composerLoc.seg_id,
+        label: `第 ${composerLoc.para_idx} 段重配音`,
+        params: { para_idx: composerLoc.para_idx, speed_tier: 'normal' },
+      }
+    } else if (action === 'patch_lipsync') {
+      draftItem = {
+        id: `rw_${Date.now()}`,
+        kind: 'executable',
+        action: 'patch_lipsync',
+        time_sec: t,
+        seg_id: composerLoc.seg_id,
+        label: '重做本段露脸口型',
+        params: { seg_id: composerLoc.seg_id },
+      }
+    } else {
+      draftItem = {
+        id: `rw_${Date.now()}`,
+        kind: 'executable',
+        action: 'edit_subtitle',
+        time_sec: t,
+        seg_id: composerLoc.seg_id,
+        label: `修正字幕：${composerLoc.sub_text || ''}`,
+        params: {
+          sub_idx: composerLoc.sub_idx,
+          old_text: composerLoc.sub_text || '',
+          new_text: composerLoc.sub_text || '',
+        },
       }
     }
-    return detail.script?.segments?.[0]?.id || null
-  }, [currentTime, detail.script, segTimings])
 
-  const segAt = (t: number) => {
-    for (const seg of detail.script?.segments || []) {
-      const tm = segTimings[seg.id]
-      if (tm && t >= tm.start - 0.05 && t <= tm.end) return seg
+    setReworkItems((prev) => [...prev, draftItem])
+    if (action === 'edit_subtitle') {
+      setExpandedDetailId(draftItem.id)
     }
-    return detail.script?.segments?.[0] || null
-  }
-
-  const seekTo = (t: number) => {
-    setCurrentTime(t)
-    if (videoRef.current) {
-      videoRef.current.currentTime = t
-      videoRef.current.play().catch(() => {})
-    }
-    if (audioRef.current) {
-      audioRef.current.currentTime = t
-      if (audioOnly) audioRef.current.play().catch(() => {})
-    }
-  }
-
-  const openComposerAt = (t: number) => {
-    if (videoRef.current) videoRef.current.pause()
-    if (audioRef.current) audioRef.current.pause()
-    setComposerTime(t)
-    setComposerOpen(true)
-    setNoteInput('')
-  }
-
-  const addQuickRework = (kind: 'broll' | 'audio' | 'subtitle' | 'lipsync') => {
-    const seg = segAt(composerTime)
-    const labelMap = {
-      broll: '画面不搭 · AI 自动换镜',
-      audio: '声音不对 · 重新配音',
-      subtitle: '字幕错字 · 修改文字',
-      lipsync: '口型不对 · 重算此段人物画面',
-    }
-    const item: ReworkItem = {
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      timeSec: composerTime,
-      kind,
-      label: labelMap[kind],
-      detailText: seg?.text || '',
-      speedPreset: '标准',
-      subtitleText: seg?.text || '',
-    }
-    setReworkItems((prev) => [...prev, item])
     setComposerOpen(false)
-    if (kind === 'subtitle') setExpandedItemId(item.id)
   }
 
-  const handleSubmitNote = () => {
+  const handleCompileNaturalLanguage = async () => {
     const txt = noteInput.trim()
     if (!txt) return
-    // Honest Phase 1 behavior: do not fake live DeepSeek parsing, keep note queued clearly
-    setReworkItems((prev) => [
-      ...prev,
-      {
-        id: `${Date.now()}_note`,
-        timeSec: composerTime,
-        kind: 'clarify',
-        label: `文字意见：${txt}`,
-        reason: 'Phase 2 接入后将由 DeepSeek 自动拆解为具体动作',
-      },
-    ])
-    setNoteInput('')
-    setComposerOpen(false)
+    setCompiling(true)
+    try {
+      const t = composerLoc?.valid ? (composerLoc.time_sec ?? currentTime) : currentTime
+      const res = await api.compileRework(detail.run_id, {
+        note: txt,
+        time_sec: t,
+        version: activeVer,
+      })
+      setReworkItems((prev) => [...prev, ...res.items])
+      setNoteInput('')
+      setComposerOpen(false)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '解析失败，请直接点选快捷标签')
+    } finally {
+      setCompiling(false)
+    }
   }
 
-  const loadPhase0IntentSample = (caseId: string) => {
-    const found = phase0Samples?.rework_intent_samples?.find((c) => c.case === caseId)
-    if (!found) return
-    const nextItems: ReworkItem[] = found.parsed.actions.map((act, idx) => {
-      const t = String(act.type || '')
-      if (t === 'swap_broll') {
-        return {
-          id: `p0_${caseId}_${idx}`,
-          timeSec: found.t_sec,
-          kind: 'broll',
-          label: `换画面 → ${(act.query_tags as string[])?.[0] || 'AI 自动匹配'}`,
-          detailText: String(act.reason || ''),
-        }
-      }
-      if (t === 'reroll_audio') {
-        return {
-          id: `p0_${caseId}_${idx}`,
-          timeSec: found.t_sec,
-          kind: 'audio',
-          label: `重新配音 · ${String(act.para_id || '')}`,
-          speedPreset: '偏慢',
-        }
-      }
-      if (t === 'edit_subtitle') {
-        return {
-          id: `p0_${caseId}_${idx}`,
-          timeSec: found.t_sec,
-          kind: 'subtitle',
-          label: `改字幕：「${act.find_text}」→「${act.replace_text}」`,
-          subtitleText: `${act.find_text} → ${act.replace_text}`,
-        }
-      }
-      if (t === 'need_clarification') {
-        return {
-          id: `p0_${caseId}_${idx}`,
-          timeSec: found.t_sec,
-          kind: 'clarify',
-          label: String(act.question || '请补充具体要改哪里'),
-          quickChoices: ((act.quick_choices as Array<{ label: string }>) || []).slice(0, 3),
-        }
-      }
-      return {
-        id: `p0_${caseId}_${idx}`,
-        timeSec: found.t_sec,
-        kind: 'unsupported',
-        label: `暂不支持：${String(act.request_excerpt || '')}`,
-        reason: String(act.reason || ''),
-        alternatives: ((act.alternatives as Array<{ label: string }>) || []).slice(0, 2),
-      }
-    })
-    setReworkItems(nextItems)
-    setComposerOpen(false)
-    setShowPhase0Menu(false)
-    flash(`已载入 Phase 0 实测解析结果（原话：“${found.feedback}”）`)
+  const updateItemParams = (id: string, patch: Record<string, unknown>, newLabel?: string) => {
+    setReworkItems((prev) =>
+      prev.map((it) =>
+        it.id === id
+          ? {
+              ...it,
+              label: newLabel ?? it.label,
+              params: { ...(it.params || {}), ...patch },
+            }
+          : it
+      )
+    )
   }
 
-  const composerSeg = segAt(composerTime)
-  const composerIsAvatar = composerSeg?.visual_type === 'avatar'
+  const applyAlternative = (origId: string, alt: NonNullable<ReworkItem['alternatives']>[number], timeSec?: number | null) => {
+    if (!alt.action) {
+      flash(`提示：${alt.label}`)
+      return
+    }
+    const replacement: ReworkItem = {
+      id: `rw_${Date.now()}`,
+      kind: 'executable',
+      action: alt.action,
+      time_sec: alt.time_sec ?? timeSec ?? currentTime,
+      label: alt.label,
+      params: alt.params || {},
+    }
+    setReworkItems((prev) => [...prev.filter((x) => x.id !== origId), replacement])
+  }
+
+  const resolveClarification = (orig: ReworkItem, option: string) => {
+    const t = orig.time_sec ?? currentTime
+    let action: string | undefined
+    if (option.includes('画面')) action = 'swap_broll'
+    else if (option.includes('声') || option.includes('配音')) action = 'reroll_audio'
+    else if (option.includes('字幕')) action = 'edit_subtitle'
+    else if (option.includes('口型')) action = 'patch_lipsync'
+    if (!action) {
+      setReworkItems((prev) => prev.filter((x) => x.id !== orig.id))
+      openComposerAt(t)
+      return
+    }
+    const resolved: ReworkItem = {
+      id: `rw_${Date.now()}`,
+      kind: 'executable',
+      action,
+      time_sec: t,
+      label: option,
+      params: action === 'swap_broll' ? { query_tags: ['校园', '教学楼'] } : {},
+    }
+    setReworkItems((prev) => [...prev.filter((x) => x.id !== orig.id), resolved])
+  }
+
+  const doSubmitRework = async (opts?: {
+    confirmExecutableOnly?: boolean
+    budgetConfirmed?: boolean
+    allowOverflowRecompute?: boolean
+  }) => {
+    if (isReadOnlyArchive) {
+      flash('历史归档样本仅支持只读体验，不能提交正式返工')
+      return
+    }
+    setSubmittingRework(true)
+    setConfirmModal(null)
+    try {
+      await api.submitRework(detail.run_id, {
+        version: activeVer,
+        items: reworkItems,
+        confirm_executable_only: Boolean(opts?.confirmExecutableOnly),
+        budget_confirmed: Boolean(opts?.budgetConfirmed),
+        allow_overflow_recompute: Boolean(opts?.allowOverflowRecompute),
+      })
+      flash('已提交集中返工，完成后将生成新版本供审核对比')
+      onUpdated()
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.detail && typeof e.detail === 'object') {
+        const d = e.detail as { code?: string; message?: string }
+        if (d.code === 'HAS_UNSUPPORTED_ITEMS') {
+          setConfirmModal({
+            kind: 'unsupported',
+            message: d.message || '清单含暂不支持项，不支持项不会被自动处理。是否仅执行可执行项？',
+          })
+          return
+        }
+        if (d.code === 'BUDGET_CONFIRM_REQUIRED') {
+          setConfirmModal({
+            kind: 'budget',
+            message: d.message || '本次返工费用超过确认阈值，请二次确认是否继续？',
+          })
+          return
+        }
+      }
+      flash(e instanceof Error ? e.message : '提交返工失败')
+    } finally {
+      setSubmittingRework(false)
+    }
+  }
+
+  const handleApproveAndExport = async () => {
+    if (isReadOnlyArchive) {
+      flash('历史归档样本不可执行正式审批导出')
+      return
+    }
+    setApprovingExport(true)
+    try {
+      const res = await api.approveExportVideo(detail.run_id, activeVer)
+      flash(`已通过 ${res.approved_version} 并导出到：${res.exported_path}`)
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '导出失败')
+    } finally {
+      setApprovingExport(false)
+    }
+  }
+
+  const handleApprovedUtil = async (action: 'copy_clipboard' | 'reveal_finder') => {
+    try {
+      const res = await api.runApprovedAction(detail.run_id, action, activeVer)
+      flash(action === 'copy_clipboard' ? `已复制成品：${res.path}` : '已在访达中显示成品')
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '操作未允许')
+    }
+  }
+
   const curIdx = siblingIds.indexOf(detail.run_id)
+  const softHints = [
+    ...(detail.audio_qa?.soft_hints || []),
+    ...(detail.verify_result?.soft_warnings || []),
+  ]
+  const displayItems = useMemo(() => {
+    if (!plan) return reworkItems
+    return [...plan.executable_items, ...plan.clarification_items, ...plan.unsupported_items]
+  }, [plan, reworkItems])
+
+  const markerTimes = useMemo(
+    () =>
+      displayItems
+        .filter((it) => typeof it.time_sec === 'number' && it.time_sec >= 0)
+        .map((it) => ({
+          id: it.id,
+          time: it.time_sec as number,
+          pct: Math.min(98, Math.max(2, ((it.time_sec as number) / Math.max(1, totalDur)) * 100)),
+          kind: it.kind,
+          label: it.label,
+        })),
+    [displayItems, totalDur]
+  )
 
   return (
     <motion.div
-      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+      initial={prefersReduced ? false : { opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={prefersReduced ? undefined : { opacity: 0, y: -6 }}
-      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-      className="flex h-full flex-col overflow-hidden"
+      exit={prefersReduced ? undefined : { opacity: 0 }}
+      transition={{ duration: 0.18 }}
+      className="flex h-full flex-col"
     >
-      {/* Top Action Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/80 px-6 py-3.5 backdrop-blur-md">
+      {/* Top Bar */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/85 px-6 py-3 backdrop-blur-md">
         <div className="flex items-center gap-3">
-          <button type="button" onClick={onBack} className="xm-back-pill">
+          <button
+            type="button"
+            onClick={onBack}
+            className="xm-back-pill flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium text-[#3f3f46]"
+          >
             <ArrowLeft className="size-3.5" />
             返回列表
           </button>
 
-          {siblingIds.length > 1 && curIdx >= 0 && (
-            <div className="flex items-center gap-1 rounded-full border border-black/[0.07] bg-white px-2 py-1 text-[12px] text-[#52525b]">
+          {siblingIds.length > 1 && (
+            <div className="flex items-center gap-1 rounded-full border border-black/[0.08] bg-white px-1.5 py-0.5 text-[12px] text-[#52525b]">
               <button
                 type="button"
                 disabled={curIdx <= 0}
@@ -283,20 +439,23 @@ export function VideoReviewPage({
             </div>
           )}
 
-          <div className="hidden min-w-0 sm:block">
-            <span className="text-[14px] font-semibold text-[#161618]">{detail.title_line1}</span>
+          <div className="hidden min-w-0 items-center gap-2 sm:flex">
+            <span className="truncate text-[14px] font-semibold text-[#161618]">{detail.title_line1}</span>
+            {isReadOnlyArchive && (
+              <span className="rounded-full bg-[#efeff2] px-2 py-0.5 text-[11px] text-[#71717a]">只读归档</span>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Real Version Switcher (v1 / v2) */}
+          {/* Version Switcher (synchronizes video, audio, subtitles, timings & draft!) */}
           {versions.length > 1 && (
             <div className="flex items-center gap-0.5 rounded-full bg-[#efeff2] p-0.5">
               {versions.map((v) => (
                 <button
                   key={v.version}
                   type="button"
-                  onClick={() => setActiveVer(v.version)}
+                  onClick={() => onSwitchVersion(v.version)}
                   className={`cursor-pointer rounded-full px-3 py-1 font-mono text-[11.5px] font-medium transition ${
                     activeVer === v.version ? 'bg-white text-[#161618] shadow-xs' : 'text-[#71717a] hover:text-[#161618]'
                   }`}
@@ -307,14 +466,41 @@ export function VideoReviewPage({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => flash('Phase 2 接入后点击将标记为「已完成」并导出成片到桌面（当前未自动导出）')}
-            className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
-          >
-            <Download className="size-3.5" />
-            通过并导出
-          </button>
+          {isApproved ? (
+            <div className="flex items-center gap-1.5">
+              <span className="inline-flex h-[34px] items-center gap-1 rounded-full bg-emerald-50 px-3 text-[12px] font-medium text-emerald-700">
+                <Check className="size-3.5" />
+                已通过 v{detail.approved_video_version || 1}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleApprovedUtil('reveal_finder')}
+                className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 text-[12px] text-[#161618] hover:bg-[#f4f4f6]"
+              >
+                <FolderOpen className="size-3.5" />
+                打开
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApprovedUtil('copy_clipboard')}
+                className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+              >
+                <Copy className="size-3.5" />
+                复制成品
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={approvingExport || isReadOnlyArchive || isWorking}
+              onClick={handleApproveAndExport}
+              title={isReadOnlyArchive ? '历史归档样本不可正式导出' : `确认并导出当前 ${activeVer}`}
+              className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {approvingExport ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+              通过 {activeVer} 并导出
+            </button>
+          )}
         </div>
       </header>
 
@@ -335,55 +521,96 @@ export function VideoReviewPage({
         )}
       </AnimatePresence>
 
+      {/* Live Reworking Status Bar */}
+      {isWorking && (
+        <div className="mx-6 mt-3 flex items-center justify-between rounded-xl border border-black/[0.08] bg-white px-4 py-2.5 text-[12.5px] text-[#161618]">
+          <div className="flex items-center gap-2">
+            <Loader2 className="size-4 animate-spin" />
+            <span>{detail.active_job?.progress_label || '后台正在处理返工，完成后将自动生成新版本'}</span>
+          </div>
+          <span className="text-[11.5px] text-[#71717a]">当前仍可回看旧版</span>
+        </div>
+      )}
+
       {/* Main Two-Column Review Stage */}
       <div className="flex-1 overflow-y-auto px-6 py-5 md:overflow-hidden">
         <div className="mx-auto grid h-full max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[316px_minmax(0,1fr)] lg:grid-cols-[348px_minmax(0,1fr)]">
-          {/* Left: Vertical Real Video Stage */}
+          {/* Left: Vertical 9:16 Video Player + Lightweight Issue Marker Strip */}
           <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between p-4">
             <div className="relative flex min-h-0 w-full flex-1 items-center justify-center">
-              <div className="relative flex aspect-[9/16] h-full max-h-[600px] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)]">
-                {detail.files.final_mp4 ? (
+              <div className="relative flex aspect-[9/16] h-full max-h-[580px] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)]">
+                {detail.active_video_file ? (
                   <video
                     ref={videoRef}
-                    key={activeFile}
+                    key={`${detail.run_id}-${detail.active_video_file}`}
                     controls
                     onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                     className={`h-full w-full object-contain ${audioOnly ? 'opacity-25' : ''}`}
-                    src={api.mediaUrl(detail.run_id, activeFile)}
+                    src={api.mediaUrl(detail.run_id, detail.active_video_file)}
                   />
                 ) : (
                   <div className="py-20 text-[13px] text-white/50">暂无成片</div>
                 )}
 
-                {audioOnly && detail.files.voice_wav && (
+                {audioOnly && detail.active_voice_file && (
                   <div className="absolute inset-x-3 flex flex-col items-center gap-3 rounded-2xl bg-black/80 p-4 text-white backdrop-blur-md">
                     <Headphones className="size-5" />
-                    <span className="text-[12.5px]">完整配音试听</span>
+                    <span className="text-[12.5px]">当前版本完整配音</span>
                     <audio
                       ref={audioRef}
+                      key={`${detail.run_id}-${detail.active_voice_file}`}
                       controls
                       autoPlay
                       onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                       className="h-9 w-full"
-                      src={api.mediaUrl(detail.run_id, 'voice.wav')}
+                      src={api.mediaUrl(detail.run_id, detail.active_voice_file)}
                     />
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Clean Player Footer Controls */}
-            <div className="mt-3.5 flex w-full items-center justify-between gap-2">
+            {/* Lightweight Marked-Issue Dot Strip (no complex timeline!) */}
+            {markerTimes.length > 0 && (
+              <div className="mt-2.5 w-full px-1">
+                <div className="relative h-4 w-full rounded-full bg-[#efeff2]">
+                  <div
+                    className="absolute top-1.5 bottom-1.5 left-0 rounded-full bg-[#161618]/20"
+                    style={{ width: `${Math.min(100, (currentTime / Math.max(1, totalDur)) * 100)}%` }}
+                  />
+                  {markerTimes.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      title={`${fmtTime(m.time)} · ${m.label}`}
+                      onClick={() => seekTo(m.time)}
+                      style={{ left: `${m.pct}%` }}
+                      className={`absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-full ring-2 ring-white transition hover:scale-125 ${
+                        m.kind === 'unsupported'
+                          ? 'bg-[#a1a1aa]'
+                          : m.kind === 'need_clarification'
+                            ? 'bg-amber-500'
+                            : 'bg-[#161618]'
+                      }`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Player Action Footer */}
+            <div className="mt-3 flex w-full items-center justify-between gap-2">
               <button
                 type="button"
+                disabled={isApproved || isWorking}
                 onClick={() => openComposerAt(currentTime)}
-                className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white transition hover:bg-[#2c2c30] active:scale-[0.98]"
+                className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-45"
               >
                 <MessageSquarePlus className="size-3.5" />
                 修改此处 · {fmtTime(currentTime)}
               </button>
 
-              {detail.files.voice_wav && (
+              {detail.active_voice_file && (
                 <button
                   type="button"
                   onClick={() => {
@@ -403,56 +630,27 @@ export function VideoReviewPage({
             </div>
           </section>
 
-          {/* Right: Synced Script + Minimal Rework Panel */}
+          {/* Right: Synced Script + Minimal Quick-Mark + Consolidated Rework Tray */}
           <section className="xm-surface-card flex min-h-0 flex-col overflow-hidden">
-            {/* Synced Script Header */}
             <div className="flex items-center justify-between border-b border-black/[0.055] px-5 py-3">
-              <span className="text-[13.5px] font-semibold text-[#161618]">成片文稿</span>
-              <div className="relative flex items-center gap-2">
-                {phase0Samples?.rework_intent_samples?.length ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setShowPhase0Menu((v) => !v)}
-                      className="flex h-7 cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 text-[11.5px] text-[#52525b] hover:border-black/25 hover:text-[#161618]"
-                    >
-                      <Sparkles className="size-3" />
-                      Phase 0 返工样本
-                      <ChevronDown className="size-3" />
-                    </button>
-                    <AnimatePresence>
-                      {showPhase0Menu && (
-                        <motion.div
-                          initial={{ opacity: 0, y: -4 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          exit={{ opacity: 0, y: -4 }}
-                          className="absolute top-9 right-0 z-30 w-64 rounded-2xl border border-black/[0.08] bg-white/95 p-1.5 shadow-xl backdrop-blur-md"
-                        >
-                          {[
-                            { id: 'case4_compound', label: '多问题组合（画面+配音+字幕）' },
-                            { id: 'case5_vague', label: '模糊意见追问（“这里怪怪的”）' },
-                            { id: 'case6_mixed_unsupported', label: '含不支持项 + 替代方案' },
-                          ].map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => loadPhase0IntentSample(opt.id)}
-                              className="flex w-full cursor-pointer rounded-xl px-3 py-2 text-left text-[12px] text-[#27272a] hover:bg-[#f4f4f6]"
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
-                  </>
-                ) : null}
+              <div className="flex items-center gap-2">
+                <span className="text-[13.5px] font-semibold text-[#161618]">成片文稿</span>
+                <span className="font-mono text-[11px] text-[#9c9ca5]">{activeVer}</span>
               </div>
+              {softHints.length > 0 && (
+                <span
+                  title={softHints.join('\n')}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800"
+                >
+                  <AlertCircle className="size-3" />
+                  {softHints.length} 处听感提醒
+                </span>
+              )}
             </div>
 
-            {/* Minimal Inline "Modify Here" Bar */}
+            {/* Minimal Inline "Modify Here" Composer */}
             <AnimatePresence>
-              {composerOpen && (
+              {composerOpen && composerLoc?.valid && (
                 <motion.div
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: 'auto' }}
@@ -462,7 +660,7 @@ export function VideoReviewPage({
                   <div className="space-y-2.5 px-5 py-3.5">
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-[12px] font-semibold text-[#161618]">
-                        {fmtTime(composerTime)} · 标记问题
+                        {fmtTime(composerLoc.time_sec ?? currentTime)} · 标记问题
                       </span>
                       <button
                         type="button"
@@ -473,35 +671,39 @@ export function VideoReviewPage({
                       </button>
                     </div>
 
-                    {/* 1-Click Ultra-Minimal Issue Chips (AI handles details by default!) */}
+                    {/* Context-Filtered Quick Issue Chips (only applicable actions!) */}
                     <div className="flex flex-wrap gap-2">
-                      {!composerIsAvatar && (
+                      {composerLoc.applicable_quick_actions?.includes('swap_broll') && (
                         <button
                           type="button"
-                          onClick={() => addQuickRework('broll')}
+                          onClick={() => addQuickItem('swap_broll')}
                           className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
                         >
                           画面不搭
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => addQuickRework('audio')}
-                        className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                      >
-                        声音不对
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => addQuickRework('subtitle')}
-                        className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                      >
-                        字幕错字
-                      </button>
-                      {composerIsAvatar && (
+                      {composerLoc.applicable_quick_actions?.includes('reroll_audio') && (
                         <button
                           type="button"
-                          onClick={() => addQuickRework('lipsync')}
+                          onClick={() => addQuickItem('reroll_audio')}
+                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
+                        >
+                          声音不对
+                        </button>
+                      )}
+                      {composerLoc.applicable_quick_actions?.includes('edit_subtitle') && (
+                        <button
+                          type="button"
+                          onClick={() => addQuickItem('edit_subtitle')}
+                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
+                        >
+                          字幕错字
+                        </button>
+                      )}
+                      {composerLoc.applicable_quick_actions?.includes('patch_lipsync') && (
+                        <button
+                          type="button"
+                          onClick={() => addQuickItem('patch_lipsync')}
                           className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
                         >
                           口型不对
@@ -509,21 +711,22 @@ export function VideoReviewPage({
                       )}
                     </div>
 
-                    {/* Natural Language Input */}
+                    {/* Natural Language Input (direct 1-sentence feedback) */}
                     <div className="flex items-center gap-2">
                       <input
                         value={noteInput}
                         onChange={(e) => setNoteInput(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleSubmitNote()}
-                        placeholder="或直接说这里怎么改，例如：换成校园实拍、读慢一点…"
+                        onKeyDown={(e) => e.key === 'Enter' && !compiling && handleCompileNaturalLanguage()}
+                        placeholder="或直接一句话说明怎么改，如：换成校园教学楼实拍、这段读慢一点…"
                         className="h-9 flex-1 rounded-full border border-black/[0.1] bg-white px-3.5 text-[12.5px] outline-none focus:border-[#161618]"
                       />
                       <button
                         type="button"
-                        onClick={handleSubmitNote}
-                        className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-[#161618] text-white hover:bg-[#2c2c30]"
+                        disabled={compiling || !noteInput.trim()}
+                        onClick={handleCompileNaturalLanguage}
+                        className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-[#161618] text-white hover:bg-[#2c2c30] disabled:opacity-45"
                       >
-                        <Send className="size-3.5" />
+                        {compiling ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
                       </button>
                     </div>
                   </div>
@@ -554,33 +757,32 @@ export function VideoReviewPage({
                         >
                           {tm ? fmtTime(tm.start) : '—'}
                         </span>
-                        <div className="min-w-0 flex-1">
-                          <p
-                            className={`text-[13.5px] leading-[1.7] ${
-                              isActive ? 'font-medium text-[#161618]' : 'text-[#3f3f46]'
-                            }`}
-                          >
-                            {seg.text}
-                          </p>
-                        </div>
+                        <p
+                          className={`min-w-0 flex-1 text-[13.5px] leading-[1.7] ${
+                            isActive ? 'font-medium text-[#161618]' : 'text-[#3f3f46]'
+                          }`}
+                        >
+                          {seg.text}
+                        </p>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
                         {isAvatar && (
-                          <span className="rounded bg-black/[0.06] px-1.5 py-0.5 text-[10px] text-[#52525b]">
-                            出镜
-                          </span>
+                          <span className="rounded bg-[#efeff2] px-1.5 py-0.5 text-[10px] text-[#71717a]">出镜</span>
                         )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openComposerAt(tm ? tm.start : currentTime)
-                          }}
-                          className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#161618] opacity-0 transition group-hover:opacity-100 hover:bg-[#161618] hover:text-white"
-                        >
-                          改此处
-                        </button>
+                        {tm && !isApproved && !isWorking && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              seekTo(tm.start)
+                              openComposerAt(tm.start)
+                            }}
+                            className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] opacity-0 transition group-hover:opacity-100 hover:border-[#161618] hover:text-[#161618]"
+                          >
+                            改此处
+                          </button>
+                        )}
                       </div>
                     </div>
                   )
@@ -588,199 +790,258 @@ export function VideoReviewPage({
               </div>
             </div>
 
-            {/* Bottom Consolidated Rework Tray (Only visible when items exist) */}
-            <AnimatePresence>
-              {reworkItems.length > 0 && (
-                <motion.div
-                  initial={{ opacity: 0, y: 12 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 12 }}
-                  className="border-t border-black/[0.08] bg-[#f8f8f9] px-5 py-3.5"
-                >
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[12.5px] font-semibold text-[#161618]">
-                      待返工（{reworkItems.length}）
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setReworkItems([])}
-                      className="cursor-pointer text-[11.5px] text-[#71717a] hover:text-[#161618]"
-                    >
-                      清空
-                    </button>
-                  </div>
+            {/* Consolidated Rework Tray (persisted per run + version) */}
+            {displayItems.length > 0 && (
+              <div className="border-t border-black/[0.07] bg-[#fafafa] px-5 py-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[12px] font-semibold text-[#161618]">
+                    待返工（{displayItems.length}）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setReworkItems([])}
+                    className="cursor-pointer text-[11.5px] text-[#71717a] hover:text-[#161618]"
+                  >
+                    清空
+                  </button>
+                </div>
 
-                  <div className="max-h-48 space-y-2 overflow-y-auto">
-                    {reworkItems.map((it) => {
-                      const isExpanded = expandedItemId === it.id
-                      const canExpand = it.kind === 'broll' || it.kind === 'audio' || it.kind === 'subtitle'
-                      return (
-                        <div
-                          key={it.id}
-                          className={`rounded-xl border px-3 py-2 text-[12px] ${
-                            it.kind === 'unsupported'
-                              ? 'border-black/[0.06] bg-[#f2f2f4] text-[#71717a]'
+                <div className="max-h-52 space-y-2 overflow-y-auto pr-0.5">
+                  {displayItems.map((it) => {
+                    const isDetailOpen = expandedDetailId === it.id
+                    return (
+                      <div
+                        key={it.id}
+                        className={`rounded-xl border px-3 py-2 text-[12px] ${
+                          it.kind === 'unsupported'
+                            ? 'border-black/[0.06] bg-[#f4f4f6] text-[#52525b]'
+                            : it.kind === 'need_clarification'
+                              ? 'border-amber-300/60 bg-amber-50/70 text-[#27272a]'
                               : 'border-black/[0.08] bg-white text-[#161618]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="shrink-0 font-mono text-[11px] text-[#9c9ca5]">
-                                {fmtTime(it.timeSec)}
-                              </span>
-                              <span className="truncate font-medium">{it.label}</span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {canExpand && (
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {typeof it.time_sec === 'number' && (
                                 <button
                                   type="button"
-                                  onClick={() => setExpandedItemId(isExpanded ? null : it.id)}
-                                  className="cursor-pointer rounded-full px-2 py-0.5 text-[11px] text-[#71717a] hover:bg-[#f2f2f4] hover:text-[#161618]"
+                                  onClick={() => seekTo(it.time_sec!)}
+                                  className="cursor-pointer font-mono text-[11px] text-[#71717a] hover:text-[#161618] hover:underline"
                                 >
-                                  {isExpanded ? '收起' : '微调'}
+                                  {fmtTime(it.time_sec)}
                                 </button>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => setReworkItems((prev) => prev.filter((x) => x.id !== it.id))}
-                                className="cursor-pointer text-[#a1a1aa] hover:text-[#161618]"
-                              >
-                                <Trash2 className="size-3.5" />
-                              </button>
+                              <span className="font-medium">
+                                {it.kind === 'unsupported' ? `暂不支持：${it.label}` : it.label}
+                              </span>
+                              {it.kind === 'executable' && typeof it.est_cost_cny === 'number' && (
+                                <span className="font-mono text-[10.5px] text-[#8a8a92]">
+                                  {it.est_cost_cny > 0 ? `约¥${it.est_cost_cny.toFixed(2)}` : '¥0'}
+                                </span>
+                              )}
                             </div>
+
+                            {it.kind === 'executable' && it.scope_desc && (
+                              <div className="mt-0.5 text-[11px] text-[#71717a]">{it.scope_desc}</div>
+                            )}
+
+                            {it.warnings?.length ? (
+                              <div className="mt-1 text-[11px] text-amber-700">{it.warnings.join('；')}</div>
+                            ) : null}
+
+                            {it.kind === 'need_clarification' && (
+                              <div className="mt-1.5 space-y-1.5">
+                                <div className="text-[11.5px] text-[#52525b]">{it.question}</div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {(it.options || []).map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      onClick={() => resolveClarification(it, opt)}
+                                      className="cursor-pointer rounded-full border border-black/[0.12] bg-white px-2.5 py-0.5 text-[11px] hover:border-[#161618]"
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {it.kind === 'unsupported' && (
+                              <div className="mt-1 space-y-1.5">
+                                <div className="text-[11.5px] text-[#71717a]">{it.reason}</div>
+                                {it.alternatives?.length ? (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {it.alternatives.map((alt) => (
+                                      <button
+                                        key={alt.label}
+                                        type="button"
+                                        onClick={() => applyAlternative(it.id, alt, it.time_sec)}
+                                        className="cursor-pointer rounded-full border border-black/[0.12] bg-white px-2.5 py-0.5 text-[11px] text-[#161618] hover:border-[#161618]"
+                                      >
+                                        替代：{alt.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                ) : null}
+                              </div>
+                            )}
                           </div>
 
-                          {/* Reason + Actionable Alternatives for Unsupported / Clarify */}
-                          {it.reason && (
-                            <div className="mt-1 text-[11.5px] text-[#71717a]">{it.reason}</div>
-                          )}
-                          {it.quickChoices && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {it.quickChoices.map((qc) => (
+                          <div className="flex shrink-0 items-center gap-1">
+                            {it.kind === 'executable' &&
+                              (it.action === 'swap_broll' || it.action === 'reroll_audio' || it.action === 'edit_subtitle') && (
                                 <button
-                                  key={qc.label}
                                   type="button"
-                                  onClick={() =>
-                                    setReworkItems((prev) =>
-                                      prev.map((x) =>
-                                        x.id === it.id
-                                          ? {
-                                              ...x,
-                                              kind: qc.label.includes('画面') ? 'broll' : qc.label.includes('字幕') ? 'subtitle' : 'audio',
-                                              label: `${qc.label} · 已确认`,
-                                              quickChoices: undefined,
-                                            }
-                                          : x
-                                      )
-                                    )
-                                  }
-                                  className="cursor-pointer rounded-full border border-black/[0.12] bg-[#f8f8f9] px-2.5 py-0.5 text-[11px] font-medium text-[#161618] hover:bg-[#161618] hover:text-white"
+                                  onClick={() => setExpandedDetailId(isDetailOpen ? null : it.id)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-[#71717a] hover:bg-[#f2f2f4] hover:text-[#161618]"
                                 >
-                                  {qc.label}
+                                  <SlidersHorizontal className="size-3" />
+                                  微调
                                 </button>
-                              ))}
-                            </div>
-                          )}
-                          {it.alternatives && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {it.alternatives.map((alt) => (
-                                <button
-                                  key={alt.label}
-                                  type="button"
-                                  onClick={() => flash(`已选择替代方案「${alt.label}」（Phase 2 接入执行）`)}
-                                  className="cursor-pointer rounded-full border border-black/[0.12] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#161618] hover:bg-[#161618] hover:text-white"
-                                >
-                                  替代：{alt.label}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          {/* On-demand Advanced Controls (hidden unless clicked!) */}
-                          {isExpanded && it.kind === 'broll' && (
-                            <div className="mt-2.5 grid grid-cols-4 gap-1.5 border-t border-black/[0.05] pt-2">
-                              {brollChoices.slice(0, 8).map((b) => (
-                                <button
-                                  key={b.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setReworkItems((prev) =>
-                                      prev.map((x) =>
-                                        x.id === it.id
-                                          ? { ...x, selectedAssetId: b.id, label: `换画面 → ${b.description.slice(0, 10)}` }
-                                          : x
-                                      )
-                                    )
-                                    setExpandedItemId(null)
-                                  }}
-                                  className="overflow-hidden rounded-lg border border-black/[0.08] hover:border-[#161618]"
-                                >
-                                  <img src={b.thumb_url} className="h-14 w-full object-cover" />
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          {isExpanded && it.kind === 'audio' && (
-                            <div className="mt-2.5 flex items-center gap-2 border-t border-black/[0.05] pt-2">
-                              <span className="text-[11px] text-[#71717a]">语速</span>
-                              {(['偏慢', '标准', '偏快'] as const).map((sp) => (
-                                <button
-                                  key={sp}
-                                  type="button"
-                                  onClick={() =>
-                                    setReworkItems((prev) =>
-                                      prev.map((x) => (x.id === it.id ? { ...x, speedPreset: sp } : x))
-                                    )
-                                  }
-                                  className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] ${
-                                    it.speedPreset === sp
-                                      ? 'bg-[#161618] text-white'
-                                      : 'bg-[#f2f2f4] text-[#52525b]'
-                                  }`}
-                                >
-                                  {sp}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                          {isExpanded && it.kind === 'subtitle' && (
-                            <div className="mt-2 border-t border-black/[0.05] pt-2">
-                              <input
-                                value={it.subtitleText || ''}
-                                onChange={(e) =>
-                                  setReworkItems((prev) =>
-                                    prev.map((x) => (x.id === it.id ? { ...x, subtitleText: e.target.value } : x))
-                                  )
-                                }
-                                className="h-8 w-full rounded-lg border border-black/[0.1] px-2.5 text-[12px] outline-none focus:border-[#161618]"
-                              />
-                            </div>
-                          )}
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => setReworkItems((prev) => prev.filter((x) => x.id !== it.id))}
+                              className="cursor-pointer p-1 text-[#a1a1aa] hover:text-[#161618]"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      )
-                    })}
-                  </div>
 
-                  <div className="mt-3 flex items-center justify-between">
-                    <span className="text-[11.5px] text-[#71717a]">
-                      Phase 2 接入集中返工 · 当前仅交互验证
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        flash(`已汇总 ${reworkItems.filter((x) => x.kind !== 'unsupported').length} 项可执行返工（Phase 2 接入后端后统一一次合成，当前未扣费）`)
-                      }
-                      className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
-                    >
-                      <Check className="size-3.5" />
-                      统一提交返工
-                    </button>
+                        {/* On-Demand Collapsed Fine-Tuning Controls */}
+                        <AnimatePresence>
+                          {isDetailOpen && (
+                            <motion.div
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={{ opacity: 0, height: 0 }}
+                              className="mt-2 overflow-hidden border-t border-black/[0.06] pt-2"
+                            >
+                              {it.action === 'swap_broll' && (
+                                <div className="grid grid-cols-4 gap-1.5">
+                                  {brollChoices.slice(0, 8).map((b) => (
+                                    <button
+                                      key={b.id}
+                                      type="button"
+                                      onClick={() => {
+                                        updateItemParams(
+                                          it.id,
+                                          { asset_id: b.id, asset_desc: b.description || b.id },
+                                          `换画面 → ${b.description || b.id}`
+                                        )
+                                        setExpandedDetailId(null)
+                                      }}
+                                      className="group relative aspect-[4/5] cursor-pointer overflow-hidden rounded-lg border border-black/[0.08]"
+                                    >
+                                      <img src={b.thumb_url} alt="" className="h-full w-full object-cover" />
+                                      <div className="absolute inset-x-0 bottom-0 truncate bg-black/65 px-1 py-0.5 text-[9.5px] text-white">
+                                        {b.description || b.school}
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {it.action === 'reroll_audio' && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[11px] text-[#71717a]">语速档位：</span>
+                                  {[
+                                    { key: 'slow', label: '偏慢' },
+                                    { key: 'normal', label: '标准' },
+                                    { key: 'fast', label: '偏快' },
+                                  ].map((tier) => (
+                                    <button
+                                      key={tier.key}
+                                      type="button"
+                                      onClick={() =>
+                                        updateItemParams(
+                                          it.id,
+                                          { speed_tier: tier.key },
+                                          `重配第 ${it.params?.para_idx || ''} 段配音（语速：${tier.label}）`
+                                        )
+                                      }
+                                      className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] ${
+                                        (it.params?.speed_tier || 'normal') === tier.key
+                                          ? 'border-[#161618] bg-[#161618] text-white'
+                                          : 'border-black/[0.1] bg-white text-[#52525b]'
+                                      }`}
+                                    >
+                                      {tier.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              {it.action === 'edit_subtitle' && (
+                                <input
+                                  value={String(it.params?.new_text || '')}
+                                  onChange={(e) =>
+                                    updateItemParams(it.id, { new_text: e.target.value }, `改字幕 → ${e.target.value}`)
+                                  }
+                                  placeholder="输入修正后的字幕文字…"
+                                  className="h-8 w-full rounded-lg border border-black/[0.12] bg-white px-2.5 text-[12px] outline-none focus:border-[#161618]"
+                                />
+                              )}
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Confirmation Banner (Unsupported / Budget / Overflow) */}
+                {confirmModal && (
+                  <div className="mt-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-[12px] text-amber-950">
+                    <div>{confirmModal.message}</div>
+                    <div className="mt-2 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmModal(null)}
+                        className="cursor-pointer rounded-full border border-black/[0.12] bg-white px-3 py-1 text-[11.5px]"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          doSubmitRework({
+                            confirmExecutableOnly: confirmModal.kind === 'unsupported',
+                            budgetConfirmed: confirmModal.kind === 'budget',
+                            allowOverflowRecompute: confirmModal.kind === 'overflow',
+                          })
+                        }
+                        className="cursor-pointer rounded-full bg-[#161618] px-3 py-1 text-[11.5px] font-medium text-white"
+                      >
+                        确认执行
+                      </button>
+                    </div>
                   </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                )}
+
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11.5px] text-[#71717a]">
+                    {isReadOnlyArchive
+                      ? '只读归档样本，不可提交正式返工'
+                      : !isLatestVer
+                        ? `请先切回最新版本 ${latestVer} 再提交返工`
+                        : plan
+                          ? `共 ${plan.executable_items.length} 项可执行 · 单次合成 · 预估 ¥${plan.est_cost_cny.toFixed(2)}`
+                          : '多项返工将自动合并并只合成一次'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={submittingRework || isReadOnlyArchive || !isLatestVer || isApproved || isWorking}
+                    onClick={() => doSubmitRework()}
+                    className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {submittingRework ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                    统一提交返工
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       </div>

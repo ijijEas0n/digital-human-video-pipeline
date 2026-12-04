@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "transcript_roots": [
+    "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces",
+    "/Users/eason/Documents/数字人口播探索"
+  ],
+  "export_dir": "~/Desktop",
+  "budgets": {
+    "note": "可配置候选测试默认值，非正式业务预授权额度；实际超限须人工确认",
+    "single_video_cap_cny": 3.0,
+    "batch_cap_cny": 20.0,
+    "rework_confirm_threshold_cny": 1.0
+  },
+  "concurrency": {
+    "max_concurrent_jobs": 2,
+    "max_audio_heal_retries": 2
+  },
+  "speed_tiers": {
+    "slow": 1.04,
+    "normal": 1.09,
+    "fast": 1.13
+  },
+  "time_lock": {
+    "min_gap_sec": 0.08,
+    "max_atempo_ratio": 1.08
+  },
+  "audio_qa": {
+    "hard_rms_min_db": -18.5,
+    "hard_rms_max_db": -13.5,
+    "soft_rms_min_db": -17.5,
+    "soft_rms_max_db": -14.2,
+    "hard_min_match_ratio": 0.45,
+    "dual_trigger_low_db": -8.7,
+    "dual_trigger_hf_spike": 0.82,
+    "soft_low_db": -8.6,
+    "soft_hf_spike": 0.78
+  }
+}

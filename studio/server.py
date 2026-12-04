@@ -2,6 +2,7 @@
 """FastAPI backend for the 2D Digital Human Video Pipeline Workbench (/api/video/*)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -10,12 +11,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
+from contextlib import asynccontextmanager
 from typing import Any
 
 import cv2
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -25,30 +25,57 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from pipeline.v4.broll_manager import (
-    _render_broll_preview_grid,
     load_broll_index,
     merge_vetted_fresh_into_index,
     vision_ingest_asset,
 )
 from pipeline.v4.common import (
-    init_or_load_state,
+    atomic_write_json,
+    compute_script_hash,
+    is_legacy_archived_state,
     load_profile,
-    set_step_status,
+    read_state_readonly,
+    update_state_atomic,
     utc_now_iso,
-    validate_script_dict,
 )
-from pipeline.v4.import_md_batch import parse_markdown_scripts
+from pipeline.v4.job_orchestrator import StudioJobManager
+from pipeline.v4.rework_engine import (
+    build_consolidated_rework_plan,
+    compile_natural_language_rework,
+    locate_at_time,
+    validate_and_normalize_rework_item,
+)
+from pipeline.v4.script_rewrite import (
+    rewrite_full_script_candidate,
+    rewrite_selection_candidate,
+    save_script_with_rev_guard,
+    validate_editable_script,
+)
+from pipeline.v4.step_script_gen import _extract_transcript_excerpt, generate_script_three_stage
+from pipeline.v4.studio_config import get_export_dir, get_transcript_roots, load_studio_settings
+from pipeline.v4.version_store import (
+    get_version_bundle,
+    latest_version_num,
+    list_video_versions,
+    resolve_version_video_path,
+)
 
-RUNS_ROOT = REPO_ROOT / "runs"
-STUDIO_BATCH_DIR = RUNS_ROOT / "studio"
+RUNS_ROOT = pathlib.Path(os.environ.get("STUDIO_RUNS_ROOT", str(REPO_ROOT / "runs"))).resolve()
 THUMB_CACHE_DIR = pathlib.Path("/Users/eason/dsh_cache/pipeline/broll/.studio_thumbs")
-TRANSCRIPT_SEARCH_ROOTS = [
-    pathlib.Path("/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces"),
-    pathlib.Path("/Users/eason/Documents/数字人口播探索"),
-]
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
 
-app = FastAPI(title="Digital Human 2D Pipeline Studio", version="4.1")
+JOB_MANAGER = StudioJobManager(RUNS_ROOT)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    recovered = JOB_MANAGER.recover_orphaned_jobs()
+    if recovered:
+        print(f"[studio] Recovered {len(recovered)} orphaned jobs on startup: {recovered}", flush=True)
+    yield
+
+
+app = FastAPI(title="Digital Human 2D Pipeline Studio", version="4.2", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -56,10 +83,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Active async subprocess jobs indexed by job_key (run_id or global key like "__mine__")
-JOBS_LOCK = threading.Lock()
-JOBS: dict[str, dict[str, Any]] = {}
 
 
 def _read_json(p: pathlib.Path) -> dict[str, Any] | None:
@@ -78,13 +101,13 @@ def _encode_run_id(run_dir: pathlib.Path) -> str:
 
 def _resolve_run_dir(run_id: str) -> pathlib.Path:
     if not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]+", run_id):
-        raise HTTPException(status_code=400, detail="Invalid run_id")
+        raise HTTPException(status_code=400, detail="无效的任务编号")
     parts = run_id.split("__")
     candidate = (RUNS_ROOT / pathlib.Path(*parts)).resolve()
     if not str(candidate).startswith(str(RUNS_ROOT.resolve())):
-        raise HTTPException(status_code=400, detail="Invalid path")
+        raise HTTPException(status_code=400, detail="非法路径")
     if not candidate.is_dir():
-        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+        raise HTTPException(status_code=404, detail=f"未找到任务: {run_id}")
     return candidate
 
 
@@ -92,91 +115,31 @@ def _discover_run_dirs() -> list[pathlib.Path]:
     if not RUNS_ROOT.is_dir():
         return []
     found: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
     for p in RUNS_ROOT.rglob("state.json"):
-        if p.parent.name.startswith("_"):
+        d = p.parent.resolve()
+        rel_parts = d.relative_to(RUNS_ROOT).parts
+        if any(part.startswith("_") or part.startswith(".") or part == "versions" for part in rel_parts):
             continue
-        found.append(p.parent)
-    seen = {d.resolve() for d in found}
+        if d not in seen:
+            found.append(d)
+            seen.add(d)
     for name in ("script.json", "topic.json"):
         for p in RUNS_ROOT.rglob(name):
             d = p.parent.resolve()
-            if d not in seen and not d.name.startswith("_"):
+            rel_parts = d.relative_to(RUNS_ROOT).parts
+            if any(part.startswith("_") or part.startswith(".") or part == "versions" for part in rel_parts):
+                continue
+            if d not in seen:
                 found.append(d)
                 seen.add(d)
-    # Include Phase 0 isolated copy (has real v1 & v2 videos for UI comparison)
+    # Historical Phase 0 isolated copy (read-only archive experience)
     p0_copy = (RUNS_ROOT / "_phase0_exp/t05_copy").resolve()
     if p0_copy.is_dir() and p0_copy not in seen:
         found.append(p0_copy)
+        seen.add(p0_copy)
     found.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     return found
-
-
-def _get_job_snapshot(job_key: str) -> dict[str, Any] | None:
-    with JOBS_LOCK:
-        j = JOBS.get(job_key)
-        if not j:
-            return None
-        return {
-            "job_key": job_key,
-            "action": j["action"],
-            "status": j["status"],
-            "started_at": j["started_at"],
-            "finished_at": j["finished_at"],
-            "exit_code": j["exit_code"],
-            "logs": j["logs"][-120:],
-        }
-
-
-def _launch_cli_job(job_key: str, action: str, cmd: list[str]) -> dict[str, Any]:
-    with JOBS_LOCK:
-        cur = JOBS.get(job_key)
-        if cur and cur["status"] == "running":
-            raise HTTPException(status_code=409, detail=f"任务正在运行中: {cur['action']}")
-        job = {
-            "action": action,
-            "status": "running",
-            "started_at": utc_now_iso(),
-            "finished_at": None,
-            "exit_code": None,
-            "logs": [f"$ {' '.join(cmd)}"],
-        }
-        JOBS[job_key] = job
-
-    def _worker() -> None:
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env.pop("ALL_PROXY", None)
-        env.pop("all_proxy", None)
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=env,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                with JOBS_LOCK:
-                    job["logs"].append(line.rstrip("\n"))
-                    if len(job["logs"]) > 400:
-                        job["logs"] = job["logs"][-300:]
-            rc = proc.wait()
-            with JOBS_LOCK:
-                job["exit_code"] = rc
-                job["status"] = "done" if rc == 0 else "failed"
-                job["finished_at"] = utc_now_iso()
-        except Exception as e:
-            with JOBS_LOCK:
-                job["logs"].append(f"[ERROR] {e}")
-                job["exit_code"] = -1
-                job["status"] = "failed"
-                job["finished_at"] = utc_now_iso()
-
-    threading.Thread(target=_worker, daemon=True).start()
-    return _get_job_snapshot(job_key) or {}
 
 
 DEFAULT_ZB7_TRANSCRIPT = pathlib.Path(
@@ -193,38 +156,39 @@ KNOWN_LINE_RANGES: dict[str, list[list[int]]] = {
 }
 
 
-def _load_source_quotes(run_dir: pathlib.Path, topic: dict[str, Any]) -> dict[str, Any]:
-    tpath = pathlib.Path(topic["transcript"]) if topic.get("transcript") else DEFAULT_ZB7_TRANSCRIPT
-    ranges = topic.get("line_ranges") or KNOWN_LINE_RANGES.get(run_dir.name) or []
-    live_name = tpath.parent.name if tpath.is_file() else "主播版7"
+def _load_source_quotes(run_dir: pathlib.Path, topic: dict[str, Any], state: dict[str, Any] | None) -> dict[str, Any]:
+    src = (state or {}).get("source") or {}
+    raw_tp = src.get("transcript_path") or topic.get("transcript")
+    tpath = pathlib.Path(raw_tp) if raw_tp else DEFAULT_ZB7_TRANSCRIPT
+    ranges = src.get("line_ranges") or topic.get("line_ranges") or KNOWN_LINE_RANGES.get(run_dir.name) or []
+    live_name = src.get("live_name") or (tpath.parent.name if tpath.is_file() else "主播版7")
     excerpts: list[dict[str, Any]] = []
     if tpath.is_file() and ranges:
         all_lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
-        for pair in ranges[:4]:
-            if len(pair) != 2:
+        for pair in ranges[:6]:
+            if not isinstance(pair, list) or len(pair) != 2:
                 continue
             a, b = max(1, int(pair[0])), min(len(all_lines), int(pair[1]))
             snippet = " ".join(ln.strip() for ln in all_lines[a - 1 : b] if ln.strip())
             if snippet:
-                excerpts.append({"line_start": a, "line_end": b, "text": snippet[:420]})
-    return {"live_name": live_name, "line_ranges": ranges, "excerpts": excerpts}
-
-
-def _detect_video_versions(run_dir: pathlib.Path) -> list[dict[str, Any]]:
-    versions: list[dict[str, Any]] = []
-    for fname, label in (("final_v1.mp4", "v1"), ("final_v2.mp4", "v2")):
-        p = run_dir / fname
-        if p.is_file():
-            versions.append({"version": label, "file": fname, "size_mb": round(p.stat().st_size / (1024 * 1024), 2)})
-    if not versions and (run_dir / "final.mp4").is_file():
-        p = run_dir / "final.mp4"
-        versions.append({"version": "v1", "file": "final.mp4", "size_mb": round(p.stat().st_size / (1024 * 1024), 2)})
-    return versions
+                excerpts.append({
+                    "line_start": a,
+                    "line_end": b,
+                    "text": snippet[:420],
+                    "full_text": snippet[:2400],
+                })
+    return {
+        "live_name": live_name,
+        "transcript_path": str(tpath) if tpath.is_file() else None,
+        "line_ranges": ranges,
+        "excerpts": excerpts,
+    }
 
 
 def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
+    """Read-only summary builder (NEVER creates or mutates files in legacy archive directories)."""
     run_id = _encode_run_id(run_dir)
-    state = _read_json(run_dir / "state.json") or init_or_load_state(run_dir)
+    state = read_state_readonly(run_dir) or {}
     topic = _read_json(run_dir / "topic.json") or {}
     script = _read_json(run_dir / "script.json")
     audio_qa = _read_json(run_dir / "audio_qa.json")
@@ -232,78 +196,62 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
     broll = _read_json(run_dir / "broll_plan.json")
     rh = _read_json(run_dir / "rh_summary.json")
     verify = _read_json(run_dir / "verify_result.json")
-    job = _get_job_snapshot(run_id)
+    live_job = JOB_MANAGER.get_active_job_for_run(run_id)
 
     title_obj = (script or {}).get("title_recommended") or {}
     title_l1 = title_obj.get("line1") or topic.get("title_line1") or run_dir.name
     title_l2 = title_obj.get("line2") or topic.get("title_line2") or ""
 
-    steps = state.get("steps") or {}
-    active_action = job["action"] if (job and job["status"] == "running") else None
-
-    def _node_status(step_key: str, running_actions: set[str], fallback_done: bool) -> str:
-        if active_action in running_actions:
-            return "running"
-        st = (steps.get(step_key) or {}).get("status")
-        if st and st != "pending":
-            return st
-        return "done" if fallback_done else "pending"
-
     spoken_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", (script or {}).get("tts_text_full", ""))) if script else 0
     dur_s = round(float((voice_meta or {}).get("total_duration", 0.0)), 1) if voice_meta else 0.0
-    rms_db = ((audio_qa or {}).get("voice_metrics") or {}).get("rms_db")
-    audio_warns = len((audio_qa or {}).get("warnings") or [])
-    versions = _detect_video_versions(run_dir)
+    versions = list_video_versions(run_dir)
     has_video = len(versions) > 0
 
-    # Derive business lifecycle status for Phase 1 UI (legacy tasks explicitly marked archived)
-    is_archived = not bool(state.get("review_status"))
+    is_archived = is_legacy_archived_state(state)
     review_status = state.get("review_status")
     if not review_status:
-        if active_action:
-            review_status = "producing"
-        elif state.get("overall_status") == "failed":
+        # Read-only display derivation for legacy archive entries
+        if state.get("overall_status") == "failed":
             review_status = "failed"
         elif has_video:
             review_status = "video_pending"
         else:
             review_status = "script_pending"
 
+    active_job = live_job or (state.get("active_job") if review_status in ("producing", "reworking") else None)
+    src = state.get("source") or {}
+    live_name = src.get("live_name") or (
+        pathlib.Path(topic["transcript"]).parent.name if topic.get("transcript") else "主播版7"
+    )
+    batch_id = src.get("batch_id") or (run_dir.parent.name if run_dir.parent != RUNS_ROOT else "root")
+
+    steps = state.get("steps") or {}
+    rms_db = ((audio_qa or {}).get("voice_metrics") or {}).get("rms_db")
+    audio_warns = len((audio_qa or {}).get("warnings") or [])
     nodes = {
-        "topic": {
-            "status": "done" if (topic or script) else "pending",
-            "metric": f"{len(topic.get('line_ranges') or [])}段原话" if topic.get("line_ranges") else ("已导入" if script else "未填"),
-        },
-        "script": {
-            "status": _node_status("script", {"generate_script"}, bool(script)),
-            "metric": f"{spoken_chars}字" if spoken_chars else "—",
-        },
-        "audio": {
-            "status": _node_status("audio", {"run_audio", "reroll_para"}, bool(voice_meta and audio_qa)),
-            "metric": (f"{dur_s}s · {rms_db}dB" if dur_s else "—"),
-            "warn_count": audio_warns,
-        },
-        "broll": {
-            "status": _node_status("broll", {"run_broll"}, bool(broll)),
-            "metric": f"{broll.get('video_shots',0)}视频+{broll.get('photo_shots',0)}图" if broll else "—",
-        },
-        "lipsync": {
-            "status": _node_status("lipsync", {"run_lipsync", "patch_para"}, (run_dir / "avatar_synced.mp4").is_file()),
-            "metric": f"¥{float((rh or {}).get('total_consumeMoney', 0)):.2f}" if rh else ("已同步" if (run_dir / "avatar_synced.mp4").is_file() else "—"),
-        },
-        "render": {
-            "status": _node_status("render", {"run_render", "patch_para"}, has_video),
-            "metric": f"{verify.get('final_size_mb')}MB" if verify else ("已出片" if has_video else "—"),
-        },
+        "topic": {"status": "done" if (topic or script) else "pending", "metric": f"{len(topic.get('line_ranges') or [])}段原话" if topic.get("line_ranges") else "—"},
+        "script": {"status": (steps.get("script") or {}).get("status") or ("done" if script else "pending"), "metric": f"{spoken_chars}字" if spoken_chars else "—"},
+        "audio": {"status": (steps.get("audio") or {}).get("status") or ("done" if voice_meta else "pending"), "metric": f"{dur_s}s · {rms_db}dB" if dur_s else "—", "warn_count": audio_warns},
+        "broll": {"status": (steps.get("broll") or {}).get("status") or ("done" if broll else "pending"), "metric": f"{broll.get('video_shots',0)}视频+{broll.get('photo_shots',0)}图" if broll else "—"},
+        "lipsync": {"status": (steps.get("lipsync") or {}).get("status") or ("done" if (run_dir / "avatar_synced.mp4").is_file() else "pending"), "metric": f"¥{float((rh or {}).get('total_consumeMoney', 0)):.2f}" if rh else "—"},
+        "render": {"status": (steps.get("render") or {}).get("status") or ("done" if has_video else "pending"), "metric": f"{verify.get('final_size_mb')}MB" if verify else ("已出片" if has_video else "—")},
     }
 
     return {
         "run_id": run_id,
         "name": run_dir.name,
-        "batch": run_dir.parent.name if run_dir.parent != RUNS_ROOT else "root",
-        "live_name": "主播版7",
+        "batch": batch_id,
+        "live_name": live_name,
         "is_archived": is_archived,
         "review_status": review_status,
+        "script_rev": int(state.get("script_rev") or 1),
+        "approved_script_rev": state.get("approved_script_rev"),
+        "script_locked": bool(state.get("script_locked")),
+        "script_hash": compute_script_hash(script) if script else state.get("script_hash"),
+        "video_version": int(state.get("video_version") or (versions[-1]["version_num"] if versions else 0)),
+        "approved_video_version": state.get("approved_video_version"),
+        "approved_at": state.get("approved_at"),
+        "exported_path": state.get("exported_path"),
         "spoken_chars": spoken_chars,
         "duration_sec": dur_s,
         "versions": versions,
@@ -311,68 +259,104 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "cover_url": f"/api/video/runs/{run_id}/cover" if has_video else None,
         "title_line1": title_l1,
         "title_line2": title_l2,
-        "overall_status": "running" if active_action else state.get("overall_status", "pending"),
+        "overall_status": "running" if active_job else state.get("overall_status", "pending"),
         "cost_total": float((state.get("cost_cny") or {}).get("total", 0.0)),
         "updated_at": state.get("updated_at"),
+        "active_job": active_job,
+        "error_info": state.get("error_info"),
         "nodes": nodes,
-        "active_job": job if (job and job["status"] == "running") else None,
     }
 
 
+def _load_rework_drafts(run_dir: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
+    data = _read_json(run_dir / "rework_drafts.json") or {}
+    by_ver = data.get("by_version") or {}
+    return by_ver if isinstance(by_ver, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Health, Settings, Run Listing & Version-Aligned Detail
+# ---------------------------------------------------------------------------
+
 @app.get("/api/video/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "repo": str(REPO_ROOT), "time": utc_now_iso()}
+    return {"ok": True, "repo": str(REPO_ROOT), "runs_root": str(RUNS_ROOT), "time": utc_now_iso()}
+
+
+@app.get("/api/video/settings")
+def get_settings() -> dict[str, Any]:
+    return load_studio_settings()
 
 
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
-    runs = [_build_run_summary(d) for d in _discover_run_dirs()]
-    return {"runs": runs}
+    all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
+    active = [r for r in all_summaries if not r["is_archived"]]
+    archived = [r for r in all_summaries if r["is_archived"]]
+    return {
+        "runs": active,
+        "archived_runs": archived,
+        "batch_jobs": JOB_MANAGER.list_batch_jobs(),
+    }
 
 
 @app.get("/api/video/runs/{run_id}")
-def get_run_detail(run_id: str) -> dict[str, Any]:
+def get_run_detail(run_id: str, version: str | None = Query(default=None)) -> dict[str, Any]:
     run_dir = _resolve_run_dir(run_id)
     summary = _build_run_summary(run_dir)
+    state = read_state_readonly(run_dir) or {}
     topic = _read_json(run_dir / "topic.json") or {}
+    bundle = get_version_bundle(run_dir, version=version)
+    active_ver = bundle.get("version") or "v1"
+    drafts = _load_rework_drafts(run_dir)
+    rev_log = (_read_json(run_dir / "script_revisions.json") or {}).get("revisions") or []
+
     return {
         **summary,
+        "active_version": bundle.get("version"),
+        "active_video_file": bundle.get("file"),
+        "active_voice_file": bundle.get("voice_file"),
         "run_dir": str(run_dir),
-        "state": _read_json(run_dir / "state.json"),
+        "state": state,
         "topic": topic,
-        "source_quotes": _load_source_quotes(run_dir, topic),
-        "script": _read_json(run_dir / "script.json"),
-        "voice_meta": _read_json(run_dir / "voice_meta.json"),
-        "audio_qa": _read_json(run_dir / "audio_qa.json"),
-        "subtitles_aligned": _read_json(run_dir / "subtitles_aligned.json"),
-        "broll_plan": _read_json(run_dir / "broll_plan.json"),
+        "source_quotes": _load_source_quotes(run_dir, topic, state),
+        "script": bundle.get("script") or _read_json(run_dir / "script.json"),
+        "script_revisions": rev_log,
+        "voice_meta": bundle.get("voice_meta"),
+        "audio_qa": bundle.get("audio_qa"),
+        "subtitles_aligned": bundle.get("subtitles_aligned"),
+        "subtitle_overrides": bundle.get("subtitle_overrides"),
+        "broll_plan": bundle.get("broll_plan"),
         "rh_summary": _read_json(run_dir / "rh_summary.json"),
-        "verify_result": _read_json(run_dir / "verify_result.json"),
-        "job": _get_job_snapshot(run_id),
+        "verify_result": bundle.get("verify_result"),
+        "rework_history": state.get("rework_history") or [],
+        "rework_draft": drafts.get(active_ver) or [],
+        "job": JOB_MANAGER.get_active_job_for_run(run_id),
         "files": {
-            "voice_wav": (run_dir / "voice.wav").is_file(),
+            "voice_wav": bool(bundle.get("voice_file")),
             "broll_preview": (run_dir / "broll_preview.jpg").is_file(),
             "contact_jpg": (run_dir / "contact.jpg").is_file(),
-            "final_mp4": (run_dir / "final.mp4").is_file(),
+            "final_mp4": bool(bundle.get("file")),
         },
     }
 
 
 @app.get("/api/video/runs/{run_id}/cover")
-def serve_run_cover(run_id: str) -> FileResponse:
+def serve_run_cover(run_id: str, version: str | None = Query(default=None)) -> FileResponse:
     run_dir = _resolve_run_dir(run_id)
-    video = run_dir / "final_v2.mp4" if (run_dir / "final_v2.mp4").is_file() else (run_dir / "final.mp4")
-    if not video.is_file():
-        raise HTTPException(status_code=404, detail="Video not found")
+    try:
+        ver_label, video = resolve_version_video_path(run_dir, version=version)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="视频不存在")
     THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cached = THUMB_CACHE_DIR / f"cover_{run_id}.jpg"
+    cached = THUMB_CACHE_DIR / f"cover_{run_id}_{ver_label}.jpg"
     if not cached.is_file() or cached.stat().st_mtime < video.stat().st_mtime:
         cap = cv2.VideoCapture(str(video))
         cap.set(cv2.CAP_PROP_POS_FRAMES, 12)
         ok, img = cap.read()
         cap.release()
         if not ok or img is None:
-            raise HTTPException(status_code=500, detail="Cover extraction failed")
+            raise HTTPException(status_code=500, detail="封面截取失败")
         h, w = img.shape[:2]
         tw = 270
         th = max(1, int(round(h * tw / float(w))))
@@ -380,180 +364,566 @@ def serve_run_cover(run_id: str) -> FileResponse:
     return FileResponse(str(cached), media_type="image/jpeg")
 
 
-@app.get("/api/video/phase0-samples")
-def get_phase0_samples() -> dict[str, Any]:
-    """Read-only Phase 0 real experiment samples for honest UI interaction preview (zero live API cost)."""
-    p0_bc = _read_json(RUNS_ROOT / "_phase0_exp/exp_0b_0c_results.json") or {}
-    p0_d = _read_json(RUNS_ROOT / "_phase0_exp/exp_0d_results.json") or {}
-    return {
-        "selection_sample": p0_d.get("exp_0b1_fixed"),
-        "full_rewrite_sample": p0_bc.get("exp_0b2_full_rewrite"),
-        "rework_intent_samples": p0_bc.get("exp_0c_rework_intent") or [],
-    }
-
-
-class CreateRunReq(BaseModel):
-    topic_id: str | None = None
-    title_line1: str
-    title_line2: str = ""
-    topic_brief: str = ""
-    transcript: str = ""
-    line_ranges: list[list[int]] = []
-
-
-@app.post("/api/video/runs")
-def create_run(req: CreateRunReq) -> dict[str, Any]:
-    STUDIO_BATCH_DIR.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", (req.topic_id or req.title_line1)).strip("_")[:28] or f"t_{int(time.time())}"
-    run_dir = STUDIO_BATCH_DIR / slug
-    idx = 2
-    while run_dir.exists():
-        run_dir = STUDIO_BATCH_DIR / f"{slug}_{idx}"
-        idx += 1
-    run_dir.mkdir(parents=True, exist_ok=True)
-    topic_obj = {
-        "topic_id": run_dir.name,
-        "title_line1": req.title_line1.strip(),
-        "title_line2": req.title_line2.strip(),
-        "topic_brief": req.topic_brief.strip() or f"{req.title_line1} {req.title_line2}".strip(),
-        "transcript": req.transcript.strip(),
-        "line_ranges": req.line_ranges,
-        "created_at": utc_now_iso(),
-    }
-    (run_dir / "topic.json").write_text(json.dumps(topic_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    init_or_load_state(run_dir, topic_id=run_dir.name)
-    return _build_run_summary(run_dir)
-
-
-@app.post("/api/video/runs/import-batch-md")
-def import_existing_md_batch() -> dict[str, Any]:
-    md_path = REPO_ROOT / "batches/zb7_batch01/前三条口播稿审核.md"
-    if not md_path.is_file():
-        raise HTTPException(status_code=404, detail="Markdown batch file not found")
-    profile = load_profile()
-    items = parse_markdown_scripts(md_path)
-    out_batch = RUNS_ROOT / "zb7_batch01"
-    out_batch.mkdir(parents=True, exist_ok=True)
-    imported = []
-    for item in items:
-        rd = out_batch / item["topic_id"]
-        rd.mkdir(parents=True, exist_ok=True)
-        if not (rd / "script.json").is_file():
-            (rd / "script.json").write_text(json.dumps(item, ensure_ascii=False, indent=2), encoding="utf-8")
-            init_or_load_state(rd, topic_id=item["topic_id"], profile_id=profile["account_id"])
-            set_step_status(rd, "script", "done", summary={"title": item["title_recommended"]})
-        imported.append(_build_run_summary(rd))
-    return {"imported": imported}
-
-
-@app.put("/api/video/runs/{run_id}/topic")
-def update_topic(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+@app.get("/api/video/runs/{run_id}/media/{rel_path:path}")
+def serve_run_media(run_id: str, rel_path: str) -> FileResponse:
     run_dir = _resolve_run_dir(run_id)
-    cur = _read_json(run_dir / "topic.json") or {}
-    cur.update(payload)
-    (run_dir / "topic.json").write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"ok": True, "topic": cur}
+    target = (run_dir / rel_path).resolve()
+    if not str(target).startswith(str(run_dir.resolve())) or not target.is_file():
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
+    return FileResponse(str(target))
+
+
+@app.get("/api/video/jobs/{job_id}")
+def get_job_status(job_id: str) -> dict[str, Any]:
+    job = JOB_MANAGER.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="未找到该后台任务")
+    return job
+
+
+# ---------------------------------------------------------------------------
+# Livestream Transcripts & Batch Creation (唯一创作来源)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/video/transcripts")
+def list_transcripts() -> dict[str, Any]:
+    files = []
+    seen: set[str] = set()
+    for root in get_transcript_roots():
+        if not root.is_dir():
+            continue
+        for p in root.rglob("normalized.txt"):
+            rp = str(p.resolve())
+            if rp in seen:
+                continue
+            seen.add(rp)
+            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            non_empty = sum(1 for ln in lines if ln.strip())
+            files.append({
+                "path": rp,
+                "live_name": p.parent.name,
+                "lines": len(lines),
+                "valid": non_empty >= 20,
+                "label": f"{p.parent.name}（{len(lines)} 行）",
+            })
+    files.sort(key=lambda x: x["lines"], reverse=True)
+    return {
+        "transcripts": files,
+        "batch_jobs": JOB_MANAGER.list_batch_jobs(),
+    }
+
+
+class CreateLivestreamBatchReq(BaseModel):
+    transcript: str
+    num_topics: int = 5
+    idempotency_key: str | None = None
+
+
+@app.post("/api/video/livestreams/create-batch")
+def create_livestream_batch(req: CreateLivestreamBatchReq) -> dict[str, Any]:
+    num = max(1, min(10, int(req.num_topics)))
+    tpath = pathlib.Path(req.transcript).expanduser().resolve()
+    # Collect existing titles from the same livestream to prevent duplicate topics
+    exclude_titles: list[str] = []
+    for d in _discover_run_dirs():
+        s = _build_run_summary(d)
+        if s.get("live_name") == tpath.parent.name and s.get("title_line1"):
+            exclude_titles.append(f"{s['title_line1']} {s.get('title_line2', '')}".strip())
+
+    idem = req.idempotency_key or hashlib.sha256(f"batch:{tpath}:{num}:{len(exclude_titles)}".encode()).hexdigest()[:16]
+    try:
+        job = JOB_MANAGER.submit_livestream_batch(tpath, num_topics=num, exclude_titles=exclude_titles, idempotency_key=idem)
+        return {"ok": True, "job": job}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# Review Gate #1: Script Editing, Real AI Rewrite, Approval & Rejection
+# ---------------------------------------------------------------------------
+
+class SaveScriptReq(BaseModel):
+    script: dict[str, Any]
+    expected_rev: int | None = None
+    expected_hash: str | None = None
+    change_note: str = "手动编辑"
 
 
 @app.put("/api/video/runs/{run_id}/script")
-def save_script(run_id: str, script: dict[str, Any]) -> dict[str, Any]:
+def save_script(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     run_dir = _resolve_run_dir(run_id)
     profile = load_profile()
-    script["tts_text_full"] = "".join(str(s.get("text", "")) for s in (script.get("segments") or []))
-    errs = validate_script_dict(script, profile)
+    # Support both wrapped {script, expected_rev, expected_hash} and direct ScriptDoc body
+    if "script" in payload and isinstance(payload["script"], dict):
+        script_doc = payload["script"]
+        expected_rev = payload.get("expected_rev")
+        expected_hash = payload.get("expected_hash")
+        change_note = str(payload.get("change_note") or "手动编辑")
+    else:
+        script_doc = payload
+        expected_rev = None
+        expected_hash = None
+        change_note = "手动编辑"
+
+    try:
+        res = save_script_with_rev_guard(
+            run_dir,
+            script_doc,
+            profile,
+            expected_rev=expected_rev,
+            expected_hash=expected_hash,
+            change_note=change_note,
+        )
+        return {**res, "summary": _build_run_summary(run_dir)}
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except RuntimeError as e:
+        if str(e).startswith("CONFLICT:"):
+            raise HTTPException(status_code=409, detail=str(e).replace("CONFLICT: ", "", 1))
+        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+class AIRewriteReq(BaseModel):
+    mode: str  # "selection" | "full"
+    instruction: str
+    expected_rev: int | None = None
+    seg_id: str | None = None
+    start_offset: int | None = None
+    end_offset: int | None = None
+    expected_span: str = ""
+
+
+@app.post("/api/video/runs/{run_id}/script/ai-rewrite")
+def ai_rewrite_script(run_id: str, req: AIRewriteReq) -> dict[str, Any]:
+    """Real DeepSeek AI rewrite returning candidate ONLY (never mutates disk until user adopts)."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务为只读样本，不能直接修改原稿")
+    if state.get("script_locked") or state.get("review_status") in ("producing", "reworking", "approved"):
+        raise HTTPException(status_code=403, detail="当前文案已锁定，不能发起 AI 改稿")
+
+    cur_rev = int(state.get("script_rev") or 1)
+    if req.expected_rev is not None and int(req.expected_rev) != cur_rev:
+        raise HTTPException(status_code=409, detail="稿件已更新，请刷新后再试")
+
+    script = _read_json(run_dir / "script.json")
+    if not script:
+        raise HTTPException(status_code=404, detail="未找到口播稿件")
+    topic = _read_json(run_dir / "topic.json") or {}
+    quotes = _load_source_quotes(run_dir, topic, state)
+    profile = load_profile()
+
+    try:
+        if req.mode == "selection":
+            if not req.seg_id or req.start_offset is None or req.end_offset is None:
+                raise HTTPException(status_code=400, detail="划词修改必须提供准确的句子与起止位置")
+            res = rewrite_selection_candidate(
+                script=script,
+                base_script_rev=cur_rev,
+                seg_id=req.seg_id,
+                start_offset=req.start_offset,
+                end_offset=req.end_offset,
+                expected_span=req.expected_span,
+                instruction=req.instruction,
+                source_quotes=quotes,
+                profile=profile,
+            )
+        elif req.mode == "full":
+            res = rewrite_full_script_candidate(
+                script=script,
+                base_script_rev=cur_rev,
+                instruction=req.instruction,
+                source_quotes=quotes,
+                profile=profile,
+            )
+        else:
+            raise HTTPException(status_code=400, detail=f"不支持的改稿模式: {req.mode}")
+
+        # Track DeepSeek text cost cleanly
+        cost = float(res.get("est_cost_cny") or 0.0)
+        if cost > 0:
+            def _add_cost(st: dict[str, Any]) -> None:
+                c = st.setdefault("cost_cny", {})
+                c["deepseek_est"] = round(float(c.get("deepseek_est") or 0.0) + cost, 4)
+
+            update_state_atomic(run_dir, _add_cost)
+        return res
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AI 改稿调用失败：{e}")
+
+
+class ApproveScriptReq(BaseModel):
+    expected_rev: int | None = None
+    expected_hash: str | None = None
+    start_produce: bool = True
+
+
+@app.post("/api/video/runs/{run_id}/script/approve")
+def approve_script_and_produce(run_id: str, req: ApproveScriptReq | None = None) -> dict[str, Any]:
+    """Review Gate #1: Validate & lock exact script_rev, then automatically launch production."""
+    req = req or ApproveScriptReq()
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务不可直接触发正式制作")
+    if state.get("review_status") in ("producing", "reworking"):
+        existing = JOB_MANAGER.get_active_job_for_run(run_id)
+        return {"ok": True, "already_running": True, "job": existing, "summary": _build_run_summary(run_dir)}
+    if state.get("review_status") == "approved":
+        raise HTTPException(status_code=409, detail="该视频已审核通过完成，不能重复启动制作")
+
+    script = _read_json(run_dir / "script.json")
+    if not script:
+        raise HTTPException(status_code=404, detail="缺少口播稿件")
+    profile = load_profile()
+    errs = validate_editable_script(script, profile, strict_ai_rules=False)
     if errs:
-        raise HTTPException(status_code=422, detail="; ".join(errs))
-    (run_dir / "script.json").write_text(json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
-    set_step_status(run_dir, "script", "done", summary={"title": script.get("title_recommended")})
+        raise HTTPException(status_code=422, detail="文案校验未通过：" + "；".join(errs))
+
+    cur_rev = int(state.get("script_rev") or 1)
+    cur_hash = compute_script_hash(script)
+    if req.expected_rev is not None and int(req.expected_rev) != cur_rev:
+        raise HTTPException(status_code=409, detail="文案存在未同步的最新版本，请确认保存后再点击通过")
+    if req.expected_hash and req.expected_hash != cur_hash:
+        raise HTTPException(status_code=409, detail="文案内容刚有变更，请确认保存后再点击通过")
+
+    def _lock_mut(st: dict[str, Any]) -> None:
+        st["approved_script_rev"] = cur_rev
+        st["approved_script_hash"] = cur_hash
+        st["script_locked"] = True
+        st["review_status"] = "producing" if req.start_produce else "script_pending"
+        st["error_info"] = None
+
+    update_state_atomic(run_dir, _lock_mut)
+    job = None
+    if req.start_produce:
+        idem = f"produce:{run_id}:{cur_hash}"
+        job = JOB_MANAGER.submit_auto_produce(run_id, run_dir, idempotency_key=idem)
+
+    return {
+        "ok": True,
+        "approved_script_rev": cur_rev,
+        "approved_script_hash": cur_hash,
+        "job": job,
+        "summary": _build_run_summary(run_dir),
+    }
+
+
+@app.post("/api/video/runs/{run_id}/script/reject")
+def reject_script(run_id: str) -> dict[str, Any]:
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务不可变更状态")
+    if state.get("script_locked") or state.get("review_status") in ("producing", "reworking", "approved"):
+        raise HTTPException(status_code=409, detail="当前状态不可标记为不采用")
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["review_status"] = "script_rejected"
+        st["is_archived"] = True
+
+    update_state_atomic(run_dir, _mut)
     return {"ok": True, "summary": _build_run_summary(run_dir)}
 
 
-class SwapBrollReq(BaseModel):
-    asset_id: str
-    motion: str | None = None
-
-
-@app.put("/api/video/runs/{run_id}/broll/{shot_idx}")
-def swap_broll_shot(run_id: str, shot_idx: int, req: SwapBrollReq) -> dict[str, Any]:
+@app.post("/api/video/runs/{run_id}/retry")
+def retry_failed_run(run_id: str) -> dict[str, Any]:
+    """Resume a failed task from its checkpoint (script gen or auto-produce)."""
     run_dir = _resolve_run_dir(run_id)
-    plan_path = run_dir / "broll_plan.json"
-    if not plan_path.is_file():
-        raise HTTPException(status_code=404, detail="broll_plan.json missing")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-    details = plan.get("details") or []
-    visuals = plan.get("visuals") or []
-    if not (0 <= shot_idx < len(details)):
-        raise HTTPException(status_code=400, detail="shot_idx out of range")
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务不可重试制作")
+    if state.get("review_status") != "failed":
+        raise HTTPException(status_code=409, detail="仅异常状态的任务需要重试")
 
+    # Case 1: failed during script generation (no locked script yet)
+    if not state.get("script_locked"):
+        topic = _read_json(run_dir / "topic.json") or {}
+        tpath = pathlib.Path(topic["transcript"]) if topic.get("transcript") else None
+        ranges = topic.get("line_ranges") or []
+        valid_pairs = [(int(p[0]), int(p[1])) for p in ranges if isinstance(p, list) and len(p) == 2]
+        if not tpath or not tpath.is_file() or not valid_pairs:
+            raise HTTPException(status_code=400, detail="缺少有效直播原话区间，无法重新写稿")
+        evidence = _extract_transcript_excerpt(tpath, valid_pairs)
+        profile = load_profile()
+        script = generate_script_three_stage(
+            topic_brief=topic.get("topic_brief") or topic.get("title_line1") or run_dir.name,
+            evidence_quotes=evidence,
+            out_run_dir=run_dir,
+            profile=profile,
+            model="deepseek-flash",
+        )
+        shash = compute_script_hash(script)
+
+        def _ready(s: dict[str, Any]) -> None:
+            s["review_status"] = "script_pending"
+            s["script_rev"] = int(s.get("script_rev") or 0) + 1
+            s["script_hash"] = shash
+            s["error_info"] = None
+
+        update_state_atomic(run_dir, _ready)
+        return {"ok": True, "mode": "script_retried", "summary": _build_run_summary(run_dir)}
+
+    # Case 2: failed during production -> resume from existing checkpoints
+    idem = f"retry:{run_id}:{state.get('approved_script_hash')}:{int(os.path.getmtime(run_dir / 'state.json'))}"
+    job = JOB_MANAGER.submit_auto_produce(run_id, run_dir, idempotency_key=idem, force=False)
+    return {"ok": True, "mode": "produce_resumed", "job": job, "summary": _build_run_summary(run_dir)}
+
+
+# ---------------------------------------------------------------------------
+# Review Gate #2: Rework Drafts, Locator, Compiler, Consolidated Submit & Export
+# ---------------------------------------------------------------------------
+
+class ReworkDraftReq(BaseModel):
+    version: str
+    items: list[dict[str, Any]]
+
+
+@app.put("/api/video/runs/{run_id}/rework-draft")
+def save_rework_draft(run_id: str, req: ReworkDraftReq) -> dict[str, Any]:
+    """Persist uncommitted rework items isolated by (run_id, version)."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        return {"ok": True, "readonly_archive": True, "version": req.version, "items": req.items}
+    draft_path = run_dir / "rework_drafts.json"
+    doc = _read_json(draft_path) or {"by_version": {}}
+    by_ver = doc.setdefault("by_version", {})
+    by_ver[req.version] = req.items
+    doc["updated_at"] = utc_now_iso()
+    atomic_write_json(draft_path, doc)
+    return {"ok": True, "version": req.version, "count": len(req.items)}
+
+
+class LocateReq(BaseModel):
+    time_sec: float | None
+    version: str | None = None
+
+
+@app.post("/api/video/runs/{run_id}/rework/locate")
+def rework_locate(run_id: str, req: LocateReq) -> dict[str, Any]:
+    run_dir = _resolve_run_dir(run_id)
+    bundle = get_version_bundle(run_dir, version=req.version)
     profile = load_profile()
-    items = load_broll_index(profile)
-    asset = next((x for x in items if x.get("id") == req.asset_id), None)
-    if not asset:
-        raise HTTPException(status_code=404, detail=f"Asset not found: {req.asset_id}")
+    return locate_at_time(req.time_sec, bundle, profile)
 
-    motion = req.motion or ("none" if asset["type"] == "video" else "kenburns_in")
-    visuals[shot_idx]["src"] = asset["file"]
-    visuals[shot_idx]["motion"] = motion
-    details[shot_idx]["asset_id"] = asset["id"]
-    details[shot_idx]["asset_type"] = asset["type"]
-    details[shot_idx]["src"] = asset["file"]
-    details[shot_idx]["motion"] = motion
-    details[shot_idx]["tags"] = asset.get("tags") or []
-    details[shot_idx]["description"] = asset.get("description", "")
 
-    plan["video_shots"] = sum(1 for d in details if d["asset_type"] == "video")
-    plan["photo_shots"] = len(details) - plan["video_shots"]
-    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-    _render_broll_preview_grid(details, run_dir / "broll_preview.jpg")
-    set_step_status(
+class CompileReworkReq(BaseModel):
+    note: str
+    time_sec: float | None = None
+    version: str | None = None
+
+
+@app.post("/api/video/runs/{run_id}/rework/compile")
+def rework_compile(run_id: str, req: CompileReworkReq) -> dict[str, Any]:
+    """Compile natural-language feedback via DeepSeek + strict deterministic Python validator."""
+    run_dir = _resolve_run_dir(run_id)
+    bundle = get_version_bundle(run_dir, version=req.version)
+    profile = load_profile()
+    settings = load_studio_settings()
+    try:
+        res = compile_natural_language_rework(req.note, req.time_sec, bundle, profile, settings)
+        cost = float(res.get("est_cost_cny") or 0.0)
+        state = read_state_readonly(run_dir)
+        if cost > 0 and state and not is_legacy_archived_state(state):
+            def _add_c(st: dict[str, Any]) -> None:
+                c = st.setdefault("cost_cny", {})
+                c["deepseek_est"] = round(float(c.get("deepseek_est") or 0.0) + cost, 4)
+
+            update_state_atomic(run_dir, _add_c)
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"返工意图解析失败：{e}")
+
+
+class PlanReworkReq(BaseModel):
+    version: str | None = None
+    items: list[dict[str, Any]]
+
+
+@app.post("/api/video/runs/{run_id}/rework/plan")
+def rework_plan(run_id: str, req: PlanReworkReq) -> dict[str, Any]:
+    """Validate, deduplicate, and preview consolidated rework execution plan & cost."""
+    run_dir = _resolve_run_dir(run_id)
+    bundle = get_version_bundle(run_dir, version=req.version)
+    profile = load_profile()
+    settings = load_studio_settings()
+    return build_consolidated_rework_plan(req.items, bundle, profile, settings)
+
+
+class SubmitReworkReq(BaseModel):
+    version: str
+    items: list[dict[str, Any]]
+    confirm_executable_only: bool = False
+    budget_confirmed: bool = False
+    allow_overflow_recompute: bool = False
+    idempotency_key: str | None = None
+
+
+@app.post("/api/video/runs/{run_id}/rework/submit")
+def rework_submit(run_id: str, req: SubmitReworkReq) -> dict[str, Any]:
+    """Submit consolidated rework items producing v(N+1) with single render and version isolation."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务为只读保护，不可直接触发返工")
+    if state.get("review_status") == "approved":
+        raise HTTPException(status_code=409, detail="该成片已审批完成，如需重做请新建任务")
+    if state.get("review_status") in ("producing", "reworking"):
+        raise HTTPException(status_code=409, detail="当前视频正在制作中，请等待完成后再提交返工")
+
+    latest_num = latest_version_num(run_dir)
+    if req.version != f"v{latest_num}":
+        raise HTTPException(status_code=409, detail=f"请切回最新版本 v{latest_num} 后再提交返工")
+
+    bundle = get_version_bundle(run_dir, version=req.version)
+    profile = load_profile()
+    settings = load_studio_settings()
+    plan = build_consolidated_rework_plan(req.items, bundle, profile, settings)
+
+    if plan["clarification_items"]:
+        raise HTTPException(status_code=422, detail="清单中还有未明确的模糊意见，请先点选澄清或删除后再提交")
+    if not plan["executable_items"]:
+        raise HTTPException(status_code=422, detail="当前清单没有可执行项（不支持项无法自动处理）")
+    if plan["unsupported_items"] and not req.confirm_executable_only:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "HAS_UNSUPPORTED_ITEMS",
+                "message": "清单中含有暂不支持项，不能算作已处理；请确认仅执行可执行项或改选替代方案",
+                "plan": plan,
+            },
+        )
+    if plan["needs_budget_confirm"] and not req.budget_confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "BUDGET_CONFIRM_REQUIRED",
+                "message": f"本次返工预估费用 ¥{plan['est_cost_cny']:.2f} 达到确认阈值 ¥{plan['budget_confirm_threshold_cny']:.2f}，请二次确认",
+                "plan": plan,
+            },
+        )
+
+    idem = req.idempotency_key or hashlib.sha256(
+        f"rework:{run_id}:{req.version}:{json.dumps(plan['merged_summary'], sort_keys=True)}:{req.allow_overflow_recompute}".encode()
+    ).hexdigest()[:16]
+    job = JOB_MANAGER.submit_rework(
+        run_id,
         run_dir,
-        "broll",
-        "done",
-        summary={
-            "total_shots": len(details),
-            "video_shots": plan["video_shots"],
-            "photo_shots": plan["photo_shots"],
-            "preview_jpg": str(run_dir / "broll_preview.jpg"),
-        },
+        plan=plan,
+        idempotency_key=idem,
+        allow_overflow_recompute=req.allow_overflow_recompute,
     )
-    return {"ok": True, "broll_plan": plan}
+
+    # Clear submitted executable items from draft, keeping any unsupported items clearly visible
+    draft_path = run_dir / "rework_drafts.json"
+    doc = _read_json(draft_path) or {"by_version": {}}
+    doc.setdefault("by_version", {})[req.version] = plan["unsupported_items"]
+    atomic_write_json(draft_path, doc)
+
+    return {"ok": True, "job": job, "plan": plan, "summary": _build_run_summary(run_dir)}
+
+
+class ApproveExportReq(BaseModel):
+    version: str
+
+
+@app.post("/api/video/runs/{run_id}/video/approve-export")
+def approve_and_export_video(run_id: str, req: ApproveExportReq) -> dict[str, Any]:
+    """Review Gate #2: Backend-enforced approval & export ONLY for the exact reviewed video version."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档样本不可执行正式审批导出")
+    if state.get("review_status") in ("producing", "reworking"):
+        raise HTTPException(status_code=409, detail="视频正在制作中，完成后再审核导出")
+
+    try:
+        ver_label, video_path = resolve_version_video_path(run_dir, version=req.version)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    bundle = get_version_bundle(run_dir, version=ver_label)
+    verify = bundle.get("verify_result") or {}
+    if verify and verify.get("pass") is False:
+        raise HTTPException(status_code=422, detail="该版本全片质检未通过，禁止审批导出")
+
+    ver_num = int(ver_label.lstrip("v"))
+    script = bundle.get("script") or _read_json(run_dir / "script.json") or {}
+    title = script.get("title_recommended") or {}
+    safe_title = re.sub(r"[\\/:*?\"<>|\s]+", "_", f"{run_dir.name}_{title.get('line1', '')}_{title.get('line2', '')}_{ver_label}").strip("_")[:72]
+    export_dir = get_export_dir()
+    export_dir.mkdir(parents=True, exist_ok=True)
+    dst = export_dir / f"{safe_title}.mp4"
+    shutil.copy2(video_path, dst)
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["review_status"] = "approved"
+        st["approved_video_version"] = ver_num
+        st["approved_at"] = utc_now_iso()
+        st["exported_path"] = str(dst)
+        st["error_info"] = None
+
+    update_state_atomic(run_dir, _mut)
+    return {
+        "ok": True,
+        "approved_version": ver_label,
+        "exported_path": str(dst),
+        "summary": _build_run_summary(run_dir),
+    }
+
+
+def _assert_approved_for_export(run_dir: pathlib.Path, version: str | None = None) -> tuple[str, pathlib.Path]:
+    """Hard backend gate: no formal export/clipboard copy for unapproved video versions."""
+    state = read_state_readonly(run_dir) or {}
+    if state.get("review_status") != "approved" or not state.get("approved_video_version"):
+        raise HTTPException(status_code=403, detail="该成片尚未通过人工审核，禁止导出或复制正式成品")
+    approved_ver = f"v{int(state['approved_video_version'])}"
+    if version and version != approved_ver:
+        raise HTTPException(status_code=403, detail=f"仅已审核通过的版本 {approved_ver} 允许导出（当前请求为 {version}）")
+    ver_label, vpath = resolve_version_video_path(run_dir, version=approved_ver)
+    return ver_label, vpath
 
 
 class ActionReq(BaseModel):
-    force: bool = True
-    reroll_para: int | None = None
-    lock_downstream: bool = False
-    patch_para: int | None = None
-    patch_seg: str | None = None
-    rotation_idx: int | None = None
+    version: str | None = None
 
 
 @app.post("/api/video/runs/{run_id}/actions/{action}")
 def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[str, Any]:
+    """Restricted utility actions enforcing approval gates (zero hardcoded pre-approval Desktop export!)."""
     req = req or ActionReq()
     run_dir = _resolve_run_dir(run_id)
-    py = sys.executable
 
     if action == "copy_clipboard":
-        final_mp4 = run_dir / "final.mp4"
-        if not final_mp4.is_file():
-            raise HTTPException(status_code=404, detail="final.mp4 not found")
-        verify = _read_json(run_dir / "verify_result.json") or {}
-        target = pathlib.Path(verify.get("exported_path") or final_mp4)
-        if not target.is_file():
-            target = final_mp4
-        subprocess.run(["osascript", "-e", f'set the clipboard to (POSIX file "{target}")'], check=False)
-        return {"ok": True, "path": str(target)}
+        _, target = _assert_approved_for_export(run_dir, version=req.version)
+        state = read_state_readonly(run_dir) or {}
+        exp = pathlib.Path(state["exported_path"]) if state.get("exported_path") else target
+        final_target = exp if exp.is_file() else target
+        subprocess.run(["osascript", "-e", f'set the clipboard to (POSIX file "{final_target}")'], check=False)
+        return {"ok": True, "path": str(final_target)}
 
     if action == "reveal_finder":
-        target = run_dir / "final.mp4" if (run_dir / "final.mp4").is_file() else run_dir
-        subprocess.run(["open", "-R", str(target)], check=False)
-        return {"ok": True, "path": str(target)}
+        _, target = _assert_approved_for_export(run_dir, version=req.version)
+        state = read_state_readonly(run_dir) or {}
+        exp = pathlib.Path(state["exported_path"]) if state.get("exported_path") else target
+        final_target = exp if exp.is_file() else target
+        subprocess.run(["open", "-R", str(final_target)], check=False)
+        return {"ok": True, "path": str(final_target)}
 
     if action == "save_gold_example":
         script = _read_json(run_dir / "script.json")
         if not script:
-            raise HTTPException(status_code=404, detail="script.json missing")
+            raise HTTPException(status_code=404, detail="未找到稿件")
         data = _read_json(EXAMPLES_PATH) or {"examples": []}
         examples = data.setdefault("examples", [])
         ex_id = f"gold_{run_dir.name}"
@@ -569,73 +939,10 @@ def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[s
             ],
         })
         data["examples"] = examples
-        EXAMPLES_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(EXAMPLES_PATH, data)
         return {"ok": True, "total_examples": len(examples)}
 
-    if action == "generate_script":
-        topic = _read_json(run_dir / "topic.json") or {}
-        brief = topic.get("topic_brief") or f"{topic.get('title_line1','')} {topic.get('title_line2','')}".strip()
-        transcript = topic.get("transcript") or ""
-        ranges = topic.get("line_ranges") or []
-        if not brief:
-            raise HTTPException(status_code=400, detail="请先填写选题摘要")
-        cmd = [py, "-m", "pipeline.v4.step_script_gen", "write-script", "--model", "deepseek-flash", "--out-run-dir", str(run_dir), "--topic-brief", brief]
-        if transcript and ranges and pathlib.Path(transcript).is_file():
-            cmd += ["--transcript", transcript, "--line-ranges", json.dumps(ranges)]
-        else:
-            ev_file = run_dir / "_manual_evidence.txt"
-            ev_file.write_text(topic.get("evidence_text") or brief, encoding="utf-8")
-            cmd += ["--evidence-file", str(ev_file)]
-        return _launch_cli_job(run_id, "generate_script", cmd)
-
-    if action == "run_audio":
-        cmd = [py, "-m", "pipeline.v4.step_audio", "--run-dir", str(run_dir)]
-        if req.reroll_para is not None:
-            cmd += ["--reroll-para", str(req.reroll_para)]
-            if req.lock_downstream:
-                cmd.append("--lock-downstream")
-        elif req.force:
-            cmd.append("--force")
-        return _launch_cli_job(run_id, "reroll_para" if req.reroll_para else "run_audio", cmd)
-
-    if action == "run_broll":
-        cmd = [py, "-m", "pipeline.v4.broll_manager", "pick", "--run-dir", str(run_dir)]
-        if req.force:
-            cmd.append("--force")
-        return _launch_cli_job(run_id, "run_broll", cmd)
-
-    if action == "run_lipsync":
-        cmd = [py, "-m", "pipeline.v4.step_lipsync", "--run-dir", str(run_dir)]
-        if req.patch_seg:
-            cmd += ["--patch-seg", req.patch_seg]
-        elif req.force:
-            cmd.append("--force")
-        if req.rotation_idx is not None:
-            cmd += ["--rotation-idx", str(req.rotation_idx)]
-        return _launch_cli_job(run_id, "run_lipsync", cmd)
-
-    if action == "patch_para":
-        if req.patch_para is None:
-            raise HTTPException(status_code=400, detail="patch_para required (1..5)")
-        cmd = [py, "-m", "pipeline.v4.run_one", "--run-dir", str(run_dir), "--patch-para", str(req.patch_para), "--export-dir", str(pathlib.Path.home() / "Desktop")]
-        return _launch_cli_job(run_id, "patch_para", cmd)
-
-    if action == "run_render":
-        cmd = [py, "-m", "pipeline.v4.step_render", "--run-dir", str(run_dir), "--export-dir", str(pathlib.Path.home() / "Desktop")]
-        if req.force:
-            cmd.append("--force")
-        return _launch_cli_job(run_id, "run_render", cmd)
-
-    raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
-
-
-@app.get("/api/video/runs/{run_id}/media/{rel_path:path}")
-def serve_run_media(run_id: str, rel_path: str) -> FileResponse:
-    run_dir = _resolve_run_dir(run_id)
-    target = (run_dir / rel_path).resolve()
-    if not str(target).startswith(str(run_dir.resolve())) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Media not found")
-    return FileResponse(str(target))
+    raise HTTPException(status_code=400, detail=f"不支持的操作: {action}")
 
 
 # ---------------------------------------------------------------------------
@@ -681,7 +988,7 @@ def broll_thumb(asset_id: str) -> FileResponse:
     items = load_broll_index(profile)
     asset = next((x for x in items if x.get("id") == asset_id), None)
     if not asset or not pathlib.Path(asset["file"]).is_file():
-        raise HTTPException(status_code=404, detail="Asset not found")
+        raise HTTPException(status_code=404, detail="素材不存在")
 
     THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cached = THUMB_CACHE_DIR / f"{asset_id}.jpg"
@@ -698,7 +1005,7 @@ def broll_thumb(asset_id: str) -> FileResponse:
             if not ok:
                 img = None
         if img is None:
-            raise HTTPException(status_code=500, detail="Thumb generation failed")
+            raise HTTPException(status_code=500, detail="缩略图生成失败")
         h, w = img.shape[:2]
         tw = 320
         th = max(1, int(round(h * tw / float(w))))
@@ -717,51 +1024,3 @@ async def upload_and_vision_ingest(file: UploadFile = File(...)) -> dict[str, An
             shutil.copyfileobj(file.file, f)
         res = vision_ingest_asset(tmp, profile, dry_run=False, source_name="StudioUpload")
     return res
-
-
-# ---------------------------------------------------------------------------
-# Livestream Transcripts & Topic Miner
-# ---------------------------------------------------------------------------
-
-@app.get("/api/video/transcripts")
-def list_transcripts() -> dict[str, Any]:
-    files = []
-    for root in TRANSCRIPT_SEARCH_ROOTS:
-        if not root.is_dir():
-            continue
-        for p in root.rglob("normalized.txt"):
-            files.append({
-                "path": str(p),
-                "label": f"{p.parent.name} ({len(p.read_text(encoding='utf-8', errors='ignore').splitlines())}行)",
-            })
-    mined_path = RUNS_ROOT / "_mined_topics/topics.json"
-    return {
-        "transcripts": files,
-        "mined": _read_json(mined_path),
-        "mine_job": _get_job_snapshot("__mine__"),
-    }
-
-
-class MineReq(BaseModel):
-    transcript: str
-    num_topics: int = 8
-
-
-@app.post("/api/video/topics/mine")
-def trigger_mine_topics(req: MineReq) -> dict[str, Any]:
-    tp = pathlib.Path(req.transcript)
-    if not tp.is_file():
-        raise HTTPException(status_code=404, detail="Transcript file not found")
-    out_dir = RUNS_ROOT / "_mined_topics"
-    cmd = [
-        sys.executable, "-m", "pipeline.v4.step_script_gen", "mine-topics",
-        "--transcript", str(tp),
-        "--out-dir", str(out_dir),
-        "--num-topics", str(req.num_topics),
-    ]
-    return _launch_cli_job("__mine__", "mine_topics", cmd)
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8790)

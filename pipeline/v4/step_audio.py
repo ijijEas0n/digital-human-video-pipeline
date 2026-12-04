@@ -16,7 +16,9 @@ import numpy as np
 
 from .common import (
     analyze_wav_metrics,
+    atomic_write_json,
     clear_proxy_env,
+    compute_script_hash,
     load_env_key,
     load_profile,
     load_voice_preset,
@@ -24,6 +26,7 @@ from .common import (
     set_step_status,
     validate_script_dict,
 )
+from .studio_config import load_studio_settings
 
 MINIMAX_ENV = pathlib.Path.home() / ".config/minimax/.env"
 WHISPER_ALIGN_SCRIPT = pathlib.Path(__file__).resolve().parent / "whisper_align.py"
@@ -107,41 +110,196 @@ def synth_paragraph_minimax(
     }
 
 
-def _trim_silence_to_fit(wav_path: pathlib.Path, target_max_frames: int) -> None:
-    """Safely trim leading/trailing silence (never touching speech) to preserve downstream start frame."""
+def fit_paragraph_to_slot(
+    wav_path: pathlib.Path,
+    slot_frames: int,
+    sr: int,
+    min_gap_sec: float = 0.08,
+    max_atempo_ratio: float = 1.08,
+    allow_atempo: bool = True,
+) -> dict[str, Any]:
+    """Deterministically lock paragraph length into an existing slot without clipping speech.
+
+    Returns a structured report with mode:
+      - 'direct_fit': fits after safe silence trim only (0.0000s downstream drift)
+      - 'atempo_fit': exceeds slot by <= max_atempo_ratio; fitted with FFmpeg atempo + explicit caveat
+      - 'overflow_recompute_required': exceeds max_atempo_ratio; caller must NOT silently misalign
+    """
     with wave.open(str(wav_path), "rb") as wf:
-        sr, ch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
+        w_sr, ch, sw = wf.getframerate(), wf.getnchannels(), wf.getsampwidth()
         x = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).copy()
-    if len(x) <= target_max_frames:
-        return
-    need_trim = len(x) - target_max_frames
+    assert w_sr == sr
+    orig_frames = len(x)
+    min_gap_frames = int(round(min_gap_sec * sr))
+    target_max_frames = max(int(0.25 * sr), slot_frames - min_gap_frames)
+
+    if orig_frames <= target_max_frames:
+        return {
+            "mode": "direct_fit",
+            "locked": True,
+            "orig_sec": round(orig_frames / float(sr), 4),
+            "final_sec": round(orig_frames / float(sr), 4),
+            "slot_sec": round(slot_frames / float(sr), 4),
+            "atempo_ratio": 1.0,
+            "quality_caveat": None,
+            "needs_downstream_recompute": False,
+        }
+
+    # Step 1: Safe silence trim (never touching speech)
     thr = int(32768 * (10 ** (-45 / 20)))
     nz = np.where(np.abs(x) > thr)[0]
-    if len(nz) == 0:
-        return
-    avail_lead = max(0, int(nz[0]) - int(0.03 * sr))
-    avail_trail = max(0, int(len(x) - 1 - nz[-1]) - int(0.025 * sr))
-    if avail_lead + avail_trail < need_trim:
-        return  # Do not clip speech; caller will recompute timeline
-    cut_lead = min(avail_lead, need_trim // 3)
-    cut_trail = min(avail_trail, need_trim - cut_lead)
-    cut_lead = min(avail_lead, need_trim - cut_trail)
-    trimmed = x[cut_lead : len(x) - cut_trail].copy()
-    fade_n = min(int(0.005 * sr), len(trimmed) // 4)
-    if fade_n > 1:
-        trimmed[:fade_n] = np.round(trimmed[:fade_n] * np.linspace(0.0, 1.0, fade_n)).astype(np.int16)
-        trimmed[-fade_n:] = np.round(trimmed[-fade_n:] * np.linspace(1.0, 0.0, fade_n)).astype(np.int16)
-    with wave.open(str(wav_path), "wb") as owf:
-        owf.setnchannels(ch)
-        owf.setsampwidth(sw)
-        owf.setframerate(sr)
-        owf.writeframes(trimmed.tobytes())
+    trimmed = x
+    if len(nz) > 0:
+        avail_lead = max(0, int(nz[0]) - int(0.03 * sr))
+        avail_trail = max(0, int(len(x) - 1 - nz[-1]) - int(0.025 * sr))
+        need_trim = orig_frames - target_max_frames
+        if avail_lead + avail_trail >= need_trim:
+            cut_lead = min(avail_lead, need_trim // 3)
+            cut_trail = min(avail_trail, need_trim - cut_lead)
+            cut_lead = min(avail_lead, need_trim - cut_trail)
+            trimmed = x[cut_lead : len(x) - cut_trail].copy()
+        elif avail_lead + avail_trail > 0:
+            trimmed = x[avail_lead : len(x) - avail_trail].copy()
+
+        fade_n = min(int(0.005 * sr), len(trimmed) // 4)
+        if fade_n > 1:
+            trimmed[:fade_n] = np.round(trimmed[:fade_n] * np.linspace(0.0, 1.0, fade_n)).astype(np.int16)
+            trimmed[-fade_n:] = np.round(trimmed[-fade_n:] * np.linspace(1.0, 0.0, fade_n)).astype(np.int16)
+
+    if len(trimmed) <= target_max_frames:
+        with wave.open(str(wav_path), "wb") as owf:
+            owf.setnchannels(ch)
+            owf.setsampwidth(sw)
+            owf.setframerate(sr)
+            owf.writeframes(trimmed.tobytes())
+        return {
+            "mode": "direct_fit",
+            "locked": True,
+            "orig_sec": round(orig_frames / float(sr), 4),
+            "final_sec": round(len(trimmed) / float(sr), 4),
+            "slot_sec": round(slot_frames / float(sr), 4),
+            "atempo_ratio": 1.0,
+            "quality_caveat": None,
+            "needs_downstream_recompute": False,
+        }
+
+    # Step 2: Check overflow ratio against max_atempo_ratio (e.g. 1.08)
+    need_ratio = len(trimmed) / float(target_max_frames)
+    if allow_atempo and need_ratio <= max_atempo_ratio:
+        tmp_in = wav_path.with_suffix(".trim_tmp.wav")
+        tmp_out = wav_path.with_suffix(".atempo_tmp.wav")
+        try:
+            with wave.open(str(tmp_in), "wb") as owf:
+                owf.setnchannels(ch)
+                owf.setsampwidth(sw)
+                owf.setframerate(sr)
+                owf.writeframes(trimmed.tobytes())
+            # Slight safety margin (+0.003) so rounding never exceeds target_max_frames
+            ratio = min(max_atempo_ratio, round(need_ratio + 0.003, 5))
+            subprocess.run(
+                ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(tmp_in), "-af", f"atempo={ratio:.5f}", "-ar", str(sr), "-ac", str(ch), str(tmp_out)],
+                check=True,
+            )
+            with wave.open(str(tmp_out), "rb") as wf:
+                out_x = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+            if len(out_x) <= target_max_frames:
+                tmp_out.replace(wav_path)
+                return {
+                    "mode": "atempo_fit",
+                    "locked": True,
+                    "orig_sec": round(orig_frames / float(sr), 4),
+                    "final_sec": round(len(out_x) / float(sr), 4),
+                    "slot_sec": round(slot_frames / float(sr), 4),
+                    "atempo_ratio": ratio,
+                    "quality_caveat": f"新配音略长，已按 {ratio:.3f}x 轻微变速对齐时间轴，请在成片审核时重点核听本段自然度",
+                    "needs_downstream_recompute": False,
+                }
+        finally:
+            tmp_in.unlink(missing_ok=True)
+            tmp_out.unlink(missing_ok=True)
+
+    # Step 3: Exceeds reliable time-lock boundary -> explicit recompute required (never silent drift)
+    return {
+        "mode": "overflow_recompute_required",
+        "locked": False,
+        "orig_sec": round(orig_frames / float(sr), 4),
+        "trimmed_sec": round(len(trimmed) / float(sr), 4),
+        "slot_sec": round(slot_frames / float(sr), 4),
+        "overflow_pct": round((need_ratio - 1.0) * 100.0, 2),
+        "max_atempo_pct": round((max_atempo_ratio - 1.0) * 100.0, 1),
+        "atempo_ratio": round(need_ratio, 4),
+        "quality_caveat": f"新配音超出原时间槽 {(need_ratio - 1.0) * 100:.1f}%（上限 {(max_atempo_ratio - 1.0) * 100:.0f}%），强行变速会影响自然度，需重算后续口型锚点",
+        "needs_downstream_recompute": True,
+    }
+
+
+def _trim_silence_to_fit(wav_path: pathlib.Path, target_max_frames: int) -> None:
+    """Backward-compatible helper delegating to direct_fit."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+    fit_paragraph_to_slot(wav_path, target_max_frames + int(round(0.08 * sr)), sr, allow_atempo=False)
+
+
+def evaluate_paragraph_qa(
+    metrics: dict[str, Any],
+    asr_text: str,
+    match_ratio: float | None,
+    qa_cfg: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Classify paragraph audio diagnostics into (hard_defects, soft_hints) per Phase 0 empirical findings.
+
+    Hard defects trigger bounded auto-heal or block before paid lipsync:
+      - clipping (clips > 0)
+      - severe loudness out-of-range (< -18.5 dB or > -13.5 dB)
+      - ASR number misread (985 -> 九百八十五, 211 -> 二百一十一)
+      - Whisper match_ratio < 0.45
+      - dual-trigger spectral anomaly (low < -8.7 dB AND max_hf_spike > 0.82)
+    Single-metric sibilant spikes or mild low-band dips are recorded as soft_hints ONLY (no false-positive block).
+    """
+    cfg = qa_cfg or load_studio_settings().get("audio_qa", {})
+    hard: list[str] = []
+    soft: list[str] = []
+
+    clips = int(metrics.get("clips") or 0)
+    rms = float(metrics.get("rms_db", -15.5))
+    low = float((metrics.get("bands_db") or {}).get("low_80_250", -6.0))
+    hf = float(metrics.get("max_hf_spike", 0.0))
+    hf_at = metrics.get("max_hf_spike_at_sec", 0.0)
+
+    if clips > 0:
+        hard.append(f"音频削波 clips={clips}")
+    if rms < float(cfg.get("hard_rms_min_db", -18.5)) or rms > float(cfg.get("hard_rms_max_db", -13.5)):
+        hard.append(f"响度严重越界 rms={rms}dB")
+    elif rms < float(cfg.get("soft_rms_min_db", -17.5)) or rms > float(cfg.get("soft_rms_max_db", -14.2)):
+        soft.append(f"响度轻微偏离目标区 rms={rms}dB")
+
+    for pat, desc in MISREAD_PATTERNS:
+        if pat in (asr_text or ""):
+            hard.append(desc)
+
+    mr = 1.0 if match_ratio is None else float(match_ratio)
+    if mr < float(cfg.get("hard_min_match_ratio", 0.45)):
+        hard.append(f"语音回译匹配度过低 ({mr:.2f})")
+
+    dual_low = low < float(cfg.get("dual_trigger_low_db", -8.7))
+    dual_hf = hf > float(cfg.get("dual_trigger_hf_spike", 0.82))
+    if dual_low and dual_hf:
+        hard.append(f"低频偏薄且高频尖峰共振 low={low}dB / spike={hf} @ {hf_at}s（疑似假音/劈音）")
+    else:
+        if low < float(cfg.get("soft_low_db", -8.6)):
+            soft.append(f"低频轻微偏薄 low={low}dB（建议成片听感复核）")
+        if hf > float(cfg.get("soft_hf_spike", 0.78)):
+            soft.append(f"高频瞬时偏亮 spike={hf} @ {hf_at}s（常见于齿音，建议成片听感复核）")
+
+    return hard, soft
 
 
 def build_audio_qa(run_dir: pathlib.Path, voice_meta: dict[str, Any], aligned: dict[str, Any]) -> dict[str, Any]:
+    qa_cfg = load_studio_settings().get("audio_qa", {})
     report_by_pid = {r["para_id"]: r for r in aligned.get("report", [])}
     para_results = []
-    warnings = []
+    hard_defects: list[str] = []
+    soft_hints: list[str] = []
 
     for p in voice_meta["paragraphs"]:
         pid = p["para_id"]
@@ -149,24 +307,12 @@ def build_audio_qa(run_dir: pathlib.Path, voice_meta: dict[str, Any], aligned: d
         m = analyze_wav_metrics(pw)
         ar = report_by_pid.get(pid, {})
         asr_text = ar.get("asr_text", "")
-        p_warns = []
+        p_hard, p_soft = evaluate_paragraph_qa(m, asr_text, ar.get("match_ratio"), qa_cfg=qa_cfg)
 
-        if m["clips"] > 0:
-            p_warns.append(f"削波 clips={m['clips']}")
-        if not (-17.5 <= m["rms_db"] <= -14.2):
-            p_warns.append(f"响度异常 rms={m['rms_db']}dB")
-        if m["bands_db"]["low_80_250"] < -8.6:
-            p_warns.append(f"低频偏薄 low={m['bands_db']['low_80_250']}dB（警惕假音/发飘）")
-        if m["max_hf_spike"] > 0.78:
-            p_warns.append(f"高频尖峰 spike={m['max_hf_spike']} @ {m['max_hf_spike_at_sec']}s（警惕劈音/电音）")
-        for pat, desc in MISREAD_PATTERNS:
-            if pat in asr_text:
-                p_warns.append(desc)
-        if float(ar.get("match_ratio", 1.0)) < 0.45:
-            p_warns.append(f"Whisper 回译匹配度低 ({ar.get('match_ratio')})")
-
-        for w in p_warns:
-            warnings.append(f"{pid}: {w}")
+        for w in p_hard:
+            hard_defects.append(f"{pid}: {w}")
+        for w in p_soft:
+            soft_hints.append(f"{pid}: {w}")
 
         para_results.append({
             "para_id": pid,
@@ -175,18 +321,31 @@ def build_audio_qa(run_dir: pathlib.Path, voice_meta: dict[str, Any], aligned: d
             "metrics": m,
             "asr_text": asr_text,
             "match_ratio": ar.get("match_ratio"),
-            "warnings": p_warns,
-            "status": "warn" if p_warns else "ok",
+            "hard_defects": p_hard,
+            "soft_hints": p_soft,
+            "warnings": p_hard + p_soft,
+            "status": "fail" if p_hard else ("soft_warn" if p_soft else "ok"),
         })
 
     voice_metrics = analyze_wav_metrics(run_dir / "voice.wav")
+    if voice_metrics.get("clips", 0) > 0:
+        hard_defects.append(f"voice.wav: 全片配音削波 clips={voice_metrics['clips']}")
+    v_rms = float(voice_metrics.get("rms_db", -15.5))
+    if v_rms < float(qa_cfg.get("hard_rms_min_db", -18.5)) or v_rms > float(qa_cfg.get("hard_rms_max_db", -13.5)):
+        hard_defects.append(f"voice.wav: 全片响度严重越界 rms={v_rms}dB")
+
+    overall = "fail" if hard_defects else ("soft_warn" if soft_hints else "pass")
     qa = {
-        "overall": "warn" if warnings else "pass",
-        "warnings": warnings,
+        "schema_version": "v4.2_tiered",
+        "overall": overall,
+        "has_hard_defect": bool(hard_defects),
+        "hard_defects": hard_defects,
+        "soft_hints": soft_hints,
+        "warnings": hard_defects + soft_hints,
         "voice_metrics": voice_metrics,
         "paragraphs": para_results,
     }
-    (run_dir / "audio_qa.json").write_text(json.dumps(qa, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(run_dir / "audio_qa.json", qa)
     return qa
 
 
@@ -195,7 +354,13 @@ def run_audio_step(
     profile: dict[str, Any],
     force: bool = False,
     reroll_para: int | None = None,
+    reroll_paras: list[int] | None = None,
     lock_downstream: bool = False,
+    allow_atempo: bool = True,
+    speed_overrides: dict[int, float] | None = None,
+    pron_overrides: dict[str, str] | None = None,
+    auto_heal: bool = True,
+    max_heal_retries: int | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     run_dir = run_dir.resolve()
@@ -210,18 +375,33 @@ def run_audio_step(
         raise ValueError("Script validation failed:\n  - " + "\n  - ".join(val_errs))
     set_step_status(run_dir, "script", "done", summary={"title": script["title_recommended"]})
 
+    settings = load_studio_settings()
+    if max_heal_retries is None:
+        max_heal_retries = int((settings.get("concurrency") or {}).get("max_audio_heal_retries", 2))
+    tl_cfg = settings.get("time_lock") or {}
+    min_gap_sec = float(tl_cfg.get("min_gap_sec", 0.08))
+    max_atempo_ratio = float(tl_cfg.get("max_atempo_ratio", 1.08))
+
     voice_preset = load_voice_preset(profile)
-    pron_map = voice_preset.get("tts_pronunciation_map", {})
+    pron_map = dict(voice_preset.get("tts_pronunciation_map", {}))
+    if pron_overrides:
+        pron_map.update(pron_overrides)
     para_specs = profile["structure"]["paragraphs"]
     seg_by_id = {s["id"]: s for s in script["segments"]}
     para_gap_sec = float(voice_preset.get("para_gap_sec", 0.16))
+    script_hash = compute_script_hash(script)
+
+    reroll_set: set[int] = set(reroll_paras or [])
+    if reroll_para is not None:
+        reroll_set.add(int(reroll_para))
 
     # Build sanitized paragraph texts
     para_texts = []
-    for ps in para_specs:
+    for idx, ps in enumerate(para_specs, start=1):
         raw_joined = "".join(seg_by_id[sid]["text"] for sid in ps["seg_ids"])
         tts_text = normalize_tts_text(raw_joined, pron_map)
-        para_texts.append({**ps, "raw_text": raw_joined, "tts_text": tts_text})
+        sp = float((speed_overrides or {}).get(idx, ps["speed"]))
+        para_texts.append({**ps, "speed": sp, "raw_text": raw_joined, "tts_text": tts_text})
 
     total_chars_est = sum(len(p["tts_text"]) for p in para_texts)
     if dry_run:
@@ -229,14 +409,17 @@ def run_audio_step(
         print(f"[audio dry-run] {run_dir.name}: {total_chars_est} chars, est ~¥{est_cost}")
         for p in para_texts:
             print(f"  {p['para_id']} (sp={p['speed']}): {p['tts_text']}")
-        return {"dry_run": True, "chars": total_chars_est, "est_cost_cny": est_cost}
+        return {"dry_run": True, "chars": total_chars_est, "est_cost_cny": est_cost, "script_hash": script_hash}
 
     voice_meta_path = run_dir / "voice_meta.json"
     aligned_path = run_dir / "subtitles_aligned.json"
     qa_path = run_dir / "audio_qa.json"
-    if not force and reroll_para is None and voice_meta_path.is_file() and aligned_path.is_file() and qa_path.is_file():
-        print(f"[audio] Already completed in {run_dir.name}, skipping (use --force to regenerate).", flush=True)
-        return json.loads(qa_path.read_text(encoding="utf-8"))
+    if not force and not reroll_set and voice_meta_path.is_file() and aligned_path.is_file() and qa_path.is_file():
+        existing_meta = json.loads(voice_meta_path.read_text(encoding="utf-8"))
+        existing_qa = json.loads(qa_path.read_text(encoding="utf-8"))
+        if existing_meta.get("script_hash") == script_hash and not existing_qa.get("has_hard_defect"):
+            print(f"[audio] Fingerprint matched ({script_hash}) & QA clean in {run_dir.name}, skipping.", flush=True)
+            return existing_qa
 
     set_step_status(run_dir, "audio", "running")
     t0 = time.perf_counter()
@@ -246,119 +429,164 @@ def run_audio_step(
         segs_dir.mkdir(parents=True, exist_ok=True)
 
         prev_meta = json.loads(voice_meta_path.read_text(encoding="utf-8")) if voice_meta_path.is_file() else None
-        records = []
-        total_chars = 0
+        cum_chars = 0
+        time_lock_reports: dict[str, dict[str, Any]] = {}
 
-        for idx, p in enumerate(para_texts, start=1):
-            pid = p["para_id"]
-            raw_wav = segs_dir / f"{pid}_raw.wav"
-            mas_wav = segs_dir / f"{pid}.wav"
-            need_synth = force or (not mas_wav.is_file()) or (reroll_para == idx)
-            if need_synth:
-                rec = synth_paragraph_minimax(api_key, voice_preset, p["tts_text"], float(p["speed"]), raw_wav, mas_wav)
-                print(f"  [TTS {idx}/5] {pid} (sp={p['speed']}): {rec['duration']:.2f}s ({rec['usage_characters']} chars)", flush=True)
-            else:
-                with wave.open(str(mas_wav), "rb") as wf:
-                    wch, wsw, wrate, wnf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
-                rec = {
-                    "wav": str(mas_wav),
-                    "nframes": wnf,
-                    "framerate": wrate,
-                    "nchannels": wch,
-                    "sampwidth": wsw,
-                    "duration": round(wnf / float(wrate), 4),
-                    "usage_characters": len(p["tts_text"]),
-                }
-                print(f"  [TTS {idx}/5] {pid} reused ({rec['duration']:.2f}s)", flush=True)
+        def _assemble_and_align(target_synth: set[int]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            nonlocal cum_chars
+            records = []
+            for idx, p in enumerate(para_texts, start=1):
+                pid = p["para_id"]
+                raw_wav = segs_dir / f"{pid}_raw.wav"
+                mas_wav = segs_dir / f"{pid}.wav"
+                need_synth = (idx in target_synth) or (not mas_wav.is_file())
+                if need_synth:
+                    rec = synth_paragraph_minimax(api_key, voice_preset, p["tts_text"], float(p["speed"]), raw_wav, mas_wav)
+                    cum_chars += rec["usage_characters"]
+                    print(f"  [TTS {idx}/5] {pid} (sp={p['speed']}): {rec['duration']:.2f}s ({rec['usage_characters']} chars)", flush=True)
+                else:
+                    with wave.open(str(mas_wav), "rb") as wf:
+                        wch, wsw, wrate, wnf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
+                    rec = {
+                        "wav": str(mas_wav),
+                        "nframes": wnf,
+                        "framerate": wrate,
+                        "nchannels": wch,
+                        "sampwidth": wsw,
+                        "duration": round(wnf / float(wrate), 4),
+                        "usage_characters": 0,
+                    }
+                    print(f"  [TTS {idx}/5] {pid} reused ({rec['duration']:.2f}s)", flush=True)
 
-            # Optional downstream frame-lock when re-rolling a single paragraph
-            if lock_downstream and reroll_para == idx and prev_meta and idx < len(para_texts):
-                next_start_sec = float(prev_meta["paragraphs"][idx]["start"])
-                cur_start_sec = float(prev_meta["paragraphs"][idx - 1]["start"])
-                slot_frames = int(round((next_start_sec - cur_start_sec) * rec["framerate"]))
-                min_gap_frames = int(round(0.08 * rec["framerate"]))
-                _trim_silence_to_fit(mas_wav, slot_frames - min_gap_frames)
-                with wave.open(str(mas_wav), "rb") as wf:
-                    rec["nframes"] = wf.getnframes()
-                    rec["duration"] = round(rec["nframes"] / float(rec["framerate"]), 4)
+                # Deterministic time-lock when re-rolling paragraph(s) on an existing timeline
+                if lock_downstream and (idx in target_synth) and prev_meta and idx < len(para_texts):
+                    next_start_sec = float(prev_meta["paragraphs"][idx]["start"])
+                    cur_start_sec = float(prev_meta["paragraphs"][idx - 1]["start"])
+                    slot_frames = int(round((next_start_sec - cur_start_sec) * rec["framerate"]))
+                    tl_rep = fit_paragraph_to_slot(
+                        mas_wav,
+                        slot_frames=slot_frames,
+                        sr=rec["framerate"],
+                        min_gap_sec=min_gap_sec,
+                        max_atempo_ratio=max_atempo_ratio,
+                        allow_atempo=allow_atempo,
+                    )
+                    time_lock_reports[pid] = tl_rep
+                    with wave.open(str(mas_wav), "rb") as wf:
+                        rec["nframes"] = wf.getnframes()
+                        rec["duration"] = round(rec["nframes"] / float(rec["framerate"]), 4)
 
-            total_chars += rec["usage_characters"]
-            records.append({**p, **rec})
+                records.append({**p, **rec})
 
-        # Concatenate voice.wav (supporting locked downstream frame starts)
-        sr, ch, sw = records[0]["framerate"], records[0]["nchannels"], records[0]["sampwidth"]
-        default_gap_frames = int(round(para_gap_sec * sr))
-        voice_wav = run_dir / "voice.wav"
-        cur_frame = 0
-        para_timeline = []
-        with wave.open(str(voice_wav), "wb") as owf:
-            owf.setnchannels(ch)
-            owf.setsampwidth(sw)
-            owf.setframerate(sr)
-            for i, rec in enumerate(records):
-                with wave.open(rec["wav"], "rb") as iwf:
-                    owf.writeframes(iwf.readframes(iwf.getnframes()))
-                st = cur_frame / float(sr)
-                cur_frame += rec["nframes"]
-                en = cur_frame / float(sr)
-                para_timeline.append({
-                    "para_id": rec["para_id"],
-                    "seg_ids": rec["seg_ids"],
-                    "speed": rec["speed"],
-                    "start": round(st, 4),
-                    "end": round(en, 4),
-                    "duration": round(en - st, 4),
-                    "usage_characters": rec["usage_characters"],
-                })
-                if i < len(records) - 1:
-                    gf = default_gap_frames
-                    if lock_downstream and reroll_para == (i + 1) and prev_meta:
-                        target_next = int(round(float(prev_meta["paragraphs"][i + 1]["start"]) * sr))
-                        if target_next - cur_frame >= int(0.06 * sr):
-                            gf = target_next - cur_frame
-                    owf.writeframes(b"\x00" * (gf * ch * sw))
-                    cur_frame += gf
+            sr, ch, sw = records[0]["framerate"], records[0]["nchannels"], records[0]["sampwidth"]
+            default_gap_frames = int(round(para_gap_sec * sr))
+            voice_wav = run_dir / "voice.wav"
+            cur_frame = 0
+            para_timeline = []
+            with wave.open(str(voice_wav), "wb") as owf:
+                owf.setnchannels(ch)
+                owf.setsampwidth(sw)
+                owf.setframerate(sr)
+                for i, rec in enumerate(records):
+                    with wave.open(rec["wav"], "rb") as iwf:
+                        owf.writeframes(iwf.readframes(iwf.getnframes()))
+                    st = cur_frame / float(sr)
+                    cur_frame += rec["nframes"]
+                    en = cur_frame / float(sr)
+                    para_timeline.append({
+                        "para_id": rec["para_id"],
+                        "seg_ids": rec["seg_ids"],
+                        "speed": rec["speed"],
+                        "start": round(st, 4),
+                        "end": round(en, 4),
+                        "duration": round(en - st, 4),
+                        "usage_characters": rec["usage_characters"],
+                        "time_lock": time_lock_reports.get(rec["para_id"]),
+                    })
+                    if i < len(records) - 1:
+                        gf = default_gap_frames
+                        pid_cur = rec["para_id"]
+                        tl_cur = time_lock_reports.get(pid_cur)
+                        if lock_downstream and prev_meta and (tl_cur is None or tl_cur.get("locked")):
+                            target_next = int(round(float(prev_meta["paragraphs"][i + 1]["start"]) * sr))
+                            if target_next - cur_frame >= int(0.06 * sr):
+                                gf = target_next - cur_frame
+                        owf.writeframes(b"\x00" * (gf * ch * sw))
+                        cur_frame += gf
 
-        total_dur = cur_frame / float(sr)
-        voice_meta = {
-            "voice_wav": str(voice_wav),
-            "total_duration": round(total_dur, 4),
-            "para_gap_sec": para_gap_sec,
-            "total_usage_characters": total_chars,
-            "voice_preset_version": voice_preset.get("version", "v4_fred_clear"),
-            "voice_id": voice_preset["voice_id"],
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "paragraphs": para_timeline,
-        }
-        voice_meta_path.write_text(json.dumps(voice_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            total_dur = cur_frame / float(sr)
+            vmeta = {
+                "voice_wav": str(voice_wav),
+                "script_hash": script_hash,
+                "total_duration": round(total_dur, 4),
+                "para_gap_sec": para_gap_sec,
+                "total_usage_characters": cum_chars,
+                "voice_preset_version": voice_preset.get("version", "v4_fred_clear"),
+                "voice_id": voice_preset["voice_id"],
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "time_lock_reports": time_lock_reports,
+                "paragraphs": para_timeline,
+            }
+            atomic_write_json(voice_meta_path, vmeta)
 
-        # Run offline faster-whisper small alignment
-        whisper_py = profile["paths"]["venv_audio_python"]
-        env = os.environ.copy()
-        env["HF_HUB_OFFLINE"] = "1"
-        env.pop("ALL_PROXY", None)
-        env.pop("all_proxy", None)
-        subprocess.run([whisper_py, "-u", str(WHISPER_ALIGN_SCRIPT), "--run-dir", str(run_dir)], check=True, env=env)
+            whisper_py = profile["paths"]["venv_audio_python"]
+            env = os.environ.copy()
+            env["HF_HUB_OFFLINE"] = "1"
+            env.pop("ALL_PROXY", None)
+            env.pop("all_proxy", None)
+            subprocess.run([whisper_py, "-u", str(WHISPER_ALIGN_SCRIPT), "--run-dir", str(run_dir)], check=True, env=env)
+            aligned_doc = json.loads(aligned_path.read_text(encoding="utf-8"))
+            qa_doc = build_audio_qa(run_dir, vmeta, aligned_doc)
+            return vmeta, aligned_doc, qa_doc
 
-        aligned = json.loads(aligned_path.read_text(encoding="utf-8"))
-        qa = build_audio_qa(run_dir, voice_meta, aligned)
+        initial_targets = reroll_set if reroll_set else ({1, 2, 3, 4, 5} if force else set())
+        voice_meta, aligned, qa = _assemble_and_align(initial_targets)
 
-        est_cost = round(total_chars / 1000.0 * 0.2, 4)
-        status = "waiting_review" if qa["overall"] == "warn" else "done"
+        # Bounded auto-heal ONLY for objective hard defects (never on soft sibilant hints!)
+        heal_attempts = 0
+        while auto_heal and qa.get("has_hard_defect") and heal_attempts < max_heal_retries:
+            bad_indices = [
+                idx
+                for idx, pr in enumerate(qa.get("paragraphs") or [], start=1)
+                if pr.get("hard_defects")
+            ]
+            if not bad_indices:
+                break
+            heal_attempts += 1
+            print(f"[audio auto-heal {heal_attempts}/{max_heal_retries}] Re-rolling hard-defect paras: {bad_indices}", flush=True)
+            voice_meta, aligned, qa = _assemble_and_align(set(bad_indices))
+
+        qa["heal_attempts"] = heal_attempts
+        qa["time_lock_reports"] = time_lock_reports
+        atomic_write_json(qa_path, qa)
+
+        est_cost = round(cum_chars / 1000.0 * 0.2, 4)
+        step_status = "failed" if qa.get("has_hard_defect") else "done"
         set_step_status(
             run_dir,
             "audio",
-            status,
+            step_status,
             summary={
-                "duration_sec": round(total_dur, 2),
+                "script_hash": script_hash,
+                "duration_sec": round(voice_meta["total_duration"], 2),
                 "rms_db": qa["voice_metrics"]["rms_db"],
                 "peak_db": qa["voice_metrics"]["peak_db"],
                 "qa_overall": qa["overall"],
-                "warnings": qa["warnings"],
+                "hard_defects": qa["hard_defects"],
+                "soft_hints": qa["soft_hints"],
+                "heal_attempts": heal_attempts,
+                "time_lock_reports": time_lock_reports,
             },
+            error="; ".join(qa["hard_defects"]) if qa.get("has_hard_defect") else None,
             cost_update={"minimax_est": est_cost},
         )
-        print(f"[audio DONE] {total_dur:.2f}s | RMS={qa['voice_metrics']['rms_db']}dB | QA={qa['overall']} ({len(qa['warnings'])} warns)", flush=True)
+        print(
+            f"[audio DONE] {voice_meta['total_duration']:.2f}s | RMS={qa['voice_metrics']['rms_db']}dB | "
+            f"QA={qa['overall']} (hard={len(qa['hard_defects'])}, soft={len(qa['soft_hints'])}, heal={heal_attempts})",
+            flush=True,
+        )
+        if qa.get("has_hard_defect"):
+            raise RuntimeError(f"音频硬质检未通过（已自愈 {heal_attempts} 次）：{'; '.join(qa['hard_defects'])}")
         return qa
     except Exception as e:
         set_step_status(run_dir, "audio", "failed", error=str(e))

@@ -1,17 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  GitCompare,
+  Loader2,
+  Lock,
   RotateCcw,
   Sparkles,
   Undo2,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { api } from '../api'
-import type { Phase0Samples, RunDetail, ScriptDoc } from '../types'
+import { ApiError, api } from '../api'
+import type {
+  AIRewriteFullResult,
+  AIRewriteSelectionResult,
+  RunDetail,
+  ScriptDoc,
+} from '../types'
 
 const PARA_GROUPS = [
   [0, 1, 2],
@@ -23,11 +33,13 @@ const PARA_GROUPS = [
 
 function AutoTextarea({
   value,
+  disabled,
   onChange,
   onSelect,
   className,
 }: {
   value: string
+  disabled?: boolean
   onChange: (val: string) => void
   onSelect: (e: React.SyntheticEvent<HTMLTextAreaElement>) => void
   className?: string
@@ -44,6 +56,7 @@ function AutoTextarea({
       ref={ref}
       rows={1}
       value={value}
+      disabled={disabled}
       onSelect={onSelect}
       onChange={(e) => onChange(e.target.value)}
       className={className}
@@ -54,178 +67,190 @@ function AutoTextarea({
 interface Props {
   detail: RunDetail
   siblingIds: string[]
-  phase0Samples: Phase0Samples | null
   onBack: () => void
   onSwitchRun: (runId: string) => void
   onSaved: () => void
 }
 
-export function ScriptReviewPage({
-  detail,
-  siblingIds,
-  phase0Samples,
-  onBack,
-  onSwitchRun,
-  onSaved,
-}: Props) {
+export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onSaved }: Props) {
   const prefersReduced = useReducedMotion()
+  const isReadOnly = detail.is_archived || detail.script_locked || ['producing', 'reworking', 'approved'].includes(detail.review_status)
+
   const [draft, setDraft] = useState<ScriptDoc | null>(null)
+  const [scriptRev, setScriptRev] = useState<number>(detail.script_rev || 1)
+  const [scriptHash, setScriptHash] = useState<string | null>(detail.script_hash || null)
   const [undoStack, setUndoStack] = useState<ScriptDoc[]>([])
+  const [dirty, setDirty] = useState(false)
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null)
   const [rightTab, setRightTab] = useState<'quotes' | 'history'>('quotes')
+  const [expandedQuotes, setExpandedQuotes] = useState<Record<number, boolean>>({})
   const [toast, setToast] = useState<string | null>(null)
 
-  // Full-script AI rewrite bar + Diff state
+  // Real Full-Script AI Rewrite state
   const [aiBarOpen, setAiBarOpen] = useState(false)
   const [aiPrompt, setAiPrompt] = useState('')
-  const [fullDiff, setFullDiff] = useState<{
-    sourceLabel: string
-    newTitle: { line1: string; line2: string }
-    segmentsById: Record<string, string>
-  } | null>(null)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [fullCandidate, setFullCandidate] = useState<AIRewriteFullResult | null>(null)
+  const [fullRejectedSegs, setFullRejectedSegs] = useState<Record<string, boolean>>({})
+  const [fullViewMode, setFullViewMode] = useState<'diff' | 'clean'>('diff')
 
-  // Selection-only AI rewrite state
+  // Real Exact-Offset Selection AI Rewrite state
   const [selection, setSelection] = useState<{
     segIndex: number
+    segId: string
+    startOffset: number
+    endOffset: number
     span: string
     customPrompt: string
   } | null>(null)
-  const [selDiff, setSelDiff] = useState<{
-    segIndex: number
-    span: string
-    replacement: string
-    sourceLabel: string
-  } | null>(null)
+  const [selLoading, setSelLoading] = useState(false)
+  const [selCandidate, setSelCandidate] = useState<AIRewriteSelectionResult | null>(null)
+
+  const [approving, setApproving] = useState(false)
+  const [rejecting, setRejecting] = useState(false)
 
   const saveTimerRef = useRef<number | null>(null)
-  const mountedRunRef = useRef<string>('')
+  const savingPromiseRef = useRef<Promise<boolean> | null>(null)
+  const mountedRunRef = useRef<string>(detail.run_id)
+  const latestDraftRef = useRef<ScriptDoc | null>(null)
+  const latestRevRef = useRef<number>(detail.script_rev || 1)
+  const latestHashRef = useRef<string | null>(detail.script_hash || null)
 
   useEffect(() => {
     mountedRunRef.current = detail.run_id
-    setDraft(detail.script ? structuredClone(detail.script) : null)
+    const cloned = detail.script ? structuredClone(detail.script) : null
+    setDraft(cloned)
+    latestDraftRef.current = cloned
+    setScriptRev(detail.script_rev || 1)
+    latestRevRef.current = detail.script_rev || 1
+    setScriptHash(detail.script_hash || null)
+    latestHashRef.current = detail.script_hash || null
     setUndoStack([])
+    setDirty(false)
     setSaveState('idle')
+    setSaveErrorMsg(null)
     setAiBarOpen(false)
-    setFullDiff(null)
+    setFullCandidate(null)
+    setFullRejectedSegs({})
     setSelection(null)
-    setSelDiff(null)
+    setSelCandidate(null)
+    setExpandedQuotes({})
   }, [detail.run_id])
 
   const flash = (msg: string) => {
     setToast(msg)
-    setTimeout(() => setToast(null), 2600)
+    setTimeout(() => setToast(null), 3200)
   }
 
-  const scheduleAutoSave = (nextDoc: ScriptDoc) => {
-    setSaveState('saving')
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
-    const runIdAtEdit = detail.run_id
-    saveTimerRef.current = window.setTimeout(async () => {
-      try {
-        await api.saveScript(runIdAtEdit, nextDoc)
-        if (mountedRunRef.current === runIdAtEdit) {
-          setSaveState('saved')
-          onSaved()
+  const performSave = useCallback(
+    async (docToSave: ScriptDoc, note = '手动编辑'): Promise<boolean> => {
+      if (isReadOnly) return true
+      const runIdAtSave = detail.run_id
+      setSaveState('saving')
+      setSaveErrorMsg(null)
+      const p = (async () => {
+        try {
+          const res = await api.saveScript(runIdAtSave, {
+            script: docToSave,
+            expected_rev: latestRevRef.current,
+            expected_hash: latestHashRef.current,
+            change_note: note,
+          })
+          if (mountedRunRef.current === runIdAtSave) {
+            setScriptRev(res.script_rev)
+            latestRevRef.current = res.script_rev
+            setScriptHash(res.script_hash)
+            latestHashRef.current = res.script_hash
+            setDirty(false)
+            setSaveState('saved')
+            onSaved()
+          }
+          return true
+        } catch (e) {
+          if (mountedRunRef.current === runIdAtSave) {
+            setSaveState('error')
+            const msg = e instanceof Error ? e.message : '保存失败'
+            setSaveErrorMsg(msg)
+            if (e instanceof ApiError && e.status === 409) {
+              flash('检测到版本更新冲突，已保护最新内容，请刷新确认')
+            }
+          }
+          return false
+        } finally {
+          savingPromiseRef.current = null
         }
-      } catch {
-        if (mountedRunRef.current === runIdAtEdit) setSaveState('error')
+      })()
+      savingPromiseRef.current = p
+      return p
+    },
+    [detail.run_id, isReadOnly, onSaved]
+  )
+
+  const flushPendingSave = useCallback(async (): Promise<boolean> => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+      if (latestDraftRef.current && dirty && !isReadOnly) {
+        return performSave(latestDraftRef.current)
       }
+    }
+    if (savingPromiseRef.current) {
+      return savingPromiseRef.current
+    }
+    if (dirty && latestDraftRef.current && !isReadOnly) {
+      return performSave(latestDraftRef.current)
+    }
+    return true
+  }, [dirty, isReadOnly, performSave])
+
+  const scheduleAutoSave = (nextDoc: ScriptDoc) => {
+    if (isReadOnly) return
+    setDirty(true)
+    setSaveState('saving')
+    setSaveErrorMsg(null)
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      performSave(nextDoc)
     }, 650)
   }
 
-  const mutateDraft = (updater: (cur: ScriptDoc) => ScriptDoc) => {
-    if (!draft) return
+  const mutateDraft = (updater: (cur: ScriptDoc) => ScriptDoc, saveImmediately = false, note = '手动编辑') => {
+    if (!draft || isReadOnly) return
     setUndoStack((s) => [...s.slice(-15), structuredClone(draft)])
     const next = updater(structuredClone(draft))
     setDraft(next)
-    scheduleAutoSave(next)
+    latestDraftRef.current = next
+    if (saveImmediately) {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      performSave(next, note)
+    } else {
+      scheduleAutoSave(next)
+    }
   }
 
   const handleUndo = () => {
-    if (!undoStack.length) return
+    if (!undoStack.length || isReadOnly) return
     const prev = undoStack[undoStack.length - 1]
     setUndoStack((s) => s.slice(0, -1))
     setDraft(prev)
+    latestDraftRef.current = prev
     scheduleAutoSave(prev)
   }
 
-  const handleTextSelect = (segIndex: number, e: React.SyntheticEvent<HTMLTextAreaElement>) => {
-    const el = e.currentTarget
-    const s = el.selectionStart
-    const en = el.selectionEnd
-    if (en - s >= 2) {
-      const span = el.value.slice(s, en).trim()
-      if (span.length >= 2) {
-        setSelection({ segIndex, span, customPrompt: '' })
+  const safeNavigate = async (fn: () => void) => {
+    if (dirty && !isReadOnly) {
+      const ok = await flushPendingSave()
+      if (!ok) {
+        flash('当前修改尚未保存成功，已取消切换以防丢稿')
         return
       }
     }
-    if (selection?.segIndex === segIndex) setSelection(null)
-  }
-
-  const previewPhase0Selection = () => {
-    const sample = phase0Samples?.selection_sample
-    if (!draft) return
-    if (selection) {
-      // If current selection matches Phase 0 sample text, show real Phase 0 result; else honestly mark Phase 2
-      if (sample && selection.span === sample.span) {
-        setSelDiff({
-          segIndex: selection.segIndex,
-          span: sample.span,
-          replacement: sample.replacement,
-          sourceLabel: 'Phase 0 实测结果',
-        })
-        setSelection(null)
-        return
-      }
-      flash('划词实时改写将在 Phase 2 接通（当前可点顶部「Phase 0 样本」体验真实 Diff 交互）')
-      return
-    }
-    if (sample) {
-      const idx = draft.segments.findIndex((s) => s.text.includes(sample.span))
-      if (idx >= 0) {
-        setSelDiff({
-          segIndex: idx,
-          span: sample.span,
-          replacement: sample.replacement,
-          sourceLabel: 'Phase 0 实测样本',
-        })
-      } else {
-        flash('当前稿件不含 Phase 0 划词样本原句，请切换至 t05 任务体验')
-      }
-    }
-  }
-
-  const previewPhase0FullRewrite = () => {
-    const sample = phase0Samples?.full_rewrite_sample
-    if (!sample || !draft) {
-      flash('暂无 Phase 0 全文改写样本')
-      return
-    }
-    const map: Record<string, string> = {}
-    sample.full_segments.forEach((s) => {
-      map[s.id] = s.text
-    })
-    setFullDiff({
-      sourceLabel: 'Phase 0 实测样本 · 家长视角',
-      newTitle: sample.new_title,
-      segmentsById: map,
-    })
-    setAiBarOpen(false)
-  }
-
-  const applyAllFullDiff = () => {
-    if (!fullDiff || !draft) return
-    mutateDraft((cur) => ({
-      ...cur,
-      title_recommended: { ...cur.title_recommended, ...fullDiff.newTitle },
-      segments: cur.segments.map((s) => ({
-        ...s,
-        text: fullDiff.segmentsById[s.id] ?? s.text,
-      })),
-    }))
-    setFullDiff(null)
-    flash('已采用全文修改并自动保存')
+    fn()
   }
 
   const curIdx = siblingIds.indexOf(detail.run_id)
@@ -234,28 +259,209 @@ export function ScriptReviewPage({
     return draft.segments.reduce((acc, s) => acc + s.text.replace(/[^\u4e00-\u9fff0-9A-Za-z]/g, '').length, 0)
   }, [draft])
 
+  const handleTextSelect = (segIndex: number, e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    if (isReadOnly || !draft) return
+    const el = e.currentTarget
+    const start = el.selectionStart
+    const end = el.selectionEnd
+    if (end - start < 2) {
+      if (selection?.segIndex === segIndex) setSelection(null)
+      return
+    }
+    const span = el.value.slice(start, end)
+    if (!span.trim()) return
+    setSelection({
+      segIndex,
+      segId: draft.segments[segIndex].id,
+      startOffset: start,
+      endOffset: end,
+      span,
+      customPrompt: '',
+    })
+  }
+
+  const runSelectionAI = async (instruction: string) => {
+    if (!selection || isReadOnly) return
+    const savedOk = await flushPendingSave()
+    if (!savedOk) {
+      flash('请先解决保存问题后再发起 AI 修改')
+      return
+    }
+    setSelLoading(true)
+    const reqRev = latestRevRef.current
+    try {
+      const res = await api.aiRewriteSelection(detail.run_id, {
+        seg_id: selection.segId,
+        start_offset: selection.startOffset,
+        end_offset: selection.endOffset,
+        expected_span: selection.span,
+        instruction,
+        expected_rev: reqRev,
+      })
+      if (mountedRunRef.current !== detail.run_id || latestRevRef.current !== reqRev) {
+        flash('稿件在生成期间已发生新编辑，旧候选结果已自动丢弃')
+        return
+      }
+      if (!res.ok) {
+        flash(`改写未通过规范校验（已保留原稿）：${res.validation_errors.join('；')}`)
+        return
+      }
+      setSelCandidate(res)
+      setSelection(null)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '局部改写失败')
+    } finally {
+      setSelLoading(false)
+    }
+  }
+
+  const adoptSelectionCandidate = () => {
+    if (!selCandidate || !selCandidate.candidate_script) return
+    if (selCandidate.base_script_rev !== latestRevRef.current) {
+      flash('稿件已有新改动，该候选已过期，请重新划选生成')
+      setSelCandidate(null)
+      return
+    }
+    const nextScript = selCandidate.candidate_script
+    mutateDraft(() => nextScript, true, `划词 AI 修改（${selCandidate.seg_id}）`)
+    setSelCandidate(null)
+    flash('已采用局部修改并保存')
+  }
+
+  const runFullAI = async () => {
+    if (!aiPrompt.trim() || isReadOnly) {
+      flash('请先输入想调整的方向')
+      return
+    }
+    const savedOk = await flushPendingSave()
+    if (!savedOk) {
+      flash('请先解决保存问题后再发起全文修改')
+      return
+    }
+    setAiLoading(true)
+    const reqRev = latestRevRef.current
+    try {
+      const res = await api.aiRewriteFull(detail.run_id, {
+        instruction: aiPrompt.trim(),
+        expected_rev: reqRev,
+      })
+      if (mountedRunRef.current !== detail.run_id || latestRevRef.current !== reqRev) {
+        flash('稿件在生成期间有新编辑，旧候选结果已自动丢弃')
+        return
+      }
+      if (!res.ok || !res.candidate_script) {
+        flash(`AI 生成未通过结构校验（已保留原稿）：${res.validation_errors.join('；')}`)
+        return
+      }
+      setFullCandidate(res)
+      setFullRejectedSegs({})
+      setFullViewMode('diff')
+      setAiBarOpen(false)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '全文改写失败')
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  const adoptFullCandidate = () => {
+    if (!fullCandidate || !fullCandidate.candidate_script || !draft) return
+    if (fullCandidate.base_script_rev !== latestRevRef.current) {
+      flash('稿件已有新编辑，旧候选已失效，请重新生成')
+      setFullCandidate(null)
+      return
+    }
+    const merged = structuredClone(fullCandidate.candidate_script)
+    merged.segments = merged.segments.map((seg, i) =>
+      fullRejectedSegs[seg.id] && draft.segments[i] ? structuredClone(draft.segments[i]) : seg
+    )
+    mutateDraft(() => merged, true, `全文 AI 改写：${aiPrompt.trim().slice(0, 20)}`)
+    setFullCandidate(null)
+    setFullRejectedSegs({})
+    flash('已采用全文修改并保存')
+  }
+
+  const handleApproveAndProduce = async () => {
+    if (isReadOnly) return
+    if (fullCandidate || selCandidate) {
+      flash('请先处理当前未采用的 AI 修改候选，再点击通过')
+      return
+    }
+    setApproving(true)
+    try {
+      const savedOk = await flushPendingSave()
+      if (!savedOk) {
+        flash('最新改动保存失败，已阻止进入制作，请先修复保存错误')
+        return
+      }
+      await api.approveScript(detail.run_id, {
+        expected_rev: latestRevRef.current,
+        expected_hash: latestHashRef.current,
+      })
+      onSaved()
+      // Advance cleanly to next pending script in same queue, or return to overview
+      const nextSibling = siblingIds.find((id, i) => id !== detail.run_id && i > curIdx) || siblingIds.find((id) => id !== detail.run_id)
+      if (nextSibling) {
+        onSwitchRun(nextSibling)
+      } else {
+        flash('已锁定文案并启动后台自动出片，本批待审文案已全部审完')
+        setTimeout(onBack, 900)
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '启动制作失败')
+    } finally {
+      setApproving(false)
+    }
+  }
+
+  const handleReject = async () => {
+    if (isReadOnly) return
+    setRejecting(true)
+    try {
+      await api.rejectScript(detail.run_id)
+      onSaved()
+      const nextSibling = siblingIds.find((id, i) => id !== detail.run_id && i > curIdx) || siblingIds.find((id) => id !== detail.run_id)
+      if (nextSibling) onSwitchRun(nextSibling)
+      else onBack()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '操作失败')
+    } finally {
+      setRejecting(false)
+    }
+  }
+
+  const readOnlyReason = detail.is_archived
+    ? '历史归档样本（只读查看）'
+    : detail.script_locked
+      ? `已锁定版本 rev.${detail.approved_script_rev || scriptRev}（不可改稿）`
+      : null
+
   return (
     <motion.div
-      initial={prefersReduced ? false : { opacity: 0, y: 10 }}
+      initial={prefersReduced ? false : { opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={prefersReduced ? undefined : { opacity: 0, y: -6 }}
-      transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-      className="flex h-full flex-col overflow-hidden"
+      exit={prefersReduced ? undefined : { opacity: 0 }}
+      transition={{ duration: 0.18 }}
+      className="flex h-full flex-col"
     >
-      {/* Top Action Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/80 px-6 py-3.5 backdrop-blur-md">
+      {/* Clean Review Header */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/85 px-6 py-3 backdrop-blur-md">
         <div className="flex items-center gap-3">
-          <button type="button" onClick={onBack} className="xm-back-pill">
+          <button
+            type="button"
+            onClick={() => safeNavigate(onBack)}
+            className="xm-back-pill flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium text-[#3f3f46]"
+          >
             <ArrowLeft className="size-3.5" />
             返回列表
           </button>
 
-          {siblingIds.length > 1 && curIdx >= 0 && (
-            <div className="flex items-center gap-1 rounded-full border border-black/[0.07] bg-white px-2 py-1 text-[12px] text-[#52525b]">
+          {siblingIds.length > 1 && (
+            <div className="flex items-center gap-1 rounded-full border border-black/[0.08] bg-white px-1.5 py-0.5 text-[12px] text-[#52525b]">
               <button
                 type="button"
                 disabled={curIdx <= 0}
-                onClick={() => onSwitchRun(siblingIds[curIdx - 1])}
+                onClick={() => safeNavigate(() => onSwitchRun(siblingIds[curIdx - 1]))}
                 className="flex size-6 cursor-pointer items-center justify-center rounded-full hover:bg-[#f2f2f4] disabled:opacity-30"
               >
                 <ChevronLeft className="size-3.5" />
@@ -266,7 +472,7 @@ export function ScriptReviewPage({
               <button
                 type="button"
                 disabled={curIdx >= siblingIds.length - 1}
-                onClick={() => onSwitchRun(siblingIds[curIdx + 1])}
+                onClick={() => safeNavigate(() => onSwitchRun(siblingIds[curIdx + 1]))}
                 className="flex size-6 cursor-pointer items-center justify-center rounded-full hover:bg-[#f2f2f4] disabled:opacity-30"
               >
                 <ChevronRight className="size-3.5" />
@@ -274,7 +480,7 @@ export function ScriptReviewPage({
             </div>
           )}
 
-          {undoStack.length > 0 && (
+          {undoStack.length > 0 && !isReadOnly && (
             <button
               type="button"
               onClick={handleUndo}
@@ -284,124 +490,182 @@ export function ScriptReviewPage({
               撤销
             </button>
           )}
+
+          {readOnlyReason && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#efeff2] px-2.5 py-1 text-[11.5px] font-medium text-[#52525b]">
+              <Lock className="size-3" />
+              {readOnlyReason}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => flash('「不采用」归档状态将在 Phase 2 写入状态机')}
-            className="h-[34px] cursor-pointer rounded-full px-3.5 text-[12.5px] font-medium text-[#71717a] transition hover:bg-black/[0.045] hover:text-[#161618]"
-          >
-            不采用
-          </button>
+          {!isReadOnly && (
+            <>
+              <button
+                type="button"
+                disabled={rejecting}
+                onClick={handleReject}
+                className="h-[34px] cursor-pointer rounded-full px-3.5 text-[12.5px] font-medium text-[#71717a] transition hover:bg-black/[0.045] hover:text-[#161618] disabled:opacity-40"
+              >
+                不采用
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setAiBarOpen((v) => !v)}
-            className={`flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium transition ${
-              aiBarOpen
-                ? 'border-[#161618] bg-[#161618] text-white'
-                : 'border-black/[0.1] bg-white text-[#161618] hover:border-black/25'
-            }`}
-          >
-            <Sparkles className="size-3.5" />
-            AI 改全文
-          </button>
+              <button
+                type="button"
+                onClick={() => setAiBarOpen((v) => !v)}
+                className={`flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12.5px] font-medium transition ${
+                  aiBarOpen
+                    ? 'border-[#161618] bg-[#161618] text-white'
+                    : 'border-black/[0.1] bg-white text-[#161618] hover:border-black/25'
+                }`}
+              >
+                <Sparkles className="size-3.5" />
+                AI 改全文
+              </button>
 
-          <button
-            type="button"
-            onClick={() => flash('Phase 2 接入后点击将锁定当前稿件并自动制作成片（当前未触发收费生成）')}
-            className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
-          >
-            <Check className="size-3.5" />
-            通过并制作
-          </button>
+              <button
+                type="button"
+                disabled={approving}
+                onClick={handleApproveAndProduce}
+                className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
+              >
+                {approving ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                通过并制作
+              </button>
+            </>
+          )}
         </div>
       </header>
 
-      {/* Toast */}
+      {/* Toast & Save Error Alert */}
       <AnimatePresence>
-        {toast && (
+        {(toast || saveState === 'error') && (
           <motion.div
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
-            className="mx-6 mt-3 flex items-center justify-between rounded-xl bg-[#161618] px-4 py-2 text-[12.5px] text-white"
+            className={`mx-6 mt-3 flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-[12.5px] ${
+              saveState === 'error' ? 'bg-red-600 text-white' : 'bg-[#161618] text-white'
+            }`}
           >
-            <span>{toast}</span>
-            <button type="button" onClick={() => setToast(null)} className="text-white/60 hover:text-white">
-              <X className="size-3.5" />
-            </button>
+            <div className="flex items-center gap-2">
+              {saveState === 'error' && <AlertCircle className="size-4 shrink-0" />}
+              <span>{saveState === 'error' ? `保存失败：${saveErrorMsg || '请检查文案规范'}` : toast}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {saveState === 'error' && draft && (
+                <button
+                  type="button"
+                  onClick={() => performSave(draft)}
+                  className="cursor-pointer rounded-full bg-white/20 px-2.5 py-0.5 text-[11.5px] hover:bg-white/30"
+                >
+                  重试保存
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setToast(null)
+                  if (saveState === 'error') setSaveState('idle')
+                }}
+                className="text-white/70 hover:text-white"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Slide-down Full-Script AI Rewrite Bar */}
+      {/* Slide-down Real Full-Script AI Rewrite Bar */}
       <AnimatePresence>
-        {aiBarOpen && (
+        {aiBarOpen && !isReadOnly && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto' }}
             exit={{ opacity: 0, height: 0 }}
             className="overflow-hidden border-b border-black/[0.06] bg-white/95"
           >
-            <div className="mx-auto flex max-w-[1160px] flex-wrap items-center gap-2 px-6 py-3">
+            <div className="mx-auto flex max-w-[1180px] flex-wrap items-center gap-2 px-6 py-3">
               <input
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
-                placeholder="输入修改方向，如：更偏家长视角、开头更有冲击力…"
+                onKeyDown={(e) => e.key === 'Enter' && !aiLoading && runFullAI()}
+                placeholder="输入修改方向，如：更偏家长视角、开头更有代入感、节奏再紧凑一点…"
                 className="h-9 min-w-[260px] flex-1 rounded-full border border-black/[0.1] bg-[#f8f8f9] px-4 text-[13px] outline-none focus:border-[#161618] focus:bg-white"
               />
               <button
                 type="button"
-                onClick={() => flash('全文实时 AI 改稿将在 Phase 2 接通（可点右侧「Phase 0 实测样本」预览真实 Diff）')}
-                className="h-9 cursor-pointer rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30]"
+                disabled={aiLoading || !aiPrompt.trim()}
+                onClick={runFullAI}
+                className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
               >
-                生成修改
+                {aiLoading ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+                {aiLoading ? '生成中…' : '生成候选版'}
               </button>
-              {phase0Samples?.full_rewrite_sample && (
-                <button
-                  type="button"
-                  onClick={previewPhase0FullRewrite}
-                  className="h-9 cursor-pointer rounded-full border border-black/[0.12] bg-white px-3.5 text-[12px] font-medium text-[#3f3f46] hover:border-black/30 hover:text-[#161618]"
-                >
-                  Phase 0 实测样本
-                </button>
-              )}
             </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* Full Diff Action Banner */}
+      {/* Full Candidate Action Banner (Direct Clean Read vs Line-by-Line Diff) */}
       <AnimatePresence>
-        {fullDiff && (
+        {fullCandidate && fullCandidate.candidate_script && (
           <motion.div
             initial={{ opacity: 0, y: -6 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -6 }}
             className="border-b border-black/[0.07] bg-[#f2f2f4] px-6 py-2.5"
           >
-            <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-[12.5px] font-medium text-[#161618]">
+            <div className="mx-auto flex max-w-[1180px] flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-[#161618]">
                 <span className="rounded-full bg-[#161618] px-2.5 py-0.5 text-[11px] text-white">
-                  {fullDiff.sourceLabel}
+                  AI 候选稿 · 改了 {fullCandidate.changed_seg_ids.length} 句
                 </span>
-                <span>
-                  新标题：{fullDiff.newTitle.line1} / {fullDiff.newTitle.line2}
+                <span className="text-[#3f3f46]">
+                  新标题：{fullCandidate.candidate_script.title_recommended.line1} /{' '}
+                  {fullCandidate.candidate_script.title_recommended.line2}
                 </span>
               </div>
+
               <div className="flex items-center gap-2">
+                <div className="flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-white p-0.5 text-[11.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setFullViewMode('clean')}
+                    className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 font-medium ${
+                      fullViewMode === 'clean' ? 'bg-[#161618] text-white' : 'text-[#52525b]'
+                    }`}
+                  >
+                    <Eye className="size-3" />
+                    直接读新版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFullViewMode('diff')}
+                    className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 font-medium ${
+                      fullViewMode === 'diff' ? 'bg-[#161618] text-white' : 'text-[#52525b]'
+                    }`}
+                  >
+                    <GitCompare className="size-3" />
+                    查看改动
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => setFullDiff(null)}
+                  onClick={() => {
+                    setFullCandidate(null)
+                    setFullRejectedSegs({})
+                  }}
                   className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3 text-[12px] text-[#52525b] hover:text-[#161618]"
                 >
-                  放弃
+                  取消
                 </button>
                 <button
                   type="button"
-                  onClick={applyAllFullDiff}
+                  onClick={adoptFullCandidate}
                   className="h-8 cursor-pointer rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
                 >
                   全部采用
@@ -412,17 +676,22 @@ export function ScriptReviewPage({
         )}
       </AnimatePresence>
 
-      {/* Main Two-Column Review Workspace */}
+      {/* Main Two-Column Review Workspace (Retains 「出镜 / 画面」 Labels & Left-Right Split) */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto grid max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[minmax(0,1fr)_300px] lg:grid-cols-[minmax(0,1fr)_336px]">
+        <div className="mx-auto grid max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[minmax(0,1fr)_316px] lg:grid-cols-[minmax(0,1fr)_346px]">
           {/* Left: Clean Craft Manuscript Surface */}
           <section className="xm-surface-card relative flex flex-col p-6 sm:p-7">
             {draft ? (
               <>
                 {/* Editable Title Block */}
-                <div className="border-b border-black/[0.055] pb-5">
+                <div className="border-b border-black/[0.055] pb-4">
                   <input
-                    value={draft.title_recommended.line1}
+                    value={
+                      fullCandidate?.candidate_script && fullViewMode === 'clean'
+                        ? fullCandidate.candidate_script.title_recommended.line1
+                        : draft.title_recommended.line1
+                    }
+                    disabled={isReadOnly || Boolean(fullCandidate)}
                     onChange={(e) =>
                       mutateDraft((cur) => ({
                         ...cur,
@@ -430,10 +699,15 @@ export function ScriptReviewPage({
                       }))
                     }
                     placeholder="主标题"
-                    className="w-full bg-transparent text-[22px] font-semibold tracking-[-0.02em] text-[#161618] outline-none"
+                    className="w-full bg-transparent text-[22px] font-semibold tracking-[-0.02em] text-[#161618] outline-none disabled:opacity-90"
                   />
                   <input
-                    value={draft.title_recommended.line2}
+                    value={
+                      fullCandidate?.candidate_script && fullViewMode === 'clean'
+                        ? fullCandidate.candidate_script.title_recommended.line2
+                        : draft.title_recommended.line2
+                    }
+                    disabled={isReadOnly || Boolean(fullCandidate)}
                     onChange={(e) =>
                       mutateDraft((cur) => ({
                         ...cur,
@@ -445,9 +719,9 @@ export function ScriptReviewPage({
                   />
                 </div>
 
-                {/* Floating Selection AI Bar */}
+                {/* Floating Exact-Offset Selection AI Bar */}
                 <AnimatePresence>
-                  {selection && (
+                  {selection && !isReadOnly && (
                     <motion.div
                       initial={{ opacity: 0, y: 6 }}
                       animate={{ opacity: 1, y: 0 }}
@@ -455,15 +729,16 @@ export function ScriptReviewPage({
                       className="sticky top-2 z-20 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#161618] px-3.5 py-2 text-white shadow-[0_12px_28px_-10px_rgba(0,0,0,0.35)]"
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="max-w-[160px] truncate rounded bg-white/15 px-2 py-0.5 text-[11.5px]">
+                        <span className="max-w-[180px] truncate rounded bg-white/15 px-2 py-0.5 text-[11.5px]">
                           「{selection.span}」
                         </span>
                         {['更口语', '更精简', '更有冲击力'].map((chip) => (
                           <button
                             key={chip}
                             type="button"
-                            onClick={previewPhase0Selection}
-                            className="cursor-pointer rounded-full bg-white/12 px-2.5 py-0.5 text-[11.5px] hover:bg-white/22"
+                            disabled={selLoading}
+                            onClick={() => runSelectionAI(chip)}
+                            className="cursor-pointer rounded-full bg-white/12 px-2.5 py-0.5 text-[11.5px] hover:bg-white/22 disabled:opacity-40"
                           >
                             {chip}
                           </button>
@@ -473,15 +748,18 @@ export function ScriptReviewPage({
                         <input
                           value={selection.customPrompt}
                           onChange={(e) => setSelection({ ...selection, customPrompt: e.target.value })}
-                          placeholder="自定义要求…"
+                          onKeyDown={(e) => e.key === 'Enter' && selection.customPrompt.trim() && runSelectionAI(selection.customPrompt)}
+                          placeholder="自定义改法…"
                           className="h-7 w-36 rounded-full bg-white/12 px-2.5 text-[11.5px] text-white placeholder:text-white/50 outline-none"
                         />
                         <button
                           type="button"
-                          onClick={previewPhase0Selection}
-                          className="h-7 cursor-pointer rounded-full bg-white px-3 text-[11.5px] font-medium text-[#161618]"
+                          disabled={selLoading}
+                          onClick={() => runSelectionAI(selection.customPrompt.trim() || '更自然顺口')}
+                          className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-[11.5px] font-medium text-[#161618] disabled:opacity-50"
                         >
-                          AI 改写
+                          {selLoading && <Loader2 className="size-3 animate-spin" />}
+                          改写
                         </button>
                         <button
                           type="button"
@@ -495,24 +773,25 @@ export function ScriptReviewPage({
                   )}
                 </AnimatePresence>
 
-                {/* Cohesive 5-Paragraph Document Flow */}
+                {/* Cohesive 5-Paragraph Document Flow with 「出镜 / 画面」 Labels */}
                 <div className="mt-5 space-y-4">
                   {PARA_GROUPS.map((indices, pIdx) => (
                     <div key={pIdx} className="space-y-0.5">
                       {indices.map((segIdx) => {
                         const seg = draft.segments[segIdx]
                         if (!seg) return null
-                        const proposed = fullDiff?.segmentsById[seg.id]
-                        const hasFullChange = Boolean(proposed && proposed !== seg.text)
-                        const hasSelDiff = selDiff?.segIndex === segIdx
+                        const candSeg = fullCandidate?.candidate_script?.segments[segIdx]
+                        const isRejected = Boolean(fullRejectedSegs[seg.id])
+                        const hasFullChange = Boolean(candSeg && candSeg.text !== seg.text && !isRejected)
+                        const hasSelDiff = selCandidate?.seg_idx === segIdx
                         const isAvatar = seg.visual_type === 'avatar'
 
                         return (
                           <div key={seg.id} className="group relative flex items-start gap-3 rounded-xl px-2 py-1 transition hover:bg-[#f8f8f9]">
-                            {/* Subtle Role Indicator Bar (No technical seg_01 ID!) */}
-                            <div className="mt-2 flex w-8 shrink-0 items-center justify-end">
+                            {/* Retained 「出镜 / 画面」 Label */}
+                            <div className="mt-1.5 flex w-9 shrink-0 items-center justify-end">
                               <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
                                   isAvatar ? 'bg-[#161618] text-white' : 'bg-[#efeff2] text-[#71717a]'
                                 }`}
                               >
@@ -521,32 +800,23 @@ export function ScriptReviewPage({
                             </div>
 
                             <div className="min-w-0 flex-1">
-                              {hasSelDiff && selDiff ? (
-                                <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14.5px] leading-[1.8]">
-                                  <div className="mb-1.5 flex items-center justify-between">
-                                    <span className="rounded-full bg-[#161618] px-2 py-0.5 text-[10.5px] text-white">
-                                      {selDiff.sourceLabel}
+                              {hasSelDiff && selCandidate ? (
+                                <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[15px] leading-[1.8]">
+                                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                                    <span className="text-[11.5px] text-[#52525b]">
+                                      局部改写候选{selCandidate.reason ? ` · ${selCandidate.reason}` : ''}
                                     </span>
                                     <div className="flex items-center gap-1.5">
                                       <button
                                         type="button"
-                                        onClick={() => setSelDiff(null)}
+                                        onClick={() => setSelCandidate(null)}
                                         className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b]"
                                       >
                                         取消
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => {
-                                          mutateDraft((cur) => {
-                                            cur.segments[segIdx].text = cur.segments[segIdx].text.replace(
-                                              selDiff.span,
-                                              selDiff.replacement
-                                            )
-                                            return cur
-                                          })
-                                          setSelDiff(null)
-                                        }}
+                                        onClick={adoptSelectionCandidate}
                                         className="cursor-pointer rounded-full bg-[#161618] px-2.5 py-0.5 text-[11px] text-white"
                                       >
                                         采用
@@ -554,39 +824,43 @@ export function ScriptReviewPage({
                                     </div>
                                   </div>
                                   <p>
-                                    {seg.text.split(selDiff.span)[0]}
+                                    {seg.text.slice(0, selCandidate.start_offset)}
                                     <span className="rounded bg-red-100 px-1 text-red-700 line-through">
-                                      {selDiff.span}
+                                      {selCandidate.original_span}
                                     </span>{' '}
                                     <span className="rounded bg-emerald-100 px-1 font-medium text-emerald-800">
-                                      {selDiff.replacement}
+                                      {selCandidate.replacement_span}
                                     </span>
-                                    {seg.text.split(selDiff.span).slice(1).join(selDiff.span)}
+                                    {seg.text.slice(selCandidate.end_offset)}
                                   </p>
                                 </div>
-                              ) : hasFullChange && proposed ? (
-                                <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14px] leading-[1.75]">
-                                  <div className="text-[#9c9ca5] line-through">{seg.text}</div>
-                                  <div className="mt-1 font-medium text-[#161618]">{proposed}</div>
-                                  <div className="mt-2 flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        if (!fullDiff) return
-                                        const nextMap = { ...fullDiff.segmentsById }
-                                        delete nextMap[seg.id]
-                                        setFullDiff({ ...fullDiff, segmentsById: nextMap })
-                                      }}
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] hover:text-[#161618]"
-                                    >
-                                      <RotateCcw className="size-3" />
-                                      保留原句
-                                    </button>
+                              ) : hasFullChange && candSeg ? (
+                                fullViewMode === 'clean' ? (
+                                  <div className="rounded-xl bg-[#f4f4f6]/80 px-2.5 py-1.5 text-[15px] leading-[1.8] text-[#161618]">
+                                    {candSeg.text}
                                   </div>
-                                </div>
+                                ) : (
+                                  <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14.5px] leading-[1.75]">
+                                    <div className="text-[#9c9ca5] line-through">{seg.text}</div>
+                                    <div className="mt-1 font-medium text-[#161618]">{candSeg.text}</div>
+                                    <div className="mt-2 flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setFullRejectedSegs((prev) => ({ ...prev, [seg.id]: true }))
+                                        }
+                                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] hover:text-[#161618]"
+                                      >
+                                        <RotateCcw className="size-3" />
+                                        保留原句
+                                      </button>
+                                    </div>
+                                  </div>
+                                )
                               ) : (
                                 <AutoTextarea
                                   value={seg.text}
+                                  disabled={isReadOnly}
                                   onSelect={(e) => handleTextSelect(segIdx, e)}
                                   onChange={(val) => {
                                     mutateDraft((cur) => {
@@ -594,7 +868,7 @@ export function ScriptReviewPage({
                                       return cur
                                     })
                                   }}
-                                  className="block w-full resize-none overflow-hidden bg-transparent py-0.5 text-[14.5px] leading-[1.75] text-[#161618] outline-none"
+                                  className="block w-full resize-none overflow-hidden bg-transparent py-0.5 text-[15px] leading-[1.8] text-[#161618] outline-none disabled:cursor-default"
                                 />
                               )}
                             </div>
@@ -611,24 +885,19 @@ export function ScriptReviewPage({
                     <span>{totalChars} 字</span>
                     <span className="text-black/20">·</span>
                     <span>约 {Math.round(totalChars / 5.7)} 秒</span>
-                    {phase0Samples?.selection_sample && (
-                      <button
-                        type="button"
-                        onClick={previewPhase0Selection}
-                        className="cursor-pointer rounded-full border border-black/[0.09] bg-[#f8f8f9] px-2.5 py-0.5 text-[11px] text-[#52525b] hover:border-black/25 hover:text-[#161618]"
-                      >
-                        体验划词 Diff 样本
-                      </button>
-                    )}
+                    <span className="text-black/20">·</span>
+                    <span className="font-mono">v{scriptRev}</span>
                   </div>
                   <span>
-                    {saveState === 'saving'
-                      ? '保存中…'
-                      : saveState === 'saved'
-                        ? '已自动保存'
-                        : saveState === 'error'
-                          ? '保存失败'
-                          : '划选文字可局部改写'}
+                    {isReadOnly
+                      ? '只读模式'
+                      : saveState === 'saving'
+                        ? '保存中…'
+                        : saveState === 'saved'
+                          ? '已自动保存'
+                          : saveState === 'error'
+                            ? '保存失败'
+                            : '划选句中文字可局部 AI 改写'}
                   </span>
                 </div>
               </>
@@ -637,70 +906,108 @@ export function ScriptReviewPage({
             )}
           </section>
 
-          {/* Right: Topic Brief + Source Livestream Quotes */}
+          {/* Right: Topic Direction + Expandable Livestream Source Quotes / Revision History */}
           <aside className="flex flex-col gap-3.5 self-start">
-            {/* Compact Topic Card */}
-            {(detail.topic?.topic_brief || detail.topic?.title_line1) && (
+            {(detail.topic?.topic_brief || detail.topic?.hook || detail.topic?.core_points?.length) && (
               <div className="xm-surface-card p-4">
                 <div className="text-[11.5px] font-medium text-[#71717a]">选题方向</div>
                 <div className="mt-1.5 text-[13.5px] font-semibold leading-[1.5] text-[#161618]">
                   {detail.topic.title_line1 || detail.title_line1}
                 </div>
-                {detail.topic.topic_brief && (
-                  <p className="mt-1.5 text-[12.5px] leading-[1.65] text-[#52525b]">{detail.topic.topic_brief}</p>
+                {detail.topic.hook && (
+                  <p className="mt-1.5 text-[12.5px] leading-[1.65] text-[#52525b]">{detail.topic.hook}</p>
                 )}
+                {detail.topic.core_points?.length ? (
+                  <ul className="mt-2.5 space-y-1.5 border-t border-black/[0.055] pt-2.5">
+                    {detail.topic.core_points.slice(0, 3).map((pt, idx) => (
+                      <li key={idx} className="flex items-start gap-2 text-[12px] leading-[1.55] text-[#3f3f46]">
+                        <span className="mt-1.5 size-1 shrink-0 rounded-full bg-[#161618]/50" />
+                        <span>{pt}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : detail.topic.topic_brief ? (
+                  <p className="mt-1.5 text-[12.5px] leading-[1.65] text-[#52525b]">{detail.topic.topic_brief}</p>
+                ) : null}
               </div>
             )}
 
             <div className="xm-surface-card flex flex-col p-4">
-            <div className="flex items-center gap-1 rounded-full bg-[#efeff2] p-1">
-              {[
-                { id: 'quotes' as const, label: '原文依据' },
-                { id: 'history' as const, label: '修改记录' },
-              ].map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setRightTab(t.id)}
-                  className={`flex-1 cursor-pointer rounded-full py-1 text-[12px] font-medium transition ${
-                    rightTab === t.id ? 'bg-white text-[#161618] shadow-xs' : 'text-[#71717a]'
-                  }`}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+              <div className="flex items-center gap-1 rounded-full bg-[#efeff2] p-1">
+                {[
+                  { id: 'quotes' as const, label: '原文依据' },
+                  { id: 'history' as const, label: '修改记录' },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setRightTab(t.id)}
+                    className={`flex-1 cursor-pointer rounded-full py-1 text-[12px] font-medium transition ${
+                      rightTab === t.id ? 'bg-white text-[#161618] shadow-xs' : 'text-[#71717a]'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
 
-            {rightTab === 'quotes' ? (
-              <div className="mt-4 space-y-3">
-                <div className="flex items-center justify-between text-[12px] text-[#71717a]">
-                  <span className="font-medium text-[#161618]">{detail.source_quotes?.live_name || '主播版7'}</span>
-                  <span>{detail.source_quotes?.excerpts?.length || 0} 处摘录</span>
+              {rightTab === 'quotes' ? (
+                <div className="mt-4 space-y-3">
+                  <div className="flex items-center justify-between text-[12px] text-[#71717a]">
+                    <span className="font-medium text-[#161618]">{detail.source_quotes?.live_name || detail.live_name}</span>
+                    <span>{detail.source_quotes?.excerpts?.length || 0} 处摘录</span>
+                  </div>
+                  {detail.source_quotes?.excerpts?.length ? (
+                    detail.source_quotes.excerpts.map((ex, i) => {
+                      const isExp = Boolean(expandedQuotes[i])
+                      const content = isExp ? ex.full_text || ex.text : ex.text
+                      const canExpand = Boolean(ex.full_text && ex.full_text.length > ex.text.length) || ex.text.length > 140
+                      return (
+                        <div
+                          key={i}
+                          className="rounded-xl border border-black/[0.06] bg-[#f8f8f9] p-3 text-[12.5px] leading-[1.72] text-[#3f3f46]"
+                        >
+                          <div className="mb-1 flex items-center justify-between font-mono text-[10.5px] text-[#9c9ca5]">
+                            <span>
+                              第 {ex.line_start}–{ex.line_end} 行
+                            </span>
+                            {canExpand && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedQuotes((prev) => ({ ...prev, [i]: !prev[i] }))}
+                                className="cursor-pointer font-sans text-[11px] text-[#52525b] hover:text-[#161618]"
+                              >
+                                {isExp ? '收起' : '展开'}
+                              </button>
+                            )}
+                          </div>
+                          <p className={isExp ? 'whitespace-pre-wrap' : 'line-clamp-5'}>{content}</p>
+                        </div>
+                      )
+                    })
+                  ) : (
+                    <div className="py-8 text-center text-[12px] text-[#9c9ca5]">暂无关联直播原文</div>
+                  )}
                 </div>
-                {detail.source_quotes?.excerpts?.length ? (
-                  detail.source_quotes.excerpts.map((ex, i) => (
-                    <div
-                      key={i}
-                      className="rounded-xl border border-black/[0.06] bg-[#f8f8f9] p-3 text-[12.5px] leading-[1.7] text-[#3f3f46]"
-                    >
-                      <div className="mb-1 font-mono text-[10.5px] text-[#9c9ca5]">
-                        第 {ex.line_start}–{ex.line_end} 行
+              ) : (
+                <div className="mt-4 space-y-2 text-[12px] text-[#71717a]">
+                  {detail.script_revisions?.length ? (
+                    [...detail.script_revisions].reverse().map((r) => (
+                      <div key={r.rev} className="rounded-xl bg-[#f8f8f9] p-3">
+                        <div className="flex items-center justify-between font-medium text-[#161618]">
+                          <span>v{r.rev} · {r.note}</span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10.5px] text-[#9c9ca5]">{r.saved_at}</div>
                       </div>
-                      <p className="line-clamp-5">{ex.text}</p>
+                    ))
+                  ) : (
+                    <div className="rounded-xl bg-[#f8f8f9] p-3">
+                      <div className="font-medium text-[#161618]">当前版本 v{scriptRev}</div>
+                      <div className="mt-0.5 text-[11.5px]">本次会话可撤销步数：{undoStack.length}</div>
                     </div>
-                  ))
-                ) : (
-                  <div className="py-8 text-center text-[12px] text-[#9c9ca5]">暂无关联直播原文</div>
-                )}
-              </div>
-            ) : (
-              <div className="mt-4 space-y-2 text-[12px] text-[#71717a]">
-                <div className="rounded-xl bg-[#f8f8f9] p-3">
-                  <div className="font-medium text-[#161618]">当前版本</div>
-                  <div className="mt-0.5 text-[11.5px]">本次会话已撤销栈：{undoStack.length} 步</div>
+                  )}
                 </div>
-              </div>
-            )}
+              )}
             </div>
           </aside>
         </div>

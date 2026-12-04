@@ -17,7 +17,15 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .common import clear_proxy_env, load_env_key, load_profile, set_step_status
+from .common import (
+    atomic_write_json,
+    clear_proxy_env,
+    compute_file_sha256,
+    load_env_key,
+    load_profile,
+    set_step_status,
+    utc_now_iso,
+)
 
 RH_ENV = pathlib.Path.home() / ".config/runninghub/.env"
 SAMPLE_RATE = 44100
@@ -113,20 +121,50 @@ def build_rotated_avatar_base(
     return out_base
 
 
+def _load_rh_ledger(ledger_path: pathlib.Path) -> dict[str, Any]:
+    if not ledger_path.is_file():
+        return {"tasks": {}}
+    try:
+        return json.loads(ledger_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"tasks": {}}
+
+
 def _submit_and_download_chunks(
     api_key: str,
     webapp_id: str,
     max_concurrent: int,
     chunks: list[dict[str, Any]],
+    ledger_path: pathlib.Path | None = None,
 ) -> float:
+    ledger = _load_rh_ledger(ledger_path) if ledger_path else {"tasks": {}}
+    tasks_map: dict[str, Any] = ledger.setdefault("tasks", {})
+
+    def _save_ledger() -> None:
+        if ledger_path:
+            atomic_write_json(ledger_path, ledger)
+
+    # Compute chunk input fingerprints and reconcile any previously submitted external task before re-submitting!
+    pending = []
+    active = []
     for c in chunks:
         if pathlib.Path(c["out_mp4"]).is_file() and pathlib.Path(c["out_mp4"]).stat().st_size > 10000:
             continue
+        fp = f"{compute_file_sha256(pathlib.Path(c['in_mp4']))}_{compute_file_sha256(pathlib.Path(c['in_wav']))}"
+        c["input_fp"] = fp
+        prev = tasks_map.get(fp)
+        if prev and prev.get("taskId") and prev.get("status") not in ("FAILED", "ERROR"):
+            st = rh_post("/task/openapi/status", {"apiKey": api_key, "taskId": prev["taskId"]})
+            state = st.get("data")
+            if state in ("RUNNING", "QUEUED", "CREATE", "INIT", "SUCCESS"):
+                c["taskId"] = prev["taskId"]
+                active.append(c)
+                print(f"  [lipsync] Reconciled existing task {c['seg_id']} -> {c['taskId']} ({state})", flush=True)
+                continue
         c["vid_name"] = rh_upload(api_key, pathlib.Path(c["in_mp4"]), "video")
         c["aud_name"] = rh_upload(api_key, pathlib.Path(c["in_wav"]), "audio")
+        pending.append(c)
 
-    pending = [c for c in chunks if not (pathlib.Path(c["out_mp4"]).is_file() and pathlib.Path(c["out_mp4"]).stat().st_size > 10000)]
-    active = []
     while pending or active:
         while pending and len(active) < max_concurrent:
             c = pending[0]
@@ -140,6 +178,14 @@ def _submit_and_download_chunks(
             run_res = rh_post("/task/openapi/ai-app/run", {"webappId": webapp_id, "apiKey": api_key, "nodeInfoList": nodes})
             if run_res.get("code") == 0 and run_res.get("data", {}).get("taskId"):
                 c["taskId"] = run_res["data"]["taskId"]
+                tasks_map[c["input_fp"]] = {
+                    "seg_id": c["seg_id"],
+                    "taskId": c["taskId"],
+                    "status": "SUBMITTED",
+                    "submitted_at": utc_now_iso(),
+                    "consumeMoney": 0.0,
+                }
+                _save_ledger()
                 pending.pop(0)
                 active.append(c)
                 print(f"  [lipsync] Submitted {c['seg_id']} ({c['dur']:.2f}s) -> {c['taskId']}", flush=True)
@@ -156,6 +202,9 @@ def _submit_and_download_chunks(
             st = rh_post("/task/openapi/status", {"apiKey": api_key, "taskId": c["taskId"]})
             state = st.get("data")
             if state in ("RUNNING", "QUEUED", "CREATE", "INIT"):
+                if c.get("input_fp") in tasks_map:
+                    tasks_map[c["input_fp"]]["status"] = state
+                    _save_ledger()
                 still.append(c)
             elif state == "SUCCESS":
                 out_res = rh_post("/task/openapi/outputs", {"apiKey": api_key, "taskId": c["taskId"]})
@@ -167,9 +216,19 @@ def _submit_and_download_chunks(
                 subprocess.run(["curl", "-s", "-L", "-o", c["out_mp4"], mp4_item["fileUrl"]], check=True, timeout=300)
                 c["consumeMoney"] = float(mp4_item.get("consumeMoney") or 0.0)
                 c["taskCostTime"] = mp4_item.get("taskCostTime")
+                if c.get("input_fp") in tasks_map:
+                    tasks_map[c["input_fp"]].update({
+                        "status": "SUCCESS",
+                        "consumeMoney": c["consumeMoney"],
+                        "finished_at": utc_now_iso(),
+                    })
+                    _save_ledger()
                 print(f"  [lipsync] {c['seg_id']} DONE: ¥{c['consumeMoney']:.3f} ({c['taskCostTime']}s)", flush=True)
             else:
                 err_out = rh_post("/task/openapi/outputs", {"apiKey": api_key, "taskId": c["taskId"]})
+                if c.get("input_fp") in tasks_map:
+                    tasks_map[c["input_fp"]].update({"status": "FAILED", "error": str(err_out), "finished_at": utc_now_iso()})
+                    _save_ledger()
                 raise RuntimeError(f"RunningHub {c['seg_id']} FAILED: {err_out}")
         active = still
 
@@ -181,6 +240,7 @@ def run_lipsync_step(
     profile: dict[str, Any],
     rotation_idx: int | None = None,
     patch_seg: str | None = None,
+    patch_segs: list[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -191,7 +251,13 @@ def run_lipsync_step(
 
     fps = int(profile["structure"]["fps"])
     pad_frames = int(profile["structure"].get("pad_frames", 8))
-    avatar_segs = [patch_seg] if patch_seg else list(profile["structure"]["avatar_segs"])
+    patch_list: list[str] = []
+    if patch_segs:
+        patch_list = list(dict.fromkeys(patch_segs))
+    elif patch_seg:
+        patch_list = [patch_seg]
+    is_patch = bool(patch_list)
+    avatar_segs = patch_list if is_patch else list(profile["structure"]["avatar_segs"])
 
     if dry_run:
         est_sec = sum((seg_timings[s]["end"] - seg_timings[s]["start"]) + 2 * pad_frames / fps for s in avatar_segs)
@@ -199,9 +265,12 @@ def run_lipsync_step(
         print(f"[lipsync dry-run] {run_dir.name}: {len(avatar_segs)} anchors ({est_sec:.1f}s), est ~¥{est_cost}")
         return {"dry_run": True, "anchors": avatar_segs, "est_sec": round(est_sec, 2), "est_cost_cny": est_cost}
 
-    if not force and patch_seg is None and out_synced.is_file() and out_synced.stat().st_size > 1_000_000:
-        print(f"[lipsync] avatar_synced.mp4 already exists in {run_dir.name}, skipping.", flush=True)
-        return json.loads((run_dir / "rh_summary.json").read_text(encoding="utf-8")) if (run_dir / "rh_summary.json").is_file() else {}
+    voice_sha = compute_file_sha256(run_dir / "voice.wav")
+    if not force and not is_patch and out_synced.is_file() and out_synced.stat().st_size > 1_000_000:
+        prev_rh = json.loads((run_dir / "rh_summary.json").read_text(encoding="utf-8")) if (run_dir / "rh_summary.json").is_file() else {}
+        if not prev_rh.get("voice_sha256") or prev_rh.get("voice_sha256") == voice_sha:
+            print(f"[lipsync] avatar_synced.mp4 already matches voice ({voice_sha}) in {run_dir.name}, skipping.", flush=True)
+            return prev_rh
 
     set_step_status(run_dir, "lipsync", "running")
     t0 = time.perf_counter()
@@ -235,7 +304,7 @@ def run_lipsync_step(
             c_wav = chunks_dir / f"chunk_{idx+1}_{sid}_in.wav"
             c_out = chunks_dir / f"chunk_{idx+1}_{sid}_out.mp4"
 
-            if force or patch_seg == sid or not (c_out.is_file() and c_out.stat().st_size > 10000):
+            if force or (sid in patch_list) or not (c_out.is_file() and c_out.stat().st_size > 10000):
                 s0, s1 = f0 * samples_per_frame * sw * ch, f1 * samples_per_frame * sw * ch
                 slice_pcm = pcm[s0:s1]
                 if len(slice_pcm) < (s1 - s0):
@@ -275,10 +344,16 @@ def run_lipsync_step(
             })
         cap.release()
 
-        total_money = _submit_and_download_chunks(api_key, webapp_id, max_concurrent, chunks)
+        total_money = _submit_and_download_chunks(
+            api_key,
+            webapp_id,
+            max_concurrent,
+            chunks,
+            ledger_path=run_dir / "rh_tasks.json",
+        )
 
-        # Splice onto existing synced video (if patch_seg) or onto avatar_base
-        carrier_path = out_synced if (patch_seg and out_synced.is_file()) else avatar_base
+        # Splice onto existing synced video (if patching) or onto avatar_base
+        carrier_path = out_synced if (is_patch and out_synced.is_file()) else avatar_base
         tmp_synced = run_dir / "avatar_synced_tmp.mp4"
         cap_carrier = cv2.VideoCapture(str(carrier_path))
         carrier_frames = int(cap_carrier.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -328,17 +403,19 @@ def run_lipsync_step(
 
         status_after = rh_post("/uc/openapi/accountStatus", {"apikey": api_key})
         prev_rh = json.loads((run_dir / "rh_summary.json").read_text(encoding="utf-8")) if (run_dir / "rh_summary.json").is_file() else {}
-        cum_money = round(float(prev_rh.get("total_consumeMoney", 0.0)) + total_money, 4) if patch_seg else total_money
+        cum_money = round(float(prev_rh.get("total_consumeMoney", 0.0)) + total_money, 4) if is_patch else total_money
         summary = {
             "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "patched_seg": patch_seg,
+            "voice_sha256": voice_sha,
+            "patched_seg": patch_list[0] if len(patch_list) == 1 else None,
+            "patched_segs": patch_list if is_patch else [],
             "anchors": avatar_segs,
             "balance_before": status_before.get("data", {}).get("remainMoney"),
             "balance_after": status_after.get("data", {}).get("remainMoney"),
             "last_consumeMoney": total_money,
             "total_consumeMoney": cum_money,
         }
-        (run_dir / "rh_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(run_dir / "rh_summary.json", summary)
         shutil.rmtree(chunks_dir, ignore_errors=True)
         set_step_status(run_dir, "lipsync", "done", summary=summary, cost_update={"runninghub_actual": cum_money})
         print(f"[lipsync DONE] ¥{total_money:.3f} (cum ¥{cum_money:.3f}, bal ¥{summary['balance_after']})", flush=True)
@@ -354,16 +431,19 @@ def main() -> None:
     ap.add_argument("--profile", default=None)
     ap.add_argument("--rotation-idx", type=int, default=None)
     ap.add_argument("--patch-seg", default=None, help="Only re-sync a single anchor e.g. seg_01")
+    ap.add_argument("--patch-segs", default=None, help="Comma-separated anchor segs e.g. seg_01,seg_07")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     profile = load_profile(args.profile)
+    p_segs = [s.strip() for s in args.patch_segs.split(",") if s.strip()] if args.patch_segs else None
     run_lipsync_step(
         pathlib.Path(args.run_dir),
         profile,
         rotation_idx=args.rotation_idx,
         patch_seg=args.patch_seg,
+        patch_segs=p_segs,
         force=args.force,
         dry_run=args.dry_run,
     )

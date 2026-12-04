@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Configurable Studio settings loader (paths, budgets, QA thresholds, speed tiers)."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+from typing import Any
+
+from .common import REPO_ROOT
+
+DEFAULT_SETTINGS_PATH = REPO_ROOT / "configs/studio_settings.json"
+
+FALLBACK_SETTINGS: dict[str, Any] = {
+    "schema_version": "1.0",
+    "transcript_roots": [
+        "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces",
+        str(REPO_ROOT),
+    ],
+    "export_dir": "~/Desktop",
+    "budgets": {
+        "single_video_cap_cny": 3.0,
+        "batch_cap_cny": 20.0,
+        "rework_confirm_threshold_cny": 1.0,
+    },
+    "concurrency": {
+        "max_concurrent_jobs": 2,
+        "max_audio_heal_retries": 2,
+    },
+    "speed_tiers": {
+        "slow": 1.04,
+        "normal": 1.09,
+        "fast": 1.13,
+    },
+    "time_lock": {
+        "min_gap_sec": 0.08,
+        "max_atempo_ratio": 1.08,
+    },
+    "audio_qa": {
+        "hard_rms_min_db": -18.5,
+        "hard_rms_max_db": -13.5,
+        "soft_rms_min_db": -17.5,
+        "soft_rms_max_db": -14.2,
+        "hard_min_match_ratio": 0.45,
+        "dual_trigger_low_db": -8.7,
+        "dual_trigger_hf_spike": 0.82,
+        "soft_low_db": -8.6,
+        "soft_hf_spike": 0.78,
+    },
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_studio_settings(path: pathlib.Path | None = None) -> dict[str, Any]:
+    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    settings = dict(FALLBACK_SETTINGS)
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                settings = _deep_merge(settings, loaded)
+        except Exception:
+            pass
+    env_roots = os.environ.get("STUDIO_TRANSCRIPT_ROOTS", "").strip()
+    if env_roots:
+        settings["transcript_roots"] = [p.strip() for p in env_roots.split(os.pathsep) if p.strip()]
+    env_export = os.environ.get("STUDIO_EXPORT_DIR", "").strip()
+    if env_export:
+        settings["export_dir"] = env_export
+    return settings
+
+
+def get_transcript_roots(settings: dict[str, Any] | None = None) -> list[pathlib.Path]:
+    cfg = settings or load_studio_settings()
+    return [pathlib.Path(p).expanduser() for p in (cfg.get("transcript_roots") or [])]
+
+
+def get_export_dir(settings: dict[str, Any] | None = None) -> pathlib.Path:
+    cfg = settings or load_studio_settings()
+    return pathlib.Path(cfg.get("export_dir") or "~/Desktop").expanduser().resolve()

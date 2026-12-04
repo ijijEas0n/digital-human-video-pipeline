@@ -1,40 +1,212 @@
-import type { BrollItem, Phase0Samples, RunDetail, RunSummary, ScriptDoc } from './types'
+import type {
+  AIRewriteFullResult,
+  AIRewriteSelectionResult,
+  ActiveJobInfo,
+  BatchJob,
+  BrollItem,
+  LocateResult,
+  ReworkItem,
+  ReworkPlan,
+  RunDetail,
+  RunSummary,
+  ScriptDoc,
+  TranscriptOption,
+} from './types'
+
+export class ApiError extends Error {
+  status: number
+  detail: unknown
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message)
+    this.status = status
+    this.detail = detail
+  }
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init)
   if (!res.ok) {
-    const txt = await res.text()
-    throw new Error(txt || `HTTP ${res.status}`)
+    const raw = await res.text()
+    let msg = raw || `HTTP ${res.status}`
+    let detail: unknown = raw
+    try {
+      const j = JSON.parse(raw)
+      detail = j.detail ?? j
+      if (typeof j.detail === 'string') msg = j.detail
+      else if (j.detail && typeof j.detail === 'object' && 'message' in j.detail) {
+        msg = String((j.detail as { message: string }).message)
+      }
+    } catch {
+      /* keep raw */
+    }
+    throw new ApiError(res.status, msg, detail)
   }
   return res.json() as Promise<T>
 }
 
 export const api = {
-  listRuns: () => req<{ runs: RunSummary[] }>('/api/video/runs'),
-  getRun: (runId: string) => req<RunDetail>(`/api/video/runs/${encodeURIComponent(runId)}`),
-  saveScript: (runId: string, script: ScriptDoc) =>
-    req(`/api/video/runs/${encodeURIComponent(runId)}/script`, {
-      method: 'PUT',
+  listRuns: () =>
+    req<{ runs: RunSummary[]; archived_runs: RunSummary[]; batch_jobs: BatchJob[] }>('/api/video/runs'),
+
+  getRun: (runId: string, version?: string | null) =>
+    req<RunDetail>(
+      `/api/video/runs/${encodeURIComponent(runId)}${version ? `?version=${encodeURIComponent(version)}` : ''}`
+    ),
+
+  getJob: (jobId: string) => req<ActiveJobInfo>(`/api/video/jobs/${encodeURIComponent(jobId)}`),
+
+  saveScript: (
+    runId: string,
+    payload: { script: ScriptDoc; expected_rev?: number; expected_hash?: string | null; change_note?: string }
+  ) =>
+    req<{ ok: boolean; script_rev: number; script_hash: string; script: ScriptDoc; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/script`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  aiRewriteSelection: (
+    runId: string,
+    body: {
+      seg_id: string
+      start_offset: number
+      end_offset: number
+      expected_span: string
+      instruction: string
+      expected_rev: number
+    }
+  ) =>
+    req<AIRewriteSelectionResult>(`/api/video/runs/${encodeURIComponent(runId)}/script/ai-rewrite`, {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(script),
+      body: JSON.stringify({ mode: 'selection', ...body }),
     }),
+
+  aiRewriteFull: (runId: string, body: { instruction: string; expected_rev: number }) =>
+    req<AIRewriteFullResult>(`/api/video/runs/${encodeURIComponent(runId)}/script/ai-rewrite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'full', ...body }),
+    }),
+
+  approveScript: (runId: string, body: { expected_rev: number; expected_hash?: string | null }) =>
+    req<{ ok: boolean; approved_script_rev: number; job: ActiveJobInfo | null; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/script/approve`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...body, start_produce: true }),
+      }
+    ),
+
+  rejectScript: (runId: string) =>
+    req<{ ok: boolean; summary: RunSummary }>(`/api/video/runs/${encodeURIComponent(runId)}/script/reject`, {
+      method: 'POST',
+    }),
+
+  retryRun: (runId: string) =>
+    req<{ ok: boolean; mode: string; job?: ActiveJobInfo; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/retry`,
+      { method: 'POST' }
+    ),
+
+  saveReworkDraft: (runId: string, version: string, items: ReworkItem[]) =>
+    req<{ ok: boolean; version: string; count: number }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/rework-draft`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ version, items }),
+      }
+    ),
+
+  locateRework: (runId: string, timeSec: number | null, version?: string | null) =>
+    req<LocateResult>(`/api/video/runs/${encodeURIComponent(runId)}/rework/locate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ time_sec: timeSec, version }),
+    }),
+
+  compileRework: (runId: string, body: { note: string; time_sec: number | null; version?: string | null }) =>
+    req<{ items: ReworkItem[]; est_cost_cny: number }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/rework/compile`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  planRework: (runId: string, body: { version?: string | null; items: ReworkItem[] }) =>
+    req<ReworkPlan>(`/api/video/runs/${encodeURIComponent(runId)}/rework/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+
+  submitRework: (
+    runId: string,
+    body: {
+      version: string
+      items: ReworkItem[]
+      confirm_executable_only?: boolean
+      budget_confirmed?: boolean
+      allow_overflow_recompute?: boolean
+    }
+  ) =>
+    req<{ ok: boolean; job: ActiveJobInfo; plan: ReworkPlan; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/rework/submit`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }
+    ),
+
+  approveExportVideo: (runId: string, version: string) =>
+    req<{ ok: boolean; approved_version: string; exported_path: string; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/video/approve-export`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ version }),
+      }
+    ),
+
+  runApprovedAction: (runId: string, action: 'copy_clipboard' | 'reveal_finder', version?: string | null) =>
+    req<{ ok: boolean; path: string }>(`/api/video/runs/${encodeURIComponent(runId)}/actions/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version }),
+    }),
+
+  listTranscripts: () =>
+    req<{ transcripts: TranscriptOption[]; batch_jobs: BatchJob[] }>('/api/video/transcripts'),
+
+  createLivestreamBatch: (transcript: string, numTopics: number) =>
+    req<{ ok: boolean; job: BatchJob }>('/api/video/livestreams/create-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transcript, num_topics: numTopics }),
+    }),
+
   listBroll: (kind = 'all', q = '') =>
     req<{ total: number; items: BrollItem[] }>(
       `/api/video/broll?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`
     ),
+
   visionIngestBroll: async (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
-    return req<{ approved: boolean; ingested: boolean; qc: Record<string, unknown> }>(
-      '/api/video/broll/vision-ingest',
-      { method: 'POST', body: fd }
-    )
+    return req<{ approved: boolean; qc?: Record<string, unknown> }>('/api/video/broll/vision-ingest', {
+      method: 'POST',
+      body: fd,
+    })
   },
-  listTranscripts: () =>
-    req<{
-      transcripts: Array<{ path: string; label: string }>
-    }>('/api/video/transcripts'),
-  getPhase0Samples: () => req<Phase0Samples>('/api/video/phase0-samples'),
+
   mediaUrl: (runId: string, relPath: string, bust?: string | number) =>
     `/api/video/runs/${encodeURIComponent(runId)}/media/${relPath}${bust ? `?t=${bust}` : ''}`,
 }

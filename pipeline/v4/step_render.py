@@ -15,7 +15,17 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .common import analyze_wav_metrics, load_profile, load_voice_preset, resolve_repo_path, set_step_status
+from .common import (
+    analyze_wav_metrics,
+    analyze_wav_windows,
+    atomic_write_json,
+    load_profile,
+    load_voice_preset,
+    resolve_repo_path,
+    set_step_status,
+)
+from .studio_config import load_studio_settings
+from .version_store import apply_subtitle_overrides
 
 
 def ffprobe_json(path: pathlib.Path) -> dict[str, Any]:
@@ -67,7 +77,10 @@ def run_render_step(
     t0 = time.perf_counter()
     try:
         script = json.loads((run_dir / "script.json").read_text(encoding="utf-8"))
-        subs_data = json.loads((run_dir / "subtitles_aligned.json").read_text(encoding="utf-8"))
+        subs_raw = json.loads((run_dir / "subtitles_aligned.json").read_text(encoding="utf-8"))
+        ov_path = run_dir / "subtitle_overrides.json"
+        subs_ov = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else None
+        subs_data = apply_subtitle_overrides(subs_raw, subs_ov) or subs_raw
         broll_plan = json.loads((run_dir / "broll_plan.json").read_text(encoding="utf-8"))
         voice_meta = json.loads((run_dir / "voice_meta.json").read_text(encoding="utf-8"))
         voice_preset = load_voice_preset(profile)
@@ -145,13 +158,15 @@ def run_render_step(
         render_py = resolve_repo_path(profile["paths"]["render_py"])
         subprocess.run([sys.executable, str(render_py), str(tl_path), str(final_mp4)], check=True, stdin=subprocess.DEVNULL)
 
-        # Verify A/V sync & audio loudness
-        chk_wav = run_dir / "final_check_16s.wav"
+        # Verify A/V sync & FULL-FILM audio loudness (replaces legacy 16s-only check)
+        chk_wav = run_dir / "final_check_full.wav"
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final_mp4), "-t", "16", "-vn", "-ac", "1", "-ar", "44100", str(chk_wav)],
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final_mp4), "-vn", "-ac", "1", "-ar", "44100", str(chk_wav)],
             check=True,
         )
         aud_m = analyze_wav_metrics(chk_wav)
+        aud_windows = analyze_wav_windows(chk_wav, window_sec=15.0)
+        chk_wav.unlink(missing_ok=True)
         v_info = ffprobe_json(run_dir / "voice.wav")
         f_info = ffprobe_json(final_mp4)
         voice_dur = float(v_info["format"]["duration"])
@@ -168,14 +183,25 @@ def run_render_step(
         body_sec = max(0.1, cta_start)
         avatar_sec = max(0.0, body_sec - broll_sec)
 
-        warnings = []
+        qa_cfg = load_studio_settings().get("audio_qa", {})
+        hard_warnings: list[str] = []
+        soft_warnings: list[str] = []
         if dur_diff > 0.12 or av_diff > 0.12:
-            warnings.append(f"Sync drift: dur_diff={dur_diff:.3f}s av_diff={av_diff:.3f}s")
+            hard_warnings.append(f"音画同步偏差超限: dur_diff={dur_diff:.3f}s av_diff={av_diff:.3f}s")
         if aud_m["clips"] > 0:
-            warnings.append(f"Audio clipping: {aud_m['clips']} samples")
-        if not (-17.5 <= aud_m["rms_db"] <= -14.2):
-            warnings.append(f"Final RMS out of target range: {aud_m['rms_db']} dB")
+            hard_warnings.append(f"全片音频削波: {aud_m['clips']} samples")
+        if not (float(qa_cfg.get("hard_rms_min_db", -18.5)) <= aud_m["rms_db"] <= float(qa_cfg.get("hard_rms_max_db", -13.5))):
+            hard_warnings.append(f"全片响度严重越界: {aud_m['rms_db']} dB")
+        elif not (float(qa_cfg.get("soft_rms_min_db", -17.5)) <= aud_m["rms_db"] <= float(qa_cfg.get("soft_rms_max_db", -14.2))):
+            soft_warnings.append(f"全片响度轻微偏离目标区: {aud_m['rms_db']} dB")
 
+        for win in aud_windows:
+            if win["clips"] > 0:
+                hard_warnings.append(f"窗口 {win['start_sec']:.0f}-{win['end_sec']:.0f}s 削波 ({win['clips']})")
+            if win["rms_db"] < -35.0:
+                hard_warnings.append(f"窗口 {win['start_sec']:.0f}-{win['end_sec']:.0f}s 疑似丢音 (rms={win['rms_db']}dB)")
+
+        warnings = hard_warnings + soft_warnings
         exported_path = None
         if export_dir:
             export_dir.mkdir(parents=True, exist_ok=True)
@@ -185,6 +211,7 @@ def run_render_step(
             exported_path = str(dst)
 
         report = {
+            "schema_version": "v4.2_full_film",
             "mode": "preview" if preview_no_lipsync else "final",
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "voice_dur": round(voice_dur, 3),
@@ -196,15 +223,18 @@ def run_render_step(
             "subtitles_count": len(tl["subtitles"]),
             "visuals_count": len(tl["visuals"]),
             "final_audio": aud_m,
+            "audio_windows": aud_windows,
             "final_size_mb": round(final_mp4.stat().st_size / (1024 * 1024), 2),
             "contact_jpg": str(contact_jpg),
             "final_mp4": str(final_mp4),
             "exported_path": exported_path,
+            "hard_warnings": hard_warnings,
+            "soft_warnings": soft_warnings,
             "warnings": warnings,
-            "pass": len(warnings) == 0,
+            "pass": len(hard_warnings) == 0,
         }
-        verify_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        set_step_status(run_dir, "render", "done" if report["pass"] else "waiting_review", summary=report)
+        atomic_write_json(verify_path, report)
+        set_step_status(run_dir, "render", "done" if report["pass"] else "failed", summary=report, error="; ".join(hard_warnings) if hard_warnings else None)
         print(
             f"[render DONE] {final_mp4.name} ({report['final_size_mb']}MB, {final_dur:.2f}s, "
             f"RMS={aud_m['rms_db']}dB, clips={aud_m['clips']}, av_diff={av_diff:.3f}s)",

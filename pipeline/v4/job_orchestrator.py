@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Persistent Job Queue, Crash/Restart Recovery, Livestream Batch Creation, and Auto-Produce Orchestrator."""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import threading
+import time
+import uuid
+from typing import Any
+
+from .broll_manager import run_broll_step
+from .common import (
+    atomic_write_json,
+    compute_script_hash,
+    init_or_load_state,
+    is_legacy_archived_state,
+    load_profile,
+    read_state_readonly,
+    update_state_atomic,
+    utc_now_iso,
+)
+from .rework_engine import ReworkOverflowError, execute_rework_plan
+from .step_audio import run_audio_step
+from .step_lipsync import run_lipsync_step
+from .step_render import run_render_step
+from .step_script_gen import (
+    _extract_transcript_excerpt,
+    generate_script_three_stage,
+    mine_topics_from_transcript,
+)
+from .studio_config import get_transcript_roots, load_studio_settings
+from .version_store import snapshot_current_to_version
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+class StudioJobManager:
+    """Thread-safe persistent job orchestrator with restart recovery, concurrency cap, and idempotency."""
+
+    def __init__(self, runs_root: pathlib.Path) -> None:
+        self.runs_root = runs_root.resolve()
+        self.queue_file = self.runs_root / "_studio_jobs.json"
+        self._lock = threading.Lock()
+        self._active_threads: dict[str, threading.Thread] = {}
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._idempotency: dict[str, str] = {}
+        settings = load_studio_settings()
+        max_c = max(1, int((settings.get("concurrency") or {}).get("max_concurrent_jobs", 2)))
+        self._sem = threading.Semaphore(max_c)
+        self._load_persisted_jobs()
+
+    def _load_persisted_jobs(self) -> None:
+        if not self.queue_file.is_file():
+            return
+        try:
+            data = json.loads(self.queue_file.read_text(encoding="utf-8"))
+            self._jobs = data.get("jobs") or {}
+        except Exception:
+            self._jobs = {}
+
+    def _persist_jobs_unlocked(self) -> None:
+        self.runs_root.mkdir(parents=True, exist_ok=True)
+        # Keep recent 60 jobs
+        items = list(self._jobs.items())[-60:]
+        self._jobs = dict(items)
+        atomic_write_json(self.queue_file, {"updated_at": utc_now_iso(), "jobs": self._jobs})
+
+    def recover_orphaned_jobs(self) -> list[str]:
+        """Scan persisted jobs & non-archived runs on startup; mark dead-PID running jobs as recoverable failed."""
+        recovered: list[str] = []
+        current_pid = os.getpid()
+
+        with self._lock:
+            changed = False
+            for jid, j in self._jobs.items():
+                if j.get("status") in ("queued", "running"):
+                    jpid = j.get("pid")
+                    if jpid != current_pid or jid not in self._active_threads:
+                        j["status"] = "failed"
+                        j["finished_at"] = utc_now_iso()
+                        j["error"] = "服务重启导致任务中断，可重试继续"
+                        recovered.append(jid)
+                        changed = True
+            if changed:
+                self._persist_jobs_unlocked()
+
+        if self.runs_root.is_dir():
+            for sp in self.runs_root.rglob("state.json"):
+                run_dir = sp.parent
+                if run_dir.name.startswith("_"):
+                    continue
+                st = read_state_readonly(run_dir)
+                if not st or is_legacy_archived_state(st):
+                    continue
+                rstatus = st.get("review_status")
+                aj = st.get("active_job")
+                if rstatus in ("producing", "reworking") or (aj and aj.get("status") == "running"):
+                    aj_pid = (aj or {}).get("pid")
+                    if aj_pid != current_pid or not _pid_alive(aj_pid):
+                        prev_stage = (aj or {}).get("stage") or "unknown"
+
+                        def _mark_recovered(s: dict[str, Any]) -> None:
+                            s["review_status"] = "failed"
+                            s["active_job"] = None
+                            s["error_info"] = {
+                                "stage": prev_stage,
+                                "message_zh": "服务重启导致制作中断，已完成步骤已保留，点击重试可从断点继续",
+                                "raw_error": "orphaned_active_job_on_restart",
+                                "recoverable": True,
+                                "occurred_at": utc_now_iso(),
+                            }
+
+                        update_state_atomic(run_dir, _mark_recovered)
+                        recovered.append(run_dir.name)
+        return recovered
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            return json.loads(json.dumps(j)) if j else None
+
+    def list_batch_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            out = [
+                json.loads(json.dumps(j))
+                for j in self._jobs.values()
+                if j.get("kind") == "livestream_batch"
+            ]
+            out.sort(key=lambda x: x.get("started_at") or "", reverse=True)
+            return out[:15]
+
+    def get_active_job_for_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            for j in reversed(list(self._jobs.values())):
+                if j.get("run_id") == run_id and j.get("status") in ("queued", "running"):
+                    return json.loads(json.dumps(j))
+            return None
+
+    def _update_job(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if not j:
+                return
+            j.update(fields)
+            self._persist_jobs_unlocked()
+
+    def _append_log(self, job_id: str, msg: str) -> None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            if not j:
+                return
+            logs = j.setdefault("logs", [])
+            logs.append(f"[{utc_now_iso()[-9:-1]}] {msg}")
+            if len(logs) > 200:
+                j["logs"] = logs[-150:]
+            self._persist_jobs_unlocked()
+
+    def submit_auto_produce(
+        self,
+        run_id: str,
+        run_dir: pathlib.Path,
+        idempotency_key: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Submit background auto-produce job (only after script review approval & lock!)."""
+        st = read_state_readonly(run_dir)
+        if not st or not st.get("script_locked") or not st.get("approved_script_rev"):
+            raise PermissionError("文案尚未通过审核并锁定，禁止进入自动出片流程")
+
+        with self._lock:
+            existing_jid = self._idempotency.get(idempotency_key)
+            if existing_jid and existing_jid in self._jobs:
+                ej = self._jobs[existing_jid]
+                if ej.get("status") in ("queued", "running", "done"):
+                    return json.loads(json.dumps(ej))
+            for j in self._jobs.values():
+                if j.get("run_id") == run_id and j.get("status") in ("queued", "running"):
+                    return json.loads(json.dumps(j))
+
+            job_id = f"prod_{uuid.uuid4().hex[:8]}"
+            job = {
+                "job_id": job_id,
+                "kind": "auto_produce",
+                "run_id": run_id,
+                "status": "queued",
+                "stage": "queued",
+                "progress_label": "排队等待制作",
+                "pid": os.getpid(),
+                "idempotency_key": idempotency_key,
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "error": None,
+                "logs": [],
+            }
+            self._jobs[job_id] = job
+            self._idempotency[idempotency_key] = job_id
+            self._persist_jobs_unlocked()
+
+        def _set_run_stage(stage: str, label: str) -> None:
+            self._update_job(job_id, status="running", stage=stage, progress_label=label)
+            self._append_log(job_id, label)
+
+            def _mut(s: dict[str, Any]) -> None:
+                s["review_status"] = "producing"
+                s["active_job"] = {
+                    "job_id": job_id,
+                    "type": "auto_produce",
+                    "status": "running",
+                    "stage": stage,
+                    "progress_label": label,
+                    "pid": os.getpid(),
+                    "started_at": job["started_at"],
+                }
+
+            update_state_atomic(run_dir, _mut)
+
+        def _worker() -> None:
+            with self._sem:
+                profile = load_profile()
+                try:
+                    _set_run_stage("audio", "正在配音与音频质检")
+                    run_audio_step(run_dir, profile, force=force, auto_heal=True)
+
+                    _set_run_stage("broll", "正在匹配实拍画面")
+                    run_broll_step(run_dir, profile, commit_usage=True, force=force)
+
+                    _set_run_stage("lipsync", "正在生成人物露脸口型")
+                    run_lipsync_step(run_dir, profile, force=force)
+
+                    _set_run_stage("render", "正在合成成片并做全片校验")
+                    verify = run_render_step(run_dir, profile, export_dir=None, force=True)
+                    if not verify.get("pass"):
+                        raise RuntimeError(f"全片校验未通过：{'; '.join(verify.get('hard_warnings') or [])}")
+
+                    # Snapshot as v1 (NEVER auto-approve or auto-export!)
+                    snapshot_current_to_version(run_dir, 1, rework_summary={"origin": "auto_produce"}, overwrite=True)
+
+                    def _done_mut(s: dict[str, Any]) -> None:
+                        s["video_version"] = max(1, int(s.get("video_version") or 0))
+                        s["review_status"] = "video_pending"
+                        s["active_job"] = None
+                        s["error_info"] = None
+
+                    update_state_atomic(run_dir, _done_mut)
+                    self._update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        progress_label="已生成 v1，等待成片审核",
+                        finished_at=utc_now_iso(),
+                    )
+                except Exception as e:
+                    err_msg = str(e)
+                    cur_stage = (self.get_job(job_id) or {}).get("stage") or "unknown"
+
+                    def _fail_mut(s: dict[str, Any]) -> None:
+                        s["review_status"] = "failed"
+                        s["active_job"] = None
+                        s["error_info"] = {
+                            "stage": cur_stage,
+                            "message_zh": _friendly_error_zh(cur_stage, err_msg),
+                            "raw_error": err_msg,
+                            "recoverable": True,
+                            "occurred_at": utc_now_iso(),
+                        }
+
+                    update_state_atomic(run_dir, _fail_mut)
+                    self._update_job(
+                        job_id,
+                        status="failed",
+                        error=err_msg,
+                        progress_label="制作异常已暂停",
+                        finished_at=utc_now_iso(),
+                    )
+                    self._append_log(job_id, f"[失败] {err_msg}")
+                finally:
+                    with self._lock:
+                        self._active_threads.pop(job_id, None)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        with self._lock:
+            self._active_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or {}
+
+    def submit_rework(
+        self,
+        run_id: str,
+        run_dir: pathlib.Path,
+        plan: dict[str, Any],
+        idempotency_key: str,
+        allow_overflow_recompute: bool = False,
+    ) -> dict[str, Any]:
+        """Submit background consolidated rework job producing v(N+1) without touching previous versions."""
+        with self._lock:
+            existing_jid = self._idempotency.get(idempotency_key)
+            if existing_jid and existing_jid in self._jobs:
+                ej = self._jobs[existing_jid]
+                if ej.get("status") in ("queued", "running", "done"):
+                    return json.loads(json.dumps(ej))
+            for j in self._jobs.values():
+                if j.get("run_id") == run_id and j.get("status") in ("queued", "running"):
+                    raise RuntimeError("当前视频已有任务正在运行，请等待完成后再提交返工")
+
+            job_id = f"rwk_{uuid.uuid4().hex[:8]}"
+            job = {
+                "job_id": job_id,
+                "kind": "rework",
+                "run_id": run_id,
+                "status": "queued",
+                "stage": "queued",
+                "progress_label": "排队等待返工",
+                "pid": os.getpid(),
+                "idempotency_key": idempotency_key,
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "error": None,
+                "overflow_required": None,
+                "logs": [],
+            }
+            self._jobs[job_id] = job
+            self._idempotency[idempotency_key] = job_id
+            self._persist_jobs_unlocked()
+
+        def _prog(stage: str, label: str) -> None:
+            self._update_job(job_id, status="running", stage=stage, progress_label=label)
+            self._append_log(job_id, label)
+
+            def _mut(s: dict[str, Any]) -> None:
+                s["review_status"] = "reworking"
+                s["active_job"] = {
+                    "job_id": job_id,
+                    "type": "rework",
+                    "status": "running",
+                    "stage": stage,
+                    "progress_label": label,
+                    "pid": os.getpid(),
+                    "started_at": job["started_at"],
+                }
+
+            update_state_atomic(run_dir, _mut)
+
+        def _worker() -> None:
+            with self._sem:
+                profile = load_profile()
+                try:
+                    _prog("rework", "正在执行局部返工")
+                    res = execute_rework_plan(
+                        run_dir,
+                        plan,
+                        profile,
+                        allow_overflow_recompute=allow_overflow_recompute,
+                        progress_cb=_prog,
+                    )
+                    self._update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        progress_label=f"已生成 {res['new_version']}，待成片审核",
+                        result=res,
+                        finished_at=utc_now_iso(),
+                    )
+                except ReworkOverflowError as oe:
+                    def _ov_mut(s: dict[str, Any]) -> None:
+                        s["review_status"] = "video_pending"
+                        s["active_job"] = None
+
+                    update_state_atomic(run_dir, _ov_mut)
+                    self._update_job(
+                        job_id,
+                        status="needs_confirm",
+                        stage="overflow",
+                        progress_label="配音超长需确认重算后续口型",
+                        error=str(oe),
+                        overflow_required={
+                            "message": str(oe),
+                            "overflow_details": oe.overflow_details,
+                            "affected_anchors": oe.affected_anchors,
+                            "est_extra_cost_cny": oe.est_extra_cost_cny,
+                        },
+                        finished_at=utc_now_iso(),
+                    )
+                except Exception as e:
+                    err_msg = str(e)
+
+                    def _fail_mut(s: dict[str, Any]) -> None:
+                        # Previous version remains intact and playable!
+                        s["review_status"] = "video_pending" if (s.get("video_version") or 0) > 0 else "failed"
+                        s["active_job"] = None
+                        s["error_info"] = {
+                            "stage": "rework",
+                            "message_zh": f"返工未完成，已自动保留上一版本成片：{err_msg}",
+                            "raw_error": err_msg,
+                            "recoverable": True,
+                            "occurred_at": utc_now_iso(),
+                        }
+
+                    update_state_atomic(run_dir, _fail_mut)
+                    self._update_job(
+                        job_id,
+                        status="failed",
+                        error=err_msg,
+                        progress_label="返工失败（已保留旧版）",
+                        finished_at=utc_now_iso(),
+                    )
+                finally:
+                    with self._lock:
+                        self._active_threads.pop(job_id, None)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        with self._lock:
+            self._active_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or {}
+
+    def submit_livestream_batch(
+        self,
+        transcript_path: pathlib.Path,
+        num_topics: int,
+        exclude_titles: list[str],
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Mine topics from an existing livestream transcript and generate scripts one by one into review queue."""
+        tpath = transcript_path.resolve()
+        roots = [r.resolve() for r in get_transcript_roots()]
+        if not tpath.is_file() or not any(str(tpath).startswith(str(r)) for r in roots):
+            raise ValueError("所选直播文字稿不在允许的本地目录中或文件不存在")
+        if len(tpath.read_text(encoding="utf-8", errors="ignore").strip()) < 200:
+            raise ValueError("所选直播文字稿内容过短，无法提取有效原话依据")
+
+        with self._lock:
+            existing_jid = self._idempotency.get(idempotency_key)
+            if existing_jid and existing_jid in self._jobs:
+                ej = self._jobs[existing_jid]
+                if ej.get("status") in ("queued", "running"):
+                    return json.loads(json.dumps(ej))
+
+            live_slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", tpath.parent.name)[:18]
+            batch_id = f"live_{live_slug}_{time.strftime('%m%d_%H%M')}"
+            job_id = f"batch_{uuid.uuid4().hex[:8]}"
+            job = {
+                "job_id": job_id,
+                "kind": "livestream_batch",
+                "batch_id": batch_id,
+                "live_name": tpath.parent.name,
+                "transcript_path": str(tpath),
+                "num_topics": num_topics,
+                "status": "queued",
+                "stage": "mining",
+                "progress_label": "正在从直播中提炼选题",
+                "pid": os.getpid(),
+                "idempotency_key": idempotency_key,
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "created_runs": [],
+                "failed_topics": [],
+                "error": None,
+                "logs": [],
+            }
+            self._jobs[job_id] = job
+            self._idempotency[idempotency_key] = job_id
+            self._persist_jobs_unlocked()
+
+        def _worker() -> None:
+            with self._sem:
+                profile = load_profile()
+                batch_dir = self.runs_root / batch_id
+                batch_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    self._update_job(job_id, status="running", stage="mining", progress_label=f"正在提炼「{tpath.parent.name}」的选题")
+                    mined = mine_topics_from_transcript(
+                        tpath,
+                        batch_dir / "_mined",
+                        num_topics=num_topics,
+                        exclude_titles=exclude_titles,
+                    )
+                    topics = mined.get("topics") or []
+                    if not topics:
+                        raise RuntimeError("未能从本场直播提取到有效选题")
+
+                    total = len(topics)
+                    for idx, t in enumerate(topics, start=1):
+                        tid = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", str(t.get("topic_id") or f"topic_{idx:02d}"))[:28]
+                        run_dir = batch_dir / tid
+                        n = 2
+                        while run_dir.exists():
+                            run_dir = batch_dir / f"{tid}_{n}"
+                            n += 1
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        line_ranges = t.get("line_ranges") or []
+                        valid_pairs = [(int(p[0]), int(p[1])) for p in line_ranges if isinstance(p, list) and len(p) == 2]
+                        evidence = _extract_transcript_excerpt(tpath, valid_pairs) if valid_pairs else ""
+
+                        source_meta = {
+                            "transcript_path": str(tpath),
+                            "live_name": tpath.parent.name,
+                            "batch_id": batch_id,
+                            "line_ranges": [list(p) for p in valid_pairs],
+                        }
+                        brief = f"{t.get('title_line1', '')} / {t.get('title_line2', '')}\n钩子：{t.get('hook', '')}\n要点：{'；'.join(t.get('core_points') or [])}"
+                        topic_obj = {
+                            "topic_id": run_dir.name,
+                            "title_line1": t.get("title_line1", ""),
+                            "title_line2": t.get("title_line2", ""),
+                            "hook": t.get("hook", ""),
+                            "core_points": t.get("core_points") or [],
+                            "audience": t.get("audience", ""),
+                            "topic_brief": brief,
+                            "transcript": str(tpath),
+                            "line_ranges": [list(p) for p in valid_pairs],
+                            "created_at": utc_now_iso(),
+                        }
+                        atomic_write_json(run_dir / "topic.json", topic_obj)
+                        init_or_load_state(
+                            run_dir,
+                            topic_id=run_dir.name,
+                            profile_id=profile["account_id"],
+                            review_status="script_pending",
+                            source=source_meta,
+                            is_archived=False,
+                        )
+                        self._update_job(
+                            job_id,
+                            stage="writing",
+                            progress_label=f"正在生成第 {idx}/{total} 篇口播稿",
+                        )
+
+                        if len(evidence.strip()) < 30:
+                            # Never fabricate evidence!
+                            def _no_ev(s: dict[str, Any]) -> None:
+                                s["review_status"] = "failed"
+                                s["error_info"] = {
+                                    "stage": "script",
+                                    "message_zh": "该选题缺少有效直播原话区间，已停止生成（拒绝凭空编造）",
+                                    "raw_error": "missing_valid_line_ranges",
+                                    "recoverable": True,
+                                    "occurred_at": utc_now_iso(),
+                                }
+
+                            update_state_atomic(run_dir, _no_ev)
+                            with self._lock:
+                                self._jobs[job_id]["failed_topics"].append({"run_dir": str(run_dir), "reason": "缺少有效直播原话依据"})
+                                self._persist_jobs_unlocked()
+                            continue
+
+                        try:
+                            script = generate_script_three_stage(
+                                topic_brief=brief,
+                                evidence_quotes=evidence,
+                                out_run_dir=run_dir,
+                                profile=profile,
+                                model="deepseek-flash",
+                            )
+                            shash = compute_script_hash(script)
+
+                            def _ready(s: dict[str, Any]) -> None:
+                                s["review_status"] = "script_pending"
+                                s["script_rev"] = 1
+                                s["script_hash"] = shash
+                                s["error_info"] = None
+
+                            update_state_atomic(run_dir, _ready)
+                            with self._lock:
+                                self._jobs[job_id]["created_runs"].append(f"{batch_id}__{run_dir.name}")
+                                self._persist_jobs_unlocked()
+                        except Exception as te:
+                            def _tfail(s: dict[str, Any]) -> None:
+                                s["review_status"] = "failed"
+                                s["error_info"] = {
+                                    "stage": "script",
+                                    "message_zh": f"写稿失败，可单独点击重试：{te}",
+                                    "raw_error": str(te),
+                                    "recoverable": True,
+                                    "occurred_at": utc_now_iso(),
+                                }
+
+                            update_state_atomic(run_dir, _tfail)
+                            with self._lock:
+                                self._jobs[job_id]["failed_topics"].append({"run_dir": str(run_dir), "reason": str(te)})
+                                self._persist_jobs_unlocked()
+
+                    self._update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        progress_label=f"本批完成：已生成 {len(self._jobs[job_id]['created_runs'])} 条待审文案",
+                        finished_at=utc_now_iso(),
+                    )
+                except Exception as e:
+                    self._update_job(
+                        job_id,
+                        status="failed",
+                        error=str(e),
+                        progress_label=f"提炼失败：{e}",
+                        finished_at=utc_now_iso(),
+                    )
+                finally:
+                    with self._lock:
+                        self._active_threads.pop(job_id, None)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        with self._lock:
+            self._active_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or {}
+
+
+def _friendly_error_zh(stage: str, raw_error: str) -> str:
+    low = raw_error.lower()
+    if "balance" in low or "insufficient" in low or "余额" in raw_error:
+        return "外部服务余额不足，制作已暂停，充值后可从断点重试"
+    if stage == "audio":
+        return f"配音或音频质检未通过（未进入付费对口型）：{raw_error}"
+    if stage == "broll":
+        return f"实拍素材匹配异常：{raw_error}"
+    if stage == "lipsync":
+        return f"人物口型生成中断（已记录任务号，重试将优先对账不盲目重发）：{raw_error}"
+    if stage == "render":
+        return f"成片合成或全片校验未通过：{raw_error}"
+    return f"制作中断：{raw_error}"

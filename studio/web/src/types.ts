@@ -1,5 +1,3 @@
-export type NodeKey = 'topic' | 'script' | 'audio' | 'broll' | 'lipsync' | 'render'
-export type StepStatus = 'pending' | 'running' | 'waiting_review' | 'done' | 'failed'
 export type ReviewStatus =
   | 'script_pending'
   | 'script_rejected'
@@ -9,26 +7,47 @@ export type ReviewStatus =
   | 'approved'
   | 'failed'
 
+export interface VideoVersion {
+  version: string
+  version_num: number
+  file: string
+  voice_file?: string | null
+  size_mb: number
+  created_at?: string | null
+  rework_summary?: Record<string, unknown> | null
+  has_snapshot?: boolean
+}
+
+export interface ActiveJobInfo {
+  job_id: string
+  kind?: string
+  type?: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'needs_confirm'
+  stage?: string
+  progress_label?: string
+  started_at?: string | null
+  finished_at?: string | null
+  error?: string | null
+  overflow_required?: {
+    message: string
+    affected_anchors: string[]
+    est_extra_cost_cny: number
+  } | null
+  logs?: string[]
+}
+
+export interface ErrorInfo {
+  stage: string
+  message_zh: string
+  raw_error?: string
+  recoverable?: boolean
+  occurred_at?: string
+}
+
 export interface NodeSummary {
-  status: StepStatus
+  status: string
   metric: string
   warn_count?: number
-}
-
-export interface JobSnapshot {
-  job_key: string
-  action: string
-  status: 'running' | 'done' | 'failed'
-  started_at: string
-  finished_at: string | null
-  exit_code: number | null
-  logs: string[]
-}
-
-export interface VideoVersionInfo {
-  version: string
-  file: string
-  size_mb: number
 }
 
 export interface RunSummary {
@@ -38,27 +57,58 @@ export interface RunSummary {
   live_name: string
   is_archived: boolean
   review_status: ReviewStatus
+  script_rev: number
+  approved_script_rev: number | null
+  script_locked: boolean
+  script_hash?: string | null
+  video_version: number
+  approved_video_version: number | null
+  approved_at?: string | null
+  exported_path?: string | null
   spoken_chars: number
   duration_sec: number
-  versions: VideoVersionInfo[]
+  versions: VideoVersion[]
   has_cover: boolean
   cover_url: string | null
   title_line1: string
   title_line2: string
   overall_status: string
   cost_total: number
-  updated_at: string
-  nodes: Record<NodeKey, NodeSummary>
-  active_job: JobSnapshot | null
+  updated_at: string | null
+  active_job: ActiveJobInfo | null
+  error_info: ErrorInfo | null
+  nodes: {
+    topic: NodeSummary
+    script: NodeSummary
+    audio: NodeSummary
+    broll: NodeSummary
+    lipsync: NodeSummary
+    render: NodeSummary
+  }
+}
+
+export interface BatchJob {
+  job_id: string
+  batch_id: string
+  live_name: string
+  num_topics: number
+  status: 'queued' | 'running' | 'done' | 'failed'
+  stage: string
+  progress_label: string
+  started_at?: string | null
+  finished_at?: string | null
+  created_runs: string[]
+  failed_topics: { run_dir: string; reason: string }[]
+  error?: string | null
 }
 
 export interface ScriptSegment {
   id: string
   text: string
-  guide_text: string | null
+  guide_text?: string | null
   visual_type: 'avatar' | 'broll_full'
-  broll_tags: string[]
-  highlight: string[]
+  broll_tags?: string[]
+  highlight?: string[]
   est_duration_sec?: number
 }
 
@@ -67,92 +117,162 @@ export interface ScriptDoc {
   tagline?: string
   segments: ScriptSegment[]
   tts_text_full?: string
-  generated_by?: Record<string, unknown>
 }
 
-export interface BrollShotDetail {
-  seg_id: string
-  asset_id: string
-  asset_type: 'video' | 'photo'
-  src: string
-  motion: string
-  start: number
-  end: number
-  tags: string[]
-  description: string
-}
-
-export interface SourceQuoteExcerpt {
+export interface SourceExcerpt {
   line_start: number
   line_end: number
   text: string
+  full_text?: string
+}
+
+export interface SubtitleItem {
+  start: number
+  end: number
+  text: string
+  seg_id?: string
+  highlight?: string[]
+  overridden?: boolean
+}
+
+export interface BrollShotDetail {
+  shot_idx?: number
+  seg_id?: string
+  start: number
+  end: number
+  asset_id: string
+  asset_type: 'video' | 'photo'
+  src: string
+  motion?: string
+  description?: string
+  tags?: string[]
+}
+
+export interface ReworkItem {
+  id: string
+  kind: 'executable' | 'unsupported' | 'need_clarification'
+  time_sec?: number | null
+  seg_id?: string | null
+  action?: string
+  label: string
+  params?: Record<string, unknown>
+  scope_desc?: string
+  est_cost_cny?: number
+  warnings?: string[]
+  reason?: string
+  alternatives?: Array<{
+    label: string
+    action?: string
+    action_hint?: string
+    time_sec?: number
+    params?: Record<string, unknown>
+  }>
+  question?: string
+  options?: string[]
+}
+
+export interface ReworkPlan {
+  executable_items: ReworkItem[]
+  unsupported_items: ReworkItem[]
+  clarification_items: ReworkItem[]
+  merged_summary: {
+    edit_title?: { line1: string; line2: string } | null
+    swap_broll_shots: number[]
+    reroll_audio_paras: number[]
+    edit_subtitle_indices: number[]
+    patch_lipsync_segs: string[]
+    realign_subtitles: boolean
+    render_count: number
+  }
+  est_cost_cny: number
+  needs_budget_confirm: boolean
+  budget_confirm_threshold_cny: number
+}
+
+export interface ScriptRevisionEntry {
+  rev: number
+  script_hash: string
+  note: string
+  saved_at: string
+  title?: { line1?: string; line2?: string }
 }
 
 export interface RunDetail extends RunSummary {
+  active_version: string | null
+  active_video_file: string | null
+  active_voice_file: string | null
   run_dir: string
+  state: Record<string, unknown> | null
   topic: {
     topic_id?: string
     title_line1?: string
     title_line2?: string
+    hook?: string
+    core_points?: string[]
+    audience?: string
     topic_brief?: string
     transcript?: string
     line_ranges?: number[][]
   }
   source_quotes: {
     live_name: string
+    transcript_path?: string | null
     line_ranges: number[][]
-    excerpts: SourceQuoteExcerpt[]
+    excerpts: SourceExcerpt[]
   }
   script: ScriptDoc | null
+  script_revisions: ScriptRevisionEntry[]
   voice_meta: {
     total_duration: number
-    paragraphs: Array<{ para_id: string; seg_ids: string[]; start: number; end: number; duration: number }>
+    paragraphs: { para_id: string; start: number; end: number; duration: number; speed: number; seg_ids: string[] }[]
   } | null
   audio_qa: {
     overall: string
+    has_hard_defect?: boolean
+    hard_defects?: string[]
+    soft_hints?: string[]
     warnings: string[]
-    voice_metrics: { duration_sec: number; rms_db: number; peak_db: number; clips: number }
-    paragraphs: Array<{
+    voice_metrics: { rms_db: number; peak_db: number; clips: number; duration_sec: number }
+    paragraphs: {
       para_id: string
       start: number
       end: number
       status: string
+      hard_defects?: string[]
+      soft_hints?: string[]
       warnings: string[]
-      metrics: {
-        duration_sec: number
-        rms_db: number
-        peak_db: number
-        max_hf_spike: number
-        bands_db: { low_80_250: number }
-      }
-    }>
+      asr_text?: string
+    }[]
   } | null
   subtitles_aligned: {
-    seg_timings: Record<string, { start: number; end: number; duration: number }>
-    subtitles: Array<{ seg_id: string; text: string; start: number; end: number; highlight?: string[] }>
+    seg_timings: Record<string, { start: number; end: number }>
+    subtitles: SubtitleItem[]
+    has_overrides?: boolean
   } | null
   broll_plan: {
-    total_shots: number
     video_shots: number
     photo_shots: number
     details: BrollShotDetail[]
-  } | null
-  rh_summary: {
-    total_consumeMoney?: number
-    balance_after?: string
-    anchors?: string[]
+    visuals: { start: number; end: number; src: string; motion?: string }[]
   } | null
   verify_result: {
-    final_dur: number
+    pass: boolean
     final_size_mb: number
     av_diff: number
-    avatar_body_pct: number
-    broll_body_pct: number
-    pass: boolean
+    dur_diff: number
+    hard_warnings?: string[]
+    soft_warnings?: string[]
     warnings: string[]
-    final_audio: { rms_db: number; peak_db: number; clips: number }
+    exported_path?: string | null
   } | null
-  job: JobSnapshot | null
+  rework_history: Array<{
+    version: string
+    items: ReworkItem[]
+    est_cost_cny?: number
+    created_at?: string
+  }>
+  rework_draft: ReworkItem[]
+  job: ActiveJobInfo | null
   files: {
     voice_wav: boolean
     broll_preview: boolean
@@ -172,23 +292,59 @@ export interface BrollItem {
   thumb_url: string
 }
 
-export interface Phase0Samples {
-  selection_sample: {
-    orig: string
-    span: string
-    replacement: string
-    new_sentence: string
-  } | null
-  full_rewrite_sample: {
-    instruction: string
-    new_title: { line1: string; line2: string }
-    changed_count: number
-    full_segments: Array<{ id: string; type: 'avatar' | 'broll_full'; text: string }>
-  } | null
-  rework_intent_samples: Array<{
-    case: string
-    t_sec: number
-    feedback: string
-    parsed: { actions: Array<Record<string, unknown>> }
-  }>
+export interface TranscriptOption {
+  path: string
+  live_name: string
+  lines: number
+  valid: boolean
+  label: string
+}
+
+export interface AIRewriteSelectionResult {
+  ok: boolean
+  candidate_id: string
+  mode: 'selection'
+  base_script_rev: number
+  base_script_hash: string
+  seg_id: string
+  seg_idx: number
+  start_offset: number
+  end_offset: number
+  original_span: string
+  replacement_span: string
+  full_segment_before: string
+  full_segment_after: string
+  reason: string
+  candidate_script: ScriptDoc | null
+  validation_errors: string[]
+  est_cost_cny: number
+}
+
+export interface AIRewriteFullResult {
+  ok: boolean
+  candidate_id: string
+  mode: 'full'
+  base_script_rev: number
+  base_script_hash: string
+  candidate_script: ScriptDoc | null
+  changed_seg_ids: string[]
+  title_changed?: boolean
+  validation_errors: string[]
+  kept_original: boolean
+  est_cost_cny: number
+}
+
+export interface LocateResult {
+  valid: boolean
+  error?: string
+  time_sec?: number
+  seg_id?: string
+  seg_text?: string
+  para_idx?: number
+  sub_idx?: number | null
+  sub_text?: string
+  shot_idx?: number | null
+  is_avatar?: boolean
+  is_lipsync_anchor?: boolean
+  applicable_quick_actions?: string[]
 }
