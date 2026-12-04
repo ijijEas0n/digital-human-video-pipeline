@@ -96,7 +96,6 @@ def _discover_run_dirs() -> list[pathlib.Path]:
         if p.parent.name.startswith("_"):
             continue
         found.append(p.parent)
-    # Also include directories with script.json or topic.json
     seen = {d.resolve() for d in found}
     for name in ("script.json", "topic.json"):
         for p in RUNS_ROOT.rglob(name):
@@ -104,6 +103,10 @@ def _discover_run_dirs() -> list[pathlib.Path]:
             if d not in seen and not d.name.startswith("_"):
                 found.append(d)
                 seen.add(d)
+    # Include Phase 0 isolated copy (has real v1 & v2 videos for UI comparison)
+    p0_copy = (RUNS_ROOT / "_phase0_exp/t05_copy").resolve()
+    if p0_copy.is_dir() and p0_copy not in seen:
+        found.append(p0_copy)
     found.sort(key=lambda d: d.stat().st_mtime, reverse=True)
     return found
 
@@ -176,6 +179,49 @@ def _launch_cli_job(job_key: str, action: str, cmd: list[str]) -> dict[str, Any]
     return _get_job_snapshot(job_key) or {}
 
 
+DEFAULT_ZB7_TRANSCRIPT = pathlib.Path(
+    "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces/baoyan/01_transcription/主播版7/normalized.txt"
+)
+KNOWN_LINE_RANGES: dict[str, list[list[int]]] = {
+    "t05_ai_transfer": [[110, 130], [1705, 1770], [2040, 2075], [3260, 3295]],
+    "t05_copy": [[110, 130], [1705, 1770], [2040, 2075], [3260, 3295]],
+    "deepseek_benchmark_t05_ai_transfer": [[110, 130], [1705, 1770], [2040, 2075], [3260, 3295]],
+    "deepseek_benchmark_t04": [[1230, 1335], [2080, 2105], [2425, 2460]],
+    "deepseek_benchmark_t04_v2": [[1230, 1335], [2080, 2105], [2425, 2460]],
+    "deepseek_benchmark_t06_internship_trap": [[995, 1025], [1915, 1995]],
+    "deepseek_benchmark_t07_parents_top985": [[2625, 2725]],
+}
+
+
+def _load_source_quotes(run_dir: pathlib.Path, topic: dict[str, Any]) -> dict[str, Any]:
+    tpath = pathlib.Path(topic["transcript"]) if topic.get("transcript") else DEFAULT_ZB7_TRANSCRIPT
+    ranges = topic.get("line_ranges") or KNOWN_LINE_RANGES.get(run_dir.name) or []
+    live_name = tpath.parent.name if tpath.is_file() else "主播版7"
+    excerpts: list[dict[str, Any]] = []
+    if tpath.is_file() and ranges:
+        all_lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+        for pair in ranges[:4]:
+            if len(pair) != 2:
+                continue
+            a, b = max(1, int(pair[0])), min(len(all_lines), int(pair[1]))
+            snippet = " ".join(ln.strip() for ln in all_lines[a - 1 : b] if ln.strip())
+            if snippet:
+                excerpts.append({"line_start": a, "line_end": b, "text": snippet[:420]})
+    return {"live_name": live_name, "line_ranges": ranges, "excerpts": excerpts}
+
+
+def _detect_video_versions(run_dir: pathlib.Path) -> list[dict[str, Any]]:
+    versions: list[dict[str, Any]] = []
+    for fname, label in (("final_v1.mp4", "v1"), ("final_v2.mp4", "v2")):
+        p = run_dir / fname
+        if p.is_file():
+            versions.append({"version": label, "file": fname, "size_mb": round(p.stat().st_size / (1024 * 1024), 2)})
+    if not versions and (run_dir / "final.mp4").is_file():
+        p = run_dir / "final.mp4"
+        versions.append({"version": "v1", "file": "final.mp4", "size_mb": round(p.stat().st_size / (1024 * 1024), 2)})
+    return versions
+
+
 def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
     run_id = _encode_run_id(run_dir)
     state = _read_json(run_dir / "state.json") or init_or_load_state(run_dir)
@@ -203,11 +249,25 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
             return st
         return "done" if fallback_done else "pending"
 
-    # Compute crisp per-node telemetry badges (zero fluff)
     spoken_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", (script or {}).get("tts_text_full", ""))) if script else 0
     dur_s = round(float((voice_meta or {}).get("total_duration", 0.0)), 1) if voice_meta else 0.0
     rms_db = ((audio_qa or {}).get("voice_metrics") or {}).get("rms_db")
     audio_warns = len((audio_qa or {}).get("warnings") or [])
+    versions = _detect_video_versions(run_dir)
+    has_video = len(versions) > 0
+
+    # Derive business lifecycle status for Phase 1 UI (legacy tasks explicitly marked archived)
+    is_archived = not bool(state.get("review_status"))
+    review_status = state.get("review_status")
+    if not review_status:
+        if active_action:
+            review_status = "producing"
+        elif state.get("overall_status") == "failed":
+            review_status = "failed"
+        elif has_video:
+            review_status = "video_pending"
+        else:
+            review_status = "script_pending"
 
     nodes = {
         "topic": {
@@ -232,8 +292,8 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
             "metric": f"¥{float((rh or {}).get('total_consumeMoney', 0)):.2f}" if rh else ("已同步" if (run_dir / "avatar_synced.mp4").is_file() else "—"),
         },
         "render": {
-            "status": _node_status("render", {"run_render", "patch_para"}, (run_dir / "final.mp4").is_file()),
-            "metric": f"{verify.get('final_size_mb')}MB" if verify else ("已出片" if (run_dir / "final.mp4").is_file() else "—"),
+            "status": _node_status("render", {"run_render", "patch_para"}, has_video),
+            "metric": f"{verify.get('final_size_mb')}MB" if verify else ("已出片" if has_video else "—"),
         },
     }
 
@@ -241,6 +301,14 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "run_id": run_id,
         "name": run_dir.name,
         "batch": run_dir.parent.name if run_dir.parent != RUNS_ROOT else "root",
+        "live_name": "主播版7",
+        "is_archived": is_archived,
+        "review_status": review_status,
+        "spoken_chars": spoken_chars,
+        "duration_sec": dur_s,
+        "versions": versions,
+        "has_cover": has_video,
+        "cover_url": f"/api/video/runs/{run_id}/cover" if has_video else None,
         "title_line1": title_l1,
         "title_line2": title_l2,
         "overall_status": "running" if active_action else state.get("overall_status", "pending"),
@@ -266,11 +334,13 @@ def list_runs() -> dict[str, Any]:
 def get_run_detail(run_id: str) -> dict[str, Any]:
     run_dir = _resolve_run_dir(run_id)
     summary = _build_run_summary(run_dir)
+    topic = _read_json(run_dir / "topic.json") or {}
     return {
         **summary,
         "run_dir": str(run_dir),
         "state": _read_json(run_dir / "state.json"),
-        "topic": _read_json(run_dir / "topic.json") or {},
+        "topic": topic,
+        "source_quotes": _load_source_quotes(run_dir, topic),
         "script": _read_json(run_dir / "script.json"),
         "voice_meta": _read_json(run_dir / "voice_meta.json"),
         "audio_qa": _read_json(run_dir / "audio_qa.json"),
@@ -285,6 +355,40 @@ def get_run_detail(run_id: str) -> dict[str, Any]:
             "contact_jpg": (run_dir / "contact.jpg").is_file(),
             "final_mp4": (run_dir / "final.mp4").is_file(),
         },
+    }
+
+
+@app.get("/api/video/runs/{run_id}/cover")
+def serve_run_cover(run_id: str) -> FileResponse:
+    run_dir = _resolve_run_dir(run_id)
+    video = run_dir / "final_v2.mp4" if (run_dir / "final_v2.mp4").is_file() else (run_dir / "final.mp4")
+    if not video.is_file():
+        raise HTTPException(status_code=404, detail="Video not found")
+    THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = THUMB_CACHE_DIR / f"cover_{run_id}.jpg"
+    if not cached.is_file() or cached.stat().st_mtime < video.stat().st_mtime:
+        cap = cv2.VideoCapture(str(video))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 12)
+        ok, img = cap.read()
+        cap.release()
+        if not ok or img is None:
+            raise HTTPException(status_code=500, detail="Cover extraction failed")
+        h, w = img.shape[:2]
+        tw = 270
+        th = max(1, int(round(h * tw / float(w))))
+        cv2.imwrite(str(cached), cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA), [cv2.IMWRITE_JPEG_QUALITY, 86])
+    return FileResponse(str(cached), media_type="image/jpeg")
+
+
+@app.get("/api/video/phase0-samples")
+def get_phase0_samples() -> dict[str, Any]:
+    """Read-only Phase 0 real experiment samples for honest UI interaction preview (zero live API cost)."""
+    p0_bc = _read_json(RUNS_ROOT / "_phase0_exp/exp_0b_0c_results.json") or {}
+    p0_d = _read_json(RUNS_ROOT / "_phase0_exp/exp_0d_results.json") or {}
+    return {
+        "selection_sample": p0_d.get("exp_0b1_fixed"),
+        "full_rewrite_sample": p0_bc.get("exp_0b2_full_rewrite"),
+        "rework_intent_samples": p0_bc.get("exp_0c_rework_intent") or [],
     }
 
 

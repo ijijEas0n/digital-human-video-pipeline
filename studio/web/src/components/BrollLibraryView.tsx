@@ -78,7 +78,7 @@ export function BrollLibraryView() {
             className="flex h-8 items-center gap-1.5 rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
           >
             {uploading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-            上传体检入库
+            上传素材
           </button>
         </div>
       </div>
@@ -87,24 +87,25 @@ export function BrollLibraryView() {
         <div className="mx-6 mt-3 rounded-lg bg-[#161618] px-3 py-1.5 text-[12px] text-white">{msg}</div>
       )}
 
-      <div className="grid flex-1 grid-cols-2 gap-3 overflow-y-auto p-6 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+      <div className="grid flex-1 grid-cols-2 gap-3.5 overflow-y-auto p-6 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
         {items.map((item) => (
-          <div key={item.id} className="overflow-hidden rounded-[14px] border border-black/[0.08] bg-white">
-            <div className="relative aspect-[4/5] bg-[#efeff2]">
-              <img src={item.thumb_url} loading="lazy" className="h-full w-full object-cover" />
-              <span className="absolute top-2 left-2 rounded-full bg-black/75 px-2 py-0.5 text-[10px] font-medium text-white">
-                {item.type === 'video' ? `视频 ${item.duration_sec || ''}s` : '图片'}
-              </span>
-            </div>
-            <div className="p-2.5">
-              <div className="truncate font-mono text-[11px] font-semibold text-[#161618]">{item.id}</div>
-              <div className="mt-0.5 line-clamp-1 text-[11px] text-[#71717a]">{item.description}</div>
-              <div className="mt-1.5 flex flex-wrap gap-1">
-                {item.tags.slice(0, 3).map((t) => (
-                  <span key={t} className="rounded bg-[#f2f2f4] px-1.5 py-0.5 text-[10px] text-[#52525b]">
-                    {t}
-                  </span>
-                ))}
+          <div key={item.id} className="xm-card-outer">
+            <div className="xm-card-inner overflow-hidden">
+              <div className="relative aspect-[4/5] bg-[#efeff2]">
+                <img src={item.thumb_url} loading="lazy" className="h-full w-full object-cover" />
+                <span className="absolute top-2 left-2 rounded-full bg-black/70 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                  {item.type === 'video' ? `视频 ${item.duration_sec ? `${item.duration_sec}s` : ''}` : '实拍图'}
+                </span>
+              </div>
+              <div className="p-2.5">
+                <div className="line-clamp-1 text-[12px] font-medium text-[#141416]">{item.description || item.id}</div>
+                <div className="mt-1.5 flex flex-wrap gap-1">
+                  {item.tags.slice(0, 3).map((t) => (
+                    <span key={t} className="rounded-full bg-[#f2f2f4] px-2 py-0.5 text-[10px] text-[#52525b]">
+                      {t}
+                    </span>
+                  ))}
+                </div>
               </div>
             </div>
           </div>

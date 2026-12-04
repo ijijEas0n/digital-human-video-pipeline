@@ -1,5 +1,13 @@
 export type NodeKey = 'topic' | 'script' | 'audio' | 'broll' | 'lipsync' | 'render'
 export type StepStatus = 'pending' | 'running' | 'waiting_review' | 'done' | 'failed'
+export type ReviewStatus =
+  | 'script_pending'
+  | 'script_rejected'
+  | 'producing'
+  | 'video_pending'
+  | 'reworking'
+  | 'approved'
+  | 'failed'
 
 export interface NodeSummary {
   status: StepStatus
@@ -17,10 +25,24 @@ export interface JobSnapshot {
   logs: string[]
 }
 
+export interface VideoVersionInfo {
+  version: string
+  file: string
+  size_mb: number
+}
+
 export interface RunSummary {
   run_id: string
   name: string
   batch: string
+  live_name: string
+  is_archived: boolean
+  review_status: ReviewStatus
+  spoken_chars: number
+  duration_sec: number
+  versions: VideoVersionInfo[]
+  has_cover: boolean
+  cover_url: string | null
   title_line1: string
   title_line2: string
   overall_status: string
@@ -60,6 +82,12 @@ export interface BrollShotDetail {
   description: string
 }
 
+export interface SourceQuoteExcerpt {
+  line_start: number
+  line_end: number
+  text: string
+}
+
 export interface RunDetail extends RunSummary {
   run_dir: string
   topic: {
@@ -69,7 +97,11 @@ export interface RunDetail extends RunSummary {
     topic_brief?: string
     transcript?: string
     line_ranges?: number[][]
-    evidence_text?: string
+  }
+  source_quotes: {
+    live_name: string
+    line_ranges: number[][]
+    excerpts: SourceQuoteExcerpt[]
   }
   script: ScriptDoc | null
   voice_meta: {
@@ -97,6 +129,7 @@ export interface RunDetail extends RunSummary {
   } | null
   subtitles_aligned: {
     seg_timings: Record<string, { start: number; end: number; duration: number }>
+    subtitles: Array<{ seg_id: string; text: string; start: number; end: number; highlight?: string[] }>
   } | null
   broll_plan: {
     total_shots: number
@@ -139,12 +172,23 @@ export interface BrollItem {
   thumb_url: string
 }
 
-export interface MinedTopic {
-  topic_id: string
-  title_line1: string
-  title_line2: string
-  hook: string
-  core_points: string[]
-  line_ranges: number[][]
-  audience: string
+export interface Phase0Samples {
+  selection_sample: {
+    orig: string
+    span: string
+    replacement: string
+    new_sentence: string
+  } | null
+  full_rewrite_sample: {
+    instruction: string
+    new_title: { line1: string; line2: string }
+    changed_count: number
+    full_segments: Array<{ id: string; type: 'avatar' | 'broll_full'; text: string }>
+  } | null
+  rework_intent_samples: Array<{
+    case: string
+    t_sec: number
+    feedback: string
+    parsed: { actions: Array<Record<string, unknown>> }
+  }>
 }

@@ -4,6 +4,8 @@
   color-scheme: light;
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter',
     'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter',
+    'PingFang SC', sans-serif;
   --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
 
   --wb-outer-bg: #e7e8eb;
@@ -42,33 +44,94 @@ html, body, #root {
   border-right: 1px solid rgba(0, 0, 0, 0.055);
 }
 
-.xm-dot-grid {
-  background-color: #f8f8f9;
-  background-image: radial-gradient(rgba(22, 22, 24, 0.09) 1px, transparent 1px);
-  background-size: 20px 20px;
-}
-
-.xm-node-card {
+.xm-surface-card {
   background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.085);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025), 0 4px 12px -8px rgba(0, 0, 0, 0.07);
-  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  border: 1px solid rgba(0, 0, 0, 0.068);
+  border-radius: 16px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 1px 2px rgba(0, 0, 0, 0.025),
+    0 6px 18px -12px rgba(0, 0, 0, 0.075);
 }
 
-.xm-node-card:hover {
-  border-color: rgba(22, 22, 24, 0.28);
-  box-shadow: 0 4px 14px -6px rgba(0, 0, 0, 0.12);
-  transform: translateY(-1px);
+/* Concentric dual-layer monochrome Craft card (matches xiaomiao workbench) */
+.xm-card-outer {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.8) 0%, rgba(246, 246, 249, 0.65) 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(0, 0, 0, 0.068);
+  border-radius: 18px;
+  padding: 3.5px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -0.5px 0 rgba(0, 0, 0, 0.03),
+    0 1px 2px rgba(0, 0, 0, 0.025),
+    0 8px 22px -14px rgba(0, 0, 0, 0.085);
+  transition: border-color 0.2s ease, box-shadow 0.26s cubic-bezier(0.22, 1, 0.36, 1), transform 0.18s ease;
 }
 
-.xm-node-card-active {
-  border-color: #161618;
-  box-shadow: 0 0 0 1.5px #161618, 0 8px 20px -10px rgba(0, 0, 0, 0.18);
+.xm-card-outer:hover {
+  border-color: rgba(0, 0, 0, 0.15);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 6px 16px -4px rgba(0, 0, 0, 0.055),
+    0 18px 34px -16px rgba(0, 0, 0, 0.12);
 }
 
-.xm-drawer {
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(20px);
-  border-left: 1px solid rgba(0, 0, 0, 0.08);
-  box-shadow: -12px 0 36px -22px rgba(0, 0, 0, 0.16);
+.xm-card-inner {
+  background: #ffffff;
+  border-radius: 14px;
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.05),
+    0 1px 2px rgba(0, 0, 0, 0.02);
+}
+
+.xm-back-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #ffffff;
+  color: #27272a;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 1px 2px rgba(0, 0, 0, 0.03);
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+
+.xm-back-pill:hover {
+  border-color: rgba(0, 0, 0, 0.2);
+  color: #161618;
+}
+
+.xm-back-pill:active {
+  transform: scale(0.98);
+}
+
+.xm-pill {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.98), 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+@keyframes xm-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.xm-progress-shimmer {
+  background: linear-gradient(90deg, rgba(22, 22, 24, 0.06) 25%, rgba(22, 22, 24, 0.16) 50%, rgba(22, 22, 24, 0.06) 75%);
+  background-size: 200% 100%;
+  animation: xm-shimmer 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-progress-shimmer {
+    animation: none;
+  }
 }
