@@ -146,10 +146,13 @@ export function OverviewPage({
     return runs.filter((r) => r.review_status === tab)
   }, [runs, archivedRuns, tab])
 
-  const activeBatchJobs = useMemo(
-    () => batchJobs.filter((b) => b.status === 'queued' || b.status === 'running' || b.status === 'failed').slice(0, 2),
-    [batchJobs]
-  )
+  const activeBatchJobs = useMemo(() => {
+    const running = batchJobs.filter((b) => b.status === 'queued' || b.status === 'running')
+    if (running.length > 0) return running.slice(0, 2)
+    // Only surface a failed batch if it is the most recent batch job (never linger after a newer success)
+    if (batchJobs[0]?.status === 'failed') return [batchJobs[0]]
+    return []
+  }, [batchJobs])
 
   const handleCardPrimary = (run: RunSummary) => {
     if (run.review_status === 'producing' || run.review_status === 'reworking' || run.review_status === 'failed') {

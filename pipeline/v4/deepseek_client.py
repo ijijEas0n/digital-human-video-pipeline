@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import pathlib
 import re
 import time
@@ -15,7 +16,9 @@ import cv2
 from .common import clear_proxy_env, load_env_key
 
 DEEPSEEK_ENV = pathlib.Path.home() / ".config/deepseek/.env"
+ATLAS_ENV = pathlib.Path.home() / ".config/atlascloud/.env"
 API_URL = "https://api.deepseek.com/chat/completions"
+ATLAS_API_URL = "https://api.atlascloud.ai/v1/chat/completions"
 
 
 def extract_json_object(raw_text: str) -> Any:
@@ -121,6 +124,97 @@ def chat_json(
             last_err = e
             time.sleep(2 * attempt)
     raise ValueError(f"JSON parse failed after 2 attempts: {last_err}")
+
+
+def atlas_chat_completion(
+    messages: list[dict[str, Any]],
+    model: str = "google/gemini-3.7-flash",
+    max_tokens: int = 12288,
+    temperature: float | None = 0.55,
+    timeout: int = 120,
+    retries: int = 3,
+) -> dict[str, Any]:
+    """Call Atlas Cloud OpenAI-compatible Chat Completions API (reads key from ~/.config/atlascloud/.env)."""
+    clear_proxy_env()
+    api_key = load_env_key(ATLAS_ENV, "ATLASCLOUD_API_KEY")
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if temperature is not None:
+        body["temperature"] = temperature
+
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(
+                ATLAS_API_URL,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                    "User-Agent": "curl/8.7.1",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = data["choices"][0]["message"]
+            usage = data.get("usage") or {}
+            p_tok = int(usage.get("prompt_tokens", 0))
+            c_tok = int(usage.get("completion_tokens", 0))
+            # Atlas Cloud discounted pricing estimate in CNY (50% off Gemini 3.7/3.8 Flash; conservative fallback)
+            if "gemini-3.7-flash" in model or "gemini-3.8-flash" in model:
+                est_usd = (p_tok * 0.75 + c_tok * 3.75) / 1_000_000.0
+            else:
+                est_usd = (p_tok * 2.0 + c_tok * 10.0) / 1_000_000.0
+            return {
+                "content": msg.get("content") or "",
+                "reasoning": msg.get("reasoning_content") or "",
+                "usage": usage,
+                "est_cny": round(est_usd * 7.25, 5),
+                "model": model,
+                "provider": "atlascloud",
+            }
+        except Exception as e:
+            last_err = e
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"Atlas Cloud API call failed ({model}): {last_err}")
+
+
+def chat_json_provider(
+    messages: list[dict[str, Any]],
+    provider: str = "deepseek",
+    model: str = "deepseek-flash",
+    max_tokens: int = 12288,
+    timeout: int = 120,
+    fallback_provider: str | None = "deepseek",
+    fallback_model: str | None = "deepseek-flash",
+) -> tuple[Any, dict[str, Any]]:
+    """Unified JSON chat helper supporting Atlas Cloud (Gemini 3.7 Flash, etc.) & DeepSeek with safe fallback."""
+    use_provider = provider
+    use_model = model
+    if use_provider == "atlascloud" and not ATLAS_ENV.is_file() and not os.environ.get("ATLASCLOUD_API_KEY"):
+        if fallback_provider and fallback_model:
+            use_provider = fallback_provider
+            use_model = fallback_model
+
+    if use_provider != "atlascloud":
+        return chat_json(messages, model=use_model, max_tokens=max_tokens, timeout=timeout)
+
+    last_err = None
+    for attempt in range(1, 3):
+        try:
+            res = atlas_chat_completion(messages, model=use_model, max_tokens=max_tokens, timeout=timeout)
+            parsed = extract_json_object(res["content"])
+            return parsed, res
+        except Exception as e:
+            last_err = e
+            time.sleep(2 * attempt)
+    if fallback_provider and fallback_model and fallback_provider != "atlascloud":
+        return chat_json(messages, model=fallback_model, max_tokens=max_tokens, timeout=timeout)
+    raise ValueError(f"Atlas Cloud JSON parse failed after 2 attempts ({use_model}): {last_err}")
 
 
 def _encode_image_b64(img_path: pathlib.Path, max_side: int = 1024) -> str:

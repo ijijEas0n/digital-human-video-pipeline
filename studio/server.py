@@ -658,7 +658,6 @@ def retry_failed_run(run_id: str) -> dict[str, Any]:
             evidence_quotes=evidence,
             out_run_dir=run_dir,
             profile=profile,
-            model="deepseek-flash",
         )
         shash = compute_script_hash(script)
 

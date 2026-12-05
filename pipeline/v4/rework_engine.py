@@ -614,7 +614,7 @@ def compile_natural_language_rework(
   ]
 }}"""
 
-    raw_res, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=2048)
+    raw_res, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
     raw_items = (raw_res or {}).get("items") or []
     if not raw_items:
         raw_items = [{

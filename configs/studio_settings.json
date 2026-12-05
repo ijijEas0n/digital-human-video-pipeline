@@ -15,6 +15,32 @@
     "max_concurrent_jobs": 2,
     "max_audio_heal_retries": 2
   },
+  "models": {
+    "script_writer": {
+      "provider": "atlascloud",
+      "model": "google/gemini-3.7-flash",
+      "fallback_provider": "deepseek",
+      "fallback_model": "deepseek-flash"
+    },
+    "script_full_rewrite": {
+      "provider": "atlascloud",
+      "model": "google/gemini-3.7-flash",
+      "fallback_provider": "deepseek",
+      "fallback_model": "deepseek-flash"
+    },
+    "topic_miner": {
+      "provider": "deepseek",
+      "model": "deepseek-flash"
+    },
+    "script_selection_rewrite": {
+      "provider": "deepseek",
+      "model": "deepseek-flash"
+    },
+    "rework_compiler": {
+      "provider": "deepseek",
+      "model": "deepseek-flash"
+    }
+  },
   "speed_tiers": {
     "slow": 1.04,
     "normal": 1.09,

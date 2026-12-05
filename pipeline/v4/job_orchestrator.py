@@ -560,7 +560,6 @@ class StudioJobManager:
                                 evidence_quotes=evidence,
                                 out_run_dir=run_dir,
                                 profile=profile,
-                                model="deepseek-flash",
                             )
                             shash = compute_script_hash(script)
 

@@ -16,7 +16,8 @@ from .common import (
     set_step_status,
     validate_script_dict,
 )
-from .deepseek_client import chat_json
+from .deepseek_client import chat_json, chat_json_provider
+from .studio_config import load_studio_settings
 
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
 
@@ -86,15 +87,16 @@ def mine_topics_from_transcript(
             "严格要求：\n"
             "1. 严禁编造任何原文没有的院校、数字或案例；\n"
             "2. 保留原文里的具体数据、学院名、真实案例和行号区间；\n"
-            "3. 严格输出纯 JSON 数组：\n"
-            '[{"claim":"一句话核心反常识观点","evidence_facts":["带数字/校名的具体事实"],"line_start":100,"line_end":180,"audience":"受众"}]\n\n'
+            "3. 严格输出纯 JSON 对象：\n"
+            '{"findings":[{"claim":"一句话核心反常识观点","evidence_facts":["带数字/校名的具体事实"],"line_start":100,"line_end":180,"audience":"受众"}]}\n\n'
             f"直播转写片段（L{start_idx+1}-L{end_idx}）：\n{block}"
         )
-        res_json, meta = chat_json([{"role": "user", "content": prompt}], model="deepseek-flash", max_tokens=3000)
+        res_json, meta = chat_json([{"role": "user", "content": prompt}], model="deepseek-flash", max_tokens=8192)
         total_cost += meta["est_cny"]
-        if isinstance(res_json, list):
-            raw_findings.extend(res_json)
-        print(f"  chunk L{start_idx+1}-L{end_idx}: {len(res_json) if isinstance(res_json, list) else 0} findings", flush=True)
+        chunk_items = res_json.get("findings") if isinstance(res_json, dict) else (res_json if isinstance(res_json, list) else [])
+        if isinstance(chunk_items, list):
+            raw_findings.extend(chunk_items)
+        print(f"  chunk L{start_idx+1}-L{end_idx}: {len(chunk_items) if isinstance(chunk_items, list) else 0} findings", flush=True)
 
     excl_note = f"需避开已做过的选题：{exclude_titles}" if exclude_titles else ""
     synth_prompt = (
@@ -107,7 +109,7 @@ def mine_topics_from_transcript(
         '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","core_points":["要点1","要点2","要点3"],"line_ranges":[[100,180]],"audience":"..."}]}\n\n'
         f"真实直播观点素材：\n{json.dumps(raw_findings, ensure_ascii=False)}"
     )
-    synthesized, meta2 = chat_json([{"role": "user", "content": synth_prompt}], model="deepseek-flash", max_tokens=8192)
+    synthesized, meta2 = chat_json([{"role": "user", "content": synth_prompt}], model="deepseek-flash", max_tokens=12288)
     total_cost += meta2["est_cny"]
     synthesized["source_transcript"] = str(transcript_path.resolve())
     synthesized["est_cost_cny"] = round(total_cost, 4)
@@ -165,36 +167,45 @@ def generate_script_three_stage(
     evidence_quotes: str,
     out_run_dir: pathlib.Path,
     profile: dict[str, Any],
-    model: str = "deepseek-flash",
+    model: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
-    """Single-pass Calm Few-Shot generation + Deterministic Python Validator (auto-repair only on violation).
+    """Fact-Anchored Adaptive-Structure 4:6 Copywriting Engine (defaults to configured Atlas Gemini 3.7 Flash).
 
-    Empirical finding (2026-12-03): running a second 'make it colloquial' rewrite pass on Flash degrades quality
-    by introducing telegraphic fragments and fake-colloquial fillers. Grounding directly on 2 approved gold
-    examples + verbatim livestream quotes in one clean pass is ~2.5x faster, ~2.5x cheaper (~¥0.04), and matches
-    the approved v4 calm spoken cadence.
+    Extracts concrete facts from verbatim livestream quotes first, chooses the natural skeleton matching
+    the material (case_mechanism / compare_math / multi_angle — never forcing '3 points' when unnatural),
+    eliminates paraphrased repetition & hallucinated stages/tiers, and validates strictly in Python.
     """
     t0 = time.perf_counter()
     out_run_dir = out_run_dir.resolve()
     init_or_load_state(out_run_dir, topic_id=out_run_dir.name, profile_id=profile["account_id"])
     set_step_status(out_run_dir, "script", "running")
 
-    examples = _load_gold_examples(limit=2)
+    settings = load_studio_settings()
+    w_cfg = (settings.get("models") or {}).get("script_writer") or {}
+    use_provider = provider or w_cfg.get("provider", "atlascloud")
+    use_model = model or w_cfg.get("model", "google/gemini-3.7-flash")
+    fb_provider = w_cfg.get("fallback_provider", "deepseek")
+    fb_model = w_cfg.get("fallback_model", "deepseek-flash")
+
+    examples = _load_gold_examples(limit=4)
     ex_text = _format_examples_for_prompt(examples)
     total_cost = 0.0
 
     try:
-        prompt = f"""你是工科保研短视频口播撰稿人。请严格模仿下面两篇【已验收定稿】的说话语气、句子完整度和克制感，基于【直播原话】写出一条 75 秒左右的 4:6 口播稿（精确 14 句，5 个逻辑段）。
+        prompt = f"""你是顶级工科保研短视频口播撰稿人。请严格参考【标杆范文】的说话口吻、克制感与高信息密度，基于【直播原话】写出一条 75 秒左右的 4:6 口播稿（精确 14 句，5 个自然段）。
 
-【核心风格要求：平静、清楚、克制的正常高学历学姐说话】
-1. 每一句都必须是自然完整的正常中文句子，严禁为了“装口语”故意拆成电报碎句（绝不能出现「转码的少，难。」「具身智能，行。」这种单字断句）；
-2. 严禁任何表演性语气词和伪口语口头禅（绝不能出现：说白了、我跟你说、真的、挺现实、真想转、我再说一遍、别客气、咋办、其实吧、老实说）；
-3. 也不要用公文连接词和营销套话（首先、其次、综上所述、值得注意的是、不仅如此、底层逻辑、赋能、最贵的坑、少走一整年弯路）；
-4. 所有事实、专业、案例只取自【直播原话】，不要把直播间里的听众名字或“打公屏上 / 后台私信 / 保研辅导”等直播引流词带进短视频，不要重复讲同一个案例两遍，相邻句子逻辑自洽；
-5. 严格按 14 句 4:6 排布：`seg_01, 04, 07, 10, 13, 14` 为 `avatar`，其余 8 句（`seg_02, 03, 05, 06, 08, 09, 11, 12`）为 `broll_full`（每句附 2–3 个中文画面标签 `broll_tags`）；
-6. 全篇有效字数严格控制在 **375–435 字**，不要写 `<#0.14#>` 停顿标签，禁止绝对化违禁词（100%/保过/稳进/最牛）；`seg_14` 统一为自然引导点击左下角关注并预约直播（`guide_text="点击左下角关注"`）。
+【去水铁律（违反任何一条即不合格）】
+1. **绝不硬套“第一件事/第二件事/第三件事”模板**：按直播素材本身选择最自然的结构（并在 `structure_type` 中注明）：
+   - `case_mechanism`（真实痛点/案例开场 → 拆解背后的高校/导师真实规则 → 给出判断与实操路径）
+   - `compare_math`（算清两条路径的时间成本、加分权重与结局差距 → 讲透为什么算错账 → 给出可执行顺序）
+   - `multi_angle`（仅当直播原话确实包含 3 个互不重复的独立维度时，才分三点展开）
+2. **零车轱辘同义反复**：14 句里禁止任何两句换个说法重复同一个观点！5 个段落必须层层推进全新的信息增量。
+3. **硬事实锚定、严禁编造**：把【直播原话】里真实的学校/学院名、具体数字、时间周期、分区、专业或真实案例原汁原味写进正文（至少 4 处具体事实锚点）；**严禁编造或顺手补充直播原话未提及的时间阶段、院校层级（如原话没说“九推”或“985”绝不能自己加）或数据**；严禁写出不看原话也能编的 AI 空心道理！
+4. **平静克制的正常高学历学姐口吻**：每句都是自然完整的正常中文句子，严禁电报碎句（如“转码的少，难。”），严禁伪口语口头禅（说白了/我跟你说/真的/挺现实/真想转），严禁公文套话（首先/其次/综上所述/底层逻辑/赋能）、违禁词（100%/保过/稳进/最牛）以及直播引流词（后台私信/私信我/保研辅导/加微信/打公屏/公屏上）。
+5. **格式硬规范**：精确 14 句 `seg_01..seg_14`；`seg_01,04,07,10,13,14` 为 `avatar`，其余 8 句为 `broll_full`（每句附 2–3 个中文画面标签 `broll_tags`）；全篇有效字数严格控制在 **375–435 字**，不要写 `<#...#>` 停顿标签；`seg_14` 自然引导点击左下角关注并预约直播（`guide_text="点击左下角关注"`）。
 
-【已验收定稿（严格对照这种平实自然的语气与节奏）】
+【标杆范文（感受其高信息密度、具体事实锚点与不废话的节奏，不必照抄三件事句式）】
 {ex_text}
 
 【本次选题】
@@ -203,8 +214,10 @@ def generate_script_three_stage(
 【直播原话（唯一事实依据）】
 {evidence_quotes}
 
-请严格输出纯 JSON（不要额外文字）：
+先在 JSON 的 `extracted_facts` 中列出你从直播原话抓出的 5–8 条硬事实，再据此写出 14 句高密度口播稿。严格输出纯 JSON（不要额外文字）：
 {{
+  "structure_type": "case_mechanism | compare_math | multi_angle",
+  "extracted_facts": ["硬事实1", "硬事实2"],
   "title_recommended": {{"id": "opt_1", "line1": "主标(8-11字)", "line2": "副标(8-12字)"}},
   "tagline": "4个英文关键词用 / 分隔，如 Baoyan / AI / Research / Paper",
   "segments": [
@@ -220,9 +233,18 @@ def generate_script_three_stage(
   ]
 }}"""
 
-        print(f"[script] Generating calm Few-Shot 4:6 script via {model}...", flush=True)
-        script, m1 = chat_json([{"role": "user", "content": prompt}], model=model, max_tokens=12288)
-        total_cost += m1["est_cny"]
+        print(f"[script] Generating anti-water 4:6 script via {use_provider}:{use_model}...", flush=True)
+        script, m1 = chat_json_provider(
+            [{"role": "user", "content": prompt}],
+            provider=use_provider,
+            model=use_model,
+            max_tokens=12288,
+            fallback_provider=fb_provider,
+            fallback_model=fb_model,
+        )
+        total_cost += float(m1.get("est_cny") or 0.0)
+        actual_model = m1.get("model", use_model)
+        actual_provider = m1.get("provider", use_provider)
 
         # Deterministic validator + surgical auto-repair ONLY when a rule fails
         repair_rounds = 0
@@ -233,13 +255,20 @@ def generate_script_three_stage(
             repair_rounds = repair_round
             print(f"[script] Auto-repair round {repair_round} for: {errs}", flush=True)
             fix_prompt = (
-                "你输出的口播稿 JSON 未通过自动化质检，请仅修复以下具体问题，保持平实克制的完整正常句子（严禁改成碎句或加伪口语词），输出完整修复后的纯 JSON：\n"
+                "你输出的口播稿 JSON 未通过自动化质检，请仅修复以下具体问题，保持高信息密度、忠于原话、平实克制的完整正常句子（严禁改水、编造事实或加伪口语词），输出完整修复后的纯 JSON：\n"
                 + "\n".join(f"- {e}" for e in errs)
                 + "\n\n当前 JSON：\n"
                 + json.dumps(script, ensure_ascii=False, indent=2)
             )
-            script, m_fix = chat_json([{"role": "user", "content": fix_prompt}], model=model, max_tokens=12288)
-            total_cost += m_fix["est_cny"]
+            script, m_fix = chat_json_provider(
+                [{"role": "user", "content": fix_prompt}],
+                provider=actual_provider,
+                model=actual_model,
+                max_tokens=12288,
+                fallback_provider=fb_provider,
+                fallback_model=fb_model,
+            )
+            total_cost += float(m_fix.get("est_cny") or 0.0)
 
         final_errs = _check_script_quality(script, profile)
         if final_errs:
@@ -247,8 +276,10 @@ def generate_script_three_stage(
 
         script["tts_text_full"] = "".join(s["text"] for s in script["segments"])
         script["generated_by"] = {
-            "engine": "deepseek_calm_fewshot_v4",
-            "model": model,
+            "engine": "anti_water_fact_adaptive_v4_2",
+            "provider": actual_provider,
+            "model": actual_model,
+            "structure_type": script.get("structure_type"),
             "repair_rounds": repair_rounds,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "est_cost_cny": round(total_cost, 4),

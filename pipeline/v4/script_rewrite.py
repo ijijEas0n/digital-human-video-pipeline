@@ -17,8 +17,9 @@ from .common import (
     utc_now_iso,
     validate_script_dict,
 )
-from .deepseek_client import chat_json
+from .deepseek_client import chat_json, chat_json_provider
 from .step_script_gen import _check_script_quality, _format_examples_for_prompt, _load_gold_examples
+from .studio_config import load_studio_settings
 
 
 def recompute_script_derived_fields(script: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
@@ -118,7 +119,7 @@ def rewrite_selection_candidate(
         f"【直播原话依据】\n{quotes_text}"
     )
 
-    res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=2048)
+    res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
     replacement = str((res_json or {}).get("replacement") or "").strip()
     if not replacement:
         raise ValueError("模型未返回有效替换文本，请重试或换个说法")
@@ -157,14 +158,33 @@ def rewrite_full_script_candidate(
     instruction: str,
     source_quotes: dict[str, Any] | None,
     profile: dict[str, Any],
-    model: str = "deepseek-flash",
-    chat_fn: Any = chat_json,
+    model: str | None = None,
+    chat_fn: Any = None,
 ) -> dict[str, Any]:
     """Generate a full-script AI rewrite candidate preserving 14-segment 4:6 contract & grounding."""
     if not instruction.strip():
         raise ValueError("请输入全文修改方向")
 
-    examples = _load_gold_examples(limit=2)
+    settings = load_studio_settings()
+    rw_cfg = (settings.get("models") or {}).get("script_full_rewrite") or {}
+    use_provider = rw_cfg.get("provider", "atlascloud")
+    use_model = model or rw_cfg.get("model", "google/gemini-3.7-flash")
+    fb_provider = rw_cfg.get("fallback_provider", "deepseek")
+    fb_model = rw_cfg.get("fallback_model", "deepseek-flash")
+
+    def _call(msgs: list[dict[str, Any]]) -> tuple[Any, dict[str, Any]]:
+        if chat_fn is not None:
+            return chat_fn(msgs, model=use_model, max_tokens=12288)
+        return chat_json_provider(
+            msgs,
+            provider=use_provider,
+            model=use_model,
+            max_tokens=12288,
+            fallback_provider=fb_provider,
+            fallback_model=fb_model,
+        )
+
+    examples = _load_gold_examples(limit=4)
     ex_text = _format_examples_for_prompt(examples)
     quotes_text = format_source_quotes_text(source_quotes)
     total_cost = 0.0
@@ -173,10 +193,10 @@ def rewrite_full_script_candidate(
 
 【硬性规范（必须 100% 满足）】
 1. 必须保留精确 14 句（`seg_01` 到 `seg_14`），且每句 `visual_type` 必须与原稿完全一致（`seg_01,04,07,10,13,14` 为 `avatar`，其余 8 句为 `broll_full`）；
-2. 保持平静、克制、自然的学姐说话风格，严禁电报碎句、伪口语口头禅、公文套话及绝对化违禁词；
-3. 全篇有效字数严格控制在 350–465 字，严禁编造【直播原话】与【当前稿件】之外的学校、数字或案例；
+2. 保持平静、克制、高信息密度的学姐口播感，绝不车轱辘重复、不硬套模板，严禁电报碎句、伪口语口头禅、公文套话、直播引流词（保研辅导/后台私信/打公屏）及绝对化违禁词；
+3. 全篇有效字数严格控制在 350–455 字，**严禁编造或补充【直播原话】与【当前稿件】之外的时间阶段、院校层级、数字或案例**；
 4. 同步更新 `title_recommended`、`highlight`、`broll_tags` 与 `guide_text`（`seg_14` 保持引导关注）；
-5. 严格输出完整 JSON（不要额外解释）。
+5. 严格输出完整纯 JSON（不要额外解释）。
 
 【标杆范文语气参考】
 {ex_text}
@@ -190,7 +210,7 @@ def rewrite_full_script_candidate(
 【用户修改要求】
 {instruction.strip()}
 """
-    candidate, meta1 = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=12288)
+    candidate, meta1 = _call([{"role": "user", "content": prompt}])
     total_cost += float((meta1 or {}).get("est_cny") or 0.0)
     candidate = recompute_script_derived_fields(candidate, profile)
 
@@ -202,7 +222,7 @@ def rewrite_full_script_candidate(
             + "\n\n当前候选 JSON：\n"
             + json.dumps(candidate, ensure_ascii=False, indent=2)
         )
-        candidate, meta2 = chat_fn([{"role": "user", "content": fix_prompt}], model=model, max_tokens=12288)
+        candidate, meta2 = _call([{"role": "user", "content": fix_prompt}])
         total_cost += float((meta2 or {}).get("est_cny") or 0.0)
         candidate = recompute_script_derived_fields(candidate, profile)
         val_errs = validate_editable_script(candidate, profile, strict_ai_rules=True)
