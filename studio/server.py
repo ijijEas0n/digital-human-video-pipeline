@@ -963,6 +963,41 @@ class ActionReq(BaseModel):
     version: str | None = None
 
 
+def _copy_file_to_macos_clipboard(file_path: pathlib.Path) -> None:
+    """Copy a real file object (public.file-url + NSFilenamesPboardType) to macOS NSPasteboard."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    jxa = r'''
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run(argv) {
+  var path = argv[0];
+  var url = $.NSURL.fileURLWithPath(path);
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  var arr = $.NSArray.arrayWithObject(url);
+  var ok = pb.writeObjects(arr);
+  var urls = pb.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), $());
+  var readBack = urls && urls.count > 0 ? ObjC.unwrap(urls.objectAtIndex(0).path) : "";
+  return JSON.stringify({ ok: Boolean(ok), readBack: readBack });
+}
+'''
+    proc = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", jxa, str(file_path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or f"osascript exited with {proc.returncode}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+    if not lines:
+        raise RuntimeError("剪贴板写入未返回确认结果")
+    info = json.loads(lines[-1])
+    if not info.get("ok") or not info.get("readBack"):
+        raise RuntimeError("剪贴板写入校验失败")
+
+
 @app.post("/api/video/runs/{run_id}/actions/{action}")
 def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[str, Any]:
     """Restricted utility actions enforcing approval gates (zero hardcoded pre-approval Desktop export!)."""
@@ -974,16 +1009,22 @@ def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[s
         state = read_state_readonly(run_dir) or {}
         exp = pathlib.Path(state["exported_path"]) if state.get("exported_path") else target
         final_target = exp if exp.is_file() else target
-        subprocess.run(["osascript", "-e", f'set the clipboard to (POSIX file "{final_target}")'], check=False)
-        return {"ok": True, "path": str(final_target)}
+        try:
+            _copy_file_to_macos_clipboard(final_target)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"复制到剪贴板失败：{e}")
+        return {"ok": True, "path": str(final_target), "filename": final_target.name}
 
     if action == "reveal_finder":
         _, target = _assert_approved_for_export(run_dir, version=req.version)
         state = read_state_readonly(run_dir) or {}
         exp = pathlib.Path(state["exported_path"]) if state.get("exported_path") else target
         final_target = exp if exp.is_file() else target
-        subprocess.run(["open", "-R", str(final_target)], check=False)
-        return {"ok": True, "path": str(final_target)}
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            proc = subprocess.run(["open", "-R", str(final_target)], capture_output=True, text=True, timeout=10)
+            if proc.returncode != 0:
+                raise HTTPException(status_code=500, detail=f"打开 Finder 失败：{proc.stderr.strip() or proc.returncode}")
+        return {"ok": True, "path": str(final_target), "filename": final_target.name}
 
     if action == "save_gold_example":
         script = _read_json(run_dir / "script.json")

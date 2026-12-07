@@ -634,7 +634,12 @@ export function VideoReviewPage({
   const handleApprovedUtil = async (action: 'copy_clipboard' | 'reveal_finder') => {
     try {
       const res = await api.runApprovedAction(detail.run_id, action, activeVer)
-      flash(action === 'copy_clipboard' ? `已复制成品：${res.path}` : '已在访达中显示成品')
+      const fname = res.path.split('/').pop() || res.path
+      flash(
+        action === 'copy_clipboard'
+          ? `已复制文件到剪贴板：${fname}（可直接 Cmd+V 粘贴到微信或 Finder）`
+          : `已在 Finder 中定位：${fname}`
+      )
     } catch (e) {
       flash(e instanceof Error ? e.message : '操作未允许')
     }
@@ -747,7 +752,7 @@ export function VideoReviewPage({
                 className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 text-[12px] text-[#161618] hover:bg-[#f4f4f6]"
               >
                 <FolderOpen className="size-3.5" />
-                打开
+                打开 Finder
               </button>
               <button
                 type="button"
@@ -755,7 +760,7 @@ export function VideoReviewPage({
                 className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
               >
                 <Copy className="size-3.5" />
-                复制成品
+                复制到剪贴板
               </button>
             </div>
           ) : (
