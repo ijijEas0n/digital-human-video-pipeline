@@ -80,9 +80,20 @@ export function VideoReviewPage({
     center_y: detail.subtitle_style?.center_y ?? detail.default_subtitle_style?.center_y ?? 1495,
   }
   const [styleOpen, setStyleOpen] = useState(false)
+  const [styleTab, setStyleTab] = useState<'subtitle' | 'disclaimer'>('subtitle')
   const [subStyle, setSubStyle] = useState<SubtitleStyle>(initialSubStyle)
   const [savingDefaultStyle, setSavingDefaultStyle] = useState(false)
   const [rerenderingStyle, setRerenderingStyle] = useState(false)
+
+  // Live bottom AI disclaimer editor (show/hide + custom 1-3 lines)
+  const initDisc = detail.disclaimer || detail.default_disclaimer || {
+    enabled: true,
+    lines: ['本内容为个人经验分享 不构成录取承诺', '具体政策以各院校官方通知为准', '本视频部分采用AI技术'],
+  }
+  const [discEnabled, setDiscEnabled] = useState<boolean>(initDisc.enabled)
+  const [discText, setDiscText] = useState<string>((initDisc.lines || []).join('\n'))
+  const [savingDefaultDisc, setSavingDefaultDisc] = useState(false)
+  const [rerenderingDisc, setRerenderingDisc] = useState(false)
 
   // Live audio mix tuner (voice / BGM volume)
   const initialAudioMix: AudioMixSettings = {
@@ -137,6 +148,11 @@ export function VideoReviewPage({
       bgm_gain_db: detail.audio_mix?.bgm_gain_db ?? detail.default_audio_mix?.bgm_gain_db ?? -32.0,
       bgm_muted: detail.audio_mix?.bgm_muted ?? detail.default_audio_mix?.bgm_muted ?? false,
     })
+    const d = detail.disclaimer || detail.default_disclaimer
+    if (d) {
+      setDiscEnabled(d.enabled)
+      setDiscText((d.lines || []).join('\n'))
+    }
   }, [detail.run_id, activeVer])
 
   useEffect(() => {
@@ -345,6 +361,63 @@ export function VideoReviewPage({
       flash(e instanceof ApiError ? e.message : '保存默认样式失败')
     } finally {
       setSavingDefaultStyle(false)
+    }
+  }
+
+  const parseDiscLines = () =>
+    discText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+
+  const handleSaveDefaultDisclaimer = async () => {
+    setSavingDefaultDisc(true)
+    try {
+      const res = await api.saveDisclaimer({ enabled: discEnabled, lines: parseDiscLines() })
+      setDiscEnabled(res.disclaimer.enabled)
+      setDiscText(res.disclaimer.lines.join('\n'))
+      flash(res.disclaimer.enabled ? '已存为全局默认底部声明' : '已全局关闭底部 AI 声明，新视频底部将保持纯净')
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '保存默认声明失败')
+    } finally {
+      setSavingDefaultDisc(false)
+    }
+  }
+
+  const handleRerenderDisclaimerNow = async () => {
+    if (isReadOnlyArchive || isWorking) return
+    if (!isLatestVer) {
+      flash(`请先切回最新版本 ${latestVer} 再重渲底部声明`)
+      return
+    }
+    setRerenderingDisc(true)
+    try {
+      const lines = parseDiscLines()
+      const item: ReworkItem = {
+        id: `rw_disc_${Date.now()}`,
+        kind: 'executable',
+        action: 'edit_disclaimer',
+        time_sec: 0,
+        label: discEnabled ? `改底部声明 → ${lines.join(' / ') || '空'}` : '隐藏底部声明小字',
+        params: { enabled: discEnabled, lines },
+        scope_desc: '仅重渲染画面底部声明（不重配音、不重做口型）',
+        est_cost_cny: 0,
+        warnings: [],
+      }
+      await api.submitRework(detail.run_id, {
+        version: activeVer,
+        items: [item],
+        confirm_executable_only: true,
+        budget_confirmed: true,
+      })
+      flash(discEnabled ? '已开始 ¥0 重渲新版底部声明（零扣费）' : '已开始 ¥0 重渲移除底部 AI 声明（零扣费）')
+      setStyleOpen(false)
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '发起重渲失败')
+    } finally {
+      setRerenderingDisc(false)
     }
   }
 
@@ -910,9 +983,29 @@ export function VideoReviewPage({
                       className="absolute inset-x-0 border-t border-dashed border-amber-300/60"
                       style={{ top: `${(1624 / 1920) * 100}%` }}
                     >
-                      <span className="ml-1.5 rounded bg-black/55 px-1 text-[9px] text-amber-200/90">
-                        底部声明线
-                      </span>
+                      {styleTab === 'disclaimer' ? (
+                        <div className="mt-1 px-2 text-center leading-tight">
+                          {discEnabled ? (
+                            parseDiscLines().map((ln, idx) => (
+                              <div
+                                key={idx}
+                                style={{ fontSize: `${Math.max(7, 27 * (previewBoxW / 1080))}px` }}
+                                className="truncate text-amber-200/95 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]"
+                              >
+                                {ln}
+                              </div>
+                            ))
+                          ) : (
+                            <span className="inline-block rounded bg-black/75 px-1.5 py-0.5 text-[9.5px] text-emerald-300">
+                              底部声明已关闭 · 重渲后彻底去掉
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="ml-1.5 rounded bg-black/55 px-1 text-[9px] text-amber-200/90">
+                          底部声明线
+                        </span>
+                      )}
                     </div>
                     <div
                       className="absolute inset-x-2 -translate-y-1/2 text-center leading-[1.18]"
@@ -1058,17 +1151,52 @@ export function VideoReviewPage({
                   className="mt-2.5 w-full shrink-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#f8f8f9]"
                 >
                   <div className="space-y-2.5 p-3 text-[11.5px]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-[#161618]">字幕预览样式</span>
-                      <button
-                        type="button"
-                        onClick={() => setSubStyle({ font: 'songti_bold', font_size: 67, center_y: 1495 })}
-                        className="cursor-pointer text-[11px] text-[#71717a] hover:text-[#161618]"
-                      >
-                        恢复推荐
-                      </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="grid grid-cols-2 gap-1 rounded-lg bg-black/[0.06] p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setStyleTab('subtitle')}
+                          className={`h-6 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition ${
+                            styleTab === 'subtitle' ? 'bg-white text-[#161618] shadow-xs' : 'text-[#52525b]'
+                          }`}
+                        >
+                          字幕样式
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setStyleTab('disclaimer')}
+                          className={`h-6 cursor-pointer rounded-md px-2.5 text-[11px] font-medium transition ${
+                            styleTab === 'disclaimer' ? 'bg-white text-[#161618] shadow-xs' : 'text-[#52525b]'
+                          }`}
+                        >
+                          底部声明
+                        </button>
+                      </div>
+                      {styleTab === 'subtitle' ? (
+                        <button
+                          type="button"
+                          onClick={() => setSubStyle({ font: 'songti_bold', font_size: 67, center_y: 1495 })}
+                          className="cursor-pointer text-[11px] text-[#71717a] hover:text-[#161618]"
+                        >
+                          恢复推荐
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setDiscEnabled((v) => !v)}
+                          className={`h-6 cursor-pointer rounded-full px-2.5 text-[10.5px] font-medium transition ${
+                            discEnabled
+                              ? 'bg-[#161618] text-white'
+                              : 'border border-black/[0.12] bg-white text-[#52525b]'
+                          }`}
+                        >
+                          {discEnabled ? '显示中 · 点此去掉' : '已隐藏 · 点此开启'}
+                        </button>
+                      )}
                     </div>
 
+                    {styleTab === 'subtitle' ? (
+                      <>
                     {/* Font selector */}
                     <div className="grid grid-cols-3 gap-1 rounded-lg bg-black/[0.05] p-0.5">
                       {(
@@ -1152,6 +1280,40 @@ export function VideoReviewPage({
                     <p className="text-[10.5px] leading-snug text-[#71717a]">
                       旧版画面原字幕已压进视频；点「¥0 重渲本条」将按上方位置与字体生成新版替换（零扣费）。
                     </p>
+                      </>
+                    ) : (
+                      <>
+                        <textarea
+                          rows={3}
+                          disabled={!discEnabled}
+                          value={discText}
+                          onChange={(e) => setDiscText(e.target.value)}
+                          placeholder="每行一条（最多 3 行）；点右上角按钮可彻底去掉底部声明"
+                          className="w-full resize-none rounded-lg border border-black/[0.1] bg-white p-2 text-[11.5px] leading-snug text-[#141416] outline-none focus:border-[#161618] disabled:bg-[#efeff2] disabled:text-[#9c9ca5]"
+                        />
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={savingDefaultDisc}
+                            onClick={handleSaveDefaultDisclaimer}
+                            className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-lg border border-black/[0.12] bg-white px-2 text-[11.5px] font-medium text-[#161618] transition hover:bg-[#f1f1f4] disabled:opacity-50"
+                          >
+                            {savingDefaultDisc ? '保存中…' : '存为全局默认'}
+                          </button>
+                          {!isReadOnlyArchive && !isWorking && (
+                            <button
+                              type="button"
+                              disabled={rerenderingDisc}
+                              onClick={handleRerenderDisclaimerNow}
+                              className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-[#161618] px-2 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30] disabled:opacity-50"
+                            >
+                              {rerenderingDisc ? <Loader2 className="size-3 animate-spin" /> : null}
+                              {rerenderingDisc ? '提交中…' : discEnabled ? '¥0 重渲声明' : '¥0 去掉声明'}
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </motion.div>
               )}

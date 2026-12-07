@@ -25,7 +25,7 @@ from .common import (
     resolve_repo_path,
     set_step_status,
 )
-from .studio_config import load_studio_settings, normalize_audio_mix, normalize_subtitle_style
+from .studio_config import load_studio_settings, normalize_audio_mix, normalize_disclaimer, normalize_subtitle_style
 from .version_store import apply_subtitle_overrides
 
 # Serialize heavy CPU/Metal local render.py subprocesses while keeping cloud audio/lipsync steps concurrent.
@@ -141,6 +141,12 @@ def run_render_step(
         sub_style = normalize_subtitle_style(raw_sub_style, fallback=studio_cfg.get("subtitle_style"))
         atomic_write_json(sub_style_path, sub_style)
 
+        disc_path = run_dir / "disclaimer.json"
+        raw_disc = json.loads(disc_path.read_text(encoding="utf-8")) if disc_path.is_file() else None
+        disc_fallback = studio_cfg.get("disclaimer") or {"enabled": True, "lines": pkg.get("disclaimer") or []}
+        disc_cfg = normalize_disclaimer(raw_disc, fallback=disc_fallback)
+        atomic_write_json(disc_path, disc_cfg)
+
         title = script["title_recommended"]
         tl = {
             "canvas": {"w": int(struct["canvas_w"]), "h": int(struct["canvas_h"]), "fps": int(struct["fps"])},
@@ -150,7 +156,7 @@ def run_render_step(
                 "line2": title["line2"],
                 "tagline": script.get("tagline") or pkg["default_tagline"],
             },
-            "disclaimer": pkg["disclaimer"],
+            "disclaimer": disc_cfg["lines"] if disc_cfg["enabled"] else [],
             "audio": {
                 "voice": str(run_dir / "voice.wav"),
                 "bgm": bgm_path,

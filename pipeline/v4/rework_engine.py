@@ -22,7 +22,7 @@ from .deepseek_client import chat_json
 from .step_audio import run_audio_step
 from .step_lipsync import run_lipsync_step
 from .step_render import run_render_step
-from .studio_config import load_studio_settings, normalize_audio_mix, normalize_subtitle_style
+from .studio_config import load_studio_settings, normalize_audio_mix, normalize_disclaimer, normalize_subtitle_style
 from .version_store import (
     apply_subtitle_overrides,
     ensure_v1_snapshot_if_missing,
@@ -36,6 +36,7 @@ ALLOWED_ACTIONS = {
     "edit_subtitle",
     "edit_subtitle_style",
     "edit_audio_mix",
+    "edit_disclaimer",
     "edit_title",
     "reroll_audio",
     "patch_lipsync",
@@ -267,6 +268,22 @@ def validate_and_normalize_rework_item(
 
     params = dict(raw_item.get("params") or {})
     t_sec = raw_item.get("time_sec")
+
+    # edit_disclaimer does NOT depend on playback timestamp
+    if action == "edit_disclaimer":
+        norm = normalize_disclaimer(params, fallback=settings.get("disclaimer"))
+        label = "隐藏底部声明小字" if not norm["enabled"] else f"改底部声明 → {' / '.join(norm['lines']) or '空'}"
+        return {
+            "id": item_id,
+            "kind": "executable",
+            "action": "edit_disclaimer",
+            "time_sec": 0.0,
+            "label": label,
+            "params": norm,
+            "scope_desc": "仅重渲染画面底部声明（不重配音、不重做口型）",
+            "est_cost_cny": 0.0,
+            "warnings": [],
+        }
 
     # edit_audio_mix does NOT depend on playback timestamp
     if action == "edit_audio_mix":
@@ -689,6 +706,7 @@ def build_consolidated_rework_plan(
     title_edit: dict[str, Any] | None = None
     subtitle_style_edit: dict[str, Any] | None = None
     audio_mix_edit: dict[str, Any] | None = None
+    disclaimer_edit: dict[str, Any] | None = None
     broll_by_shot: dict[int, dict[str, Any]] = {}
     audio_by_para: dict[int, dict[str, Any]] = {}
     sub_by_idx: dict[int, dict[str, Any]] = {}
@@ -704,6 +722,8 @@ def build_consolidated_rework_plan(
             subtitle_style_edit = x
         elif act == "edit_audio_mix":
             audio_mix_edit = x
+        elif act == "edit_disclaimer":
+            disclaimer_edit = x
         elif act == "swap_broll":
             broll_by_shot[int(p["shot_idx"])] = x
         elif act == "reroll_audio":
@@ -735,6 +755,8 @@ def build_consolidated_rework_plan(
         ordered_exec.append(subtitle_style_edit)
     if audio_mix_edit:
         ordered_exec.append(audio_mix_edit)
+    if disclaimer_edit:
+        ordered_exec.append(disclaimer_edit)
     for k in sorted(broll_by_shot):
         ordered_exec.append(broll_by_shot[k])
     for k in sorted(audio_by_para):
@@ -768,6 +790,7 @@ def build_consolidated_rework_plan(
             "edit_title": title_edit["params"] if title_edit else None,
             "edit_subtitle_style": subtitle_style_edit["params"] if subtitle_style_edit else None,
             "edit_audio_mix": audio_mix_edit["params"] if audio_mix_edit else None,
+            "edit_disclaimer": disclaimer_edit["params"] if disclaimer_edit else None,
             "swap_broll_shots": sorted(broll_by_shot.keys()),
             "reroll_audio_paras": sorted(audio_by_para.keys()),
             "edit_subtitle_indices": sorted(sub_by_idx.keys()),
@@ -823,6 +846,7 @@ def execute_rework_plan(
         "subtitle_overrides.json",
         "subtitle_style.json",
         "audio_mix.json",
+        "disclaimer.json",
         "audio_qa.json",
         "avatar_synced.mp4",
         "rh_summary.json",
@@ -875,6 +899,13 @@ def execute_rework_plan(
             atomic_write_json(
                 run_dir / "audio_mix.json",
                 normalize_audio_mix(ms["edit_audio_mix"], fallback=load_studio_settings().get("audio_mix")),
+            )
+
+        if ms.get("edit_disclaimer"):
+            _emit("disclaimer", "正在更新底部声明小字")
+            atomic_write_json(
+                run_dir / "disclaimer.json",
+                normalize_disclaimer(ms["edit_disclaimer"], fallback=load_studio_settings().get("disclaimer")),
             )
 
         # 2. B-roll swaps

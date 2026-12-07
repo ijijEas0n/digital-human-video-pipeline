@@ -46,6 +46,14 @@ FALLBACK_SETTINGS: dict[str, Any] = {
         "bgm_gain_db": -32.0,
         "bgm_muted": False,
     },
+    "disclaimer": {
+        "enabled": True,
+        "lines": [
+            "本内容为个人经验分享 不构成录取承诺",
+            "具体政策以各院校官方通知为准",
+            "本视频部分采用AI技术",
+        ],
+    },
     "audio_qa": {
         "hard_rms_min_db": -18.5,
         "hard_rms_max_db": -13.5,
@@ -154,5 +162,35 @@ def save_default_audio_mix(mix: dict[str, Any], path: pathlib.Path | None = None
             existing = {}
     norm = normalize_audio_mix(mix, fallback=existing.get("audio_mix"))
     existing["audio_mix"] = norm
+    atomic_write_json(cfg_path, existing)
+    return norm
+
+
+def normalize_disclaimer(raw: dict[str, Any] | None, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    base_enabled = True
+    base_lines = list(FALLBACK_SETTINGS["disclaimer"]["lines"])
+    if isinstance(fallback, dict):
+        if fallback.get("enabled") is not None:
+            base_enabled = bool(fallback["enabled"])
+        if isinstance(fallback.get("lines"), list):
+            base_lines = [str(x).strip()[:40] for x in fallback["lines"] if str(x).strip()][:3]
+    if isinstance(raw, dict):
+        if raw.get("enabled") is not None:
+            base_enabled = bool(raw["enabled"])
+        if isinstance(raw.get("lines"), list):
+            base_lines = [str(x).strip()[:40] for x in raw["lines"] if str(x).strip()][:3]
+    return {"enabled": base_enabled, "lines": base_lines}
+
+
+def save_default_disclaimer(disc: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
+    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    existing = {}
+    if cfg_path.is_file():
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    norm = normalize_disclaimer(disc, fallback=existing.get("disclaimer"))
+    existing["disclaimer"] = norm
     atomic_write_json(cfg_path, existing)
     return norm

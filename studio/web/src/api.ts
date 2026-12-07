@@ -6,6 +6,7 @@ import type {
   BatchJob,
   BrollCategory,
   BrollItem,
+  DisclaimerSettings,
   LocateResult,
   ReworkItem,
   ReworkPlan,
@@ -239,6 +240,13 @@ export const api = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(mix),
+    }),
+
+  saveDisclaimer: (disc: DisclaimerSettings) =>
+    req<{ ok: boolean; disclaimer: DisclaimerSettings }>('/api/video/settings/disclaimer', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(disc),
     }),
 
   getConfigOverview: () => req<StudioConfigOverview>('/api/video/config/overview'),

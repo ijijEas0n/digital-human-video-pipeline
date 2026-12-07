@@ -138,6 +138,11 @@ export interface AudioMixSettings {
   bgm_muted: boolean
 }
 
+export interface DisclaimerSettings {
+  enabled: boolean
+  lines: string[]
+}
+
 export interface SubtitleItem {
   start: number
   end: number
@@ -265,6 +270,8 @@ export interface RunDetail extends RunSummary {
   default_subtitle_style?: SubtitleStyle | null
   audio_mix?: AudioMixSettings | null
   default_audio_mix?: AudioMixSettings | null
+  disclaimer?: DisclaimerSettings | null
+  default_disclaimer?: DisclaimerSettings | null
   bgm_url?: string | null
   broll_plan: {
     video_shots: number
@@ -348,6 +355,7 @@ export interface StudioConfigOverview {
   }
   subtitle_style: SubtitleStyle
   audio_mix: AudioMixSettings
+  disclaimer: DisclaimerSettings
 }
 
 export interface TranscriptOption {

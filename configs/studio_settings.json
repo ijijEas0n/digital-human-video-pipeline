@@ -60,6 +60,14 @@
     "bgm_gain_db": -32.0,
     "bgm_muted": false
   },
+  "disclaimer": {
+    "enabled": true,
+    "lines": [
+      "本内容为个人经验分享 不构成录取承诺",
+      "具体政策以各院校官方通知为准",
+      "本视频部分采用AI技术"
+    ]
+  },
   "audio_qa": {
     "hard_rms_min_db": -18.5,
     "hard_rms_max_db": -13.5,

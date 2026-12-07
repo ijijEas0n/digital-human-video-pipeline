@@ -17,6 +17,9 @@ export function SettingsView() {
   const [singleCap, setSingleCap] = useState(3.0)
   const [maxConc, setMaxConc] = useState(2)
   const [savingStudio, setSavingStudio] = useState(false)
+  const [discEnabled, setDiscEnabled] = useState(true)
+  const [discText, setDiscText] = useState('')
+  const [savingDisc, setSavingDisc] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
 
   const flash = (msg: string) => {
@@ -34,6 +37,8 @@ export function SettingsView() {
       setExportDir(data.export_dir || '~/Desktop')
       setSingleCap(Number(data.budgets?.single_video_cap_cny ?? 3.0))
       setMaxConc(Number(data.concurrency?.max_concurrent_jobs ?? 2))
+      setDiscEnabled(data.disclaimer?.enabled ?? true)
+      setDiscText((data.disclaimer?.lines || []).join('\n'))
     } catch {
       flash('读取配置失败，请检查后端服务状态')
     } finally {
@@ -98,6 +103,26 @@ export function SettingsView() {
       flash(e instanceof Error ? e.message : '保存设置失败')
     } finally {
       setSavingStudio(false)
+    }
+  }
+
+  const handleSaveDisclaimer = async () => {
+    setSavingDisc(true)
+    try {
+      const lines = discText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+      const res = await api.saveDisclaimer({ enabled: discEnabled, lines })
+      setDiscEnabled(res.disclaimer.enabled)
+      setDiscText(res.disclaimer.lines.join('\n'))
+      setCfg((prev) => (prev ? { ...prev, disclaimer: res.disclaimer } : prev))
+      flash(res.disclaimer.enabled ? '全局底部声明已更新，新视频自动生效' : '已关闭全局底部声明，新视频底部将保持纯净留白')
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '保存底部声明失败')
+    } finally {
+      setSavingDisc(false)
     }
   }
 
@@ -295,12 +320,55 @@ export function SettingsView() {
               </div>
             </section>
 
-            {/* Section 3: Current Global Subtitle & Audio Mix Defaults Summary */}
+            {/* Section 3: Bottom Disclaimer & Global Packaging Defaults */}
             <section className="xm-surface-card p-5">
-              <div className="flex items-center gap-2 border-b border-black/[0.06] pb-3">
-                <Sliders className="size-4 text-[#161618]" />
-                <h2 className="text-[14.5px] font-semibold text-[#141416]">当前全局默认成片参数</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] pb-3">
+                <div className="flex items-center gap-2">
+                  <Sliders className="size-4 text-[#161618]" />
+                  <h2 className="text-[14.5px] font-semibold text-[#141416]">底部 AI 声明与默认成片参数</h2>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingDisc}
+                  onClick={handleSaveDisclaimer}
+                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
+                >
+                  {savingDisc ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+                  保存底部声明
+                </button>
               </div>
+
+              <div className="mt-4 rounded-2xl border border-black/[0.07] bg-[#fafafa] p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-[13px] font-semibold text-[#141416]">视频底部 AI 标注 / 免责声明小字</div>
+                    <p className="mt-0.5 text-[11.5px] text-[#71717a]">
+                      最多 3 行，支持自定义内容；关闭后新出片底部将彻底不显示小字（成片页也可对单条 ¥0 切换）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDiscEnabled((v) => !v)}
+                    className={`flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-[12px] font-medium transition ${
+                      discEnabled
+                        ? 'bg-[#161618] text-white'
+                        : 'border border-black/[0.12] bg-white text-[#52525b] hover:text-[#161618]'
+                    }`}
+                  >
+                    {discEnabled ? '已开启显示' : '已关闭（不显示）'}
+                  </button>
+                </div>
+
+                <textarea
+                  rows={3}
+                  disabled={!discEnabled}
+                  value={discText}
+                  onChange={(e) => setDiscText(e.target.value)}
+                  placeholder={'每行一条（最多 3 行），例如：\n本内容为个人经验分享 不构成录取承诺\n具体政策以各院校官方通知为准'}
+                  className="mt-3 w-full resize-none rounded-xl border border-black/[0.1] bg-white p-3 text-[12.5px] leading-relaxed text-[#141416] outline-none focus:border-[#161618] disabled:bg-[#f2f2f4] disabled:text-[#9c9ca5]"
+                />
+              </div>
+
               <div className="mt-3.5 grid grid-cols-1 gap-3 text-[12.5px] sm:grid-cols-2">
                 <div className="rounded-xl border border-black/[0.06] bg-[#fafafa] px-4 py-3">
                   <div className="text-[11.5px] text-[#71717a]">默认字幕样式</div>
