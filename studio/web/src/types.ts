@@ -301,12 +301,53 @@ export interface RunDetail extends RunSummary {
 export interface BrollItem {
   id: string
   type: 'video' | 'photo'
+  category?: string
   tags: string[]
   school: string
   description: string
   duration_sec?: number
   resolution?: string
   thumb_url: string
+  media_url?: string
+}
+
+export interface BrollCategory {
+  name: string
+  count: number
+}
+
+export interface ApiProviderStatus {
+  id: string
+  label: string
+  role: string
+  env_key: string
+  configured: boolean
+  masked: string
+}
+
+export interface WriterModelPreset {
+  id: string
+  provider: string
+  model: string
+  label: string
+}
+
+export interface StudioConfigOverview {
+  providers: ApiProviderStatus[]
+  writer_presets: WriterModelPreset[]
+  models: Record<string, { provider?: string; model?: string; fallback_provider?: string; fallback_model?: string }>
+  export_dir: string
+  budgets: {
+    single_video_cap_cny?: number
+    batch_cap_cny?: number
+    rework_confirm_threshold_cny?: number
+  }
+  concurrency: {
+    max_concurrent_jobs?: number
+    max_audio_heal_retries?: number
+  }
+  subtitle_style: SubtitleStyle
+  audio_mix: AudioMixSettings
 }
 
 export interface TranscriptOption {

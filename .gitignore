@@ -26,6 +26,7 @@ dist/
 # Media binaries & large generated outputs (kept locally in ~/dsh_cache or out/)
 out/
 runs/
+livestreams/
 work/
 rh_chunks/
 *.mp4

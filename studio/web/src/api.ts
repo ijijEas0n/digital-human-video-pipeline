@@ -4,6 +4,7 @@ import type {
   ActiveJobInfo,
   AudioMixSettings,
   BatchJob,
+  BrollCategory,
   BrollItem,
   LocateResult,
   ReworkItem,
@@ -11,6 +12,7 @@ import type {
   RunDetail,
   RunSummary,
   ScriptDoc,
+  StudioConfigOverview,
   SubtitleStyle,
   TranscriptOption,
 } from './types'
@@ -188,6 +190,17 @@ export const api = {
   listTranscripts: () =>
     req<{ transcripts: TranscriptOption[]; batch_jobs: BatchJob[] }>('/api/video/transcripts'),
 
+  importTranscript: async (payload: { liveName: string; content?: string; file?: File | null }) => {
+    const fd = new FormData()
+    fd.append('live_name', payload.liveName)
+    if (payload.content) fd.append('content', payload.content)
+    if (payload.file) fd.append('file', payload.file)
+    return req<{ ok: boolean; transcript: TranscriptOption }>('/api/video/transcripts/import', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+
   createLivestreamBatch: (transcript: string, numTopics: number) =>
     req<{ ok: boolean; job: BatchJob }>('/api/video/livestreams/create-batch', {
       method: 'POST',
@@ -195,9 +208,9 @@ export const api = {
       body: JSON.stringify({ transcript, num_topics: numTopics }),
     }),
 
-  listBroll: (kind = 'all', q = '') =>
-    req<{ total: number; items: BrollItem[] }>(
-      `/api/video/broll?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}`
+  listBroll: (kind = 'all', q = '', category = 'all') =>
+    req<{ total: number; categories: BrollCategory[]; items: BrollItem[] }>(
+      `/api/video/broll?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}`
     ),
 
   visionIngestBroll: async (file: File) => {
@@ -226,5 +239,34 @@ export const api = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(mix),
+    }),
+
+  getConfigOverview: () => req<StudioConfigOverview>('/api/video/config/overview'),
+
+  updateApiKeys: (keys: Record<string, string>) =>
+    req<{ ok: boolean; updated: string[]; overview: StudioConfigOverview }>('/api/video/config/api-keys', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys }),
+    }),
+
+  testApiProvider: (provider: string) =>
+    req<{ ok: boolean; provider: string; message: string; balance_cny?: number }>('/api/video/config/test-provider', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    }),
+
+  updateStudioConfig: (payload: {
+    writer_provider?: string
+    writer_model?: string
+    export_dir?: string
+    single_video_cap_cny?: number
+    max_concurrent_jobs?: number
+  }) =>
+    req<{ ok: boolean; overview: StudioConfigOverview }>('/api/video/config/studio', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     }),
 }

@@ -12,11 +12,12 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import urllib.request
 from contextlib import asynccontextmanager
 from typing import Any
 
 import cv2
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -474,6 +475,77 @@ def list_transcripts() -> dict[str, Any]:
         "transcripts": files,
         "batch_jobs": JOB_MANAGER.list_batch_jobs(),
     }
+
+
+def _normalize_imported_transcript(raw_text: str) -> list[str]:
+    """Clean SRT/VTT timestamps or long unsplit paragraphs into clean per-line normalized transcript."""
+    cleaned_lines: list[str] = []
+    for raw_ln in raw_text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.upper() == "WEBVTT":
+            continue
+        if re.fullmatch(r"\d+", ln):
+            continue
+        if re.match(r"^\d{1,2}:\d{2}:\d{2}[.,]\d{2,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{2,3}", ln):
+            continue
+        ln = re.sub(r"^\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*", "", ln).strip()
+        if not ln:
+            continue
+        if len(ln) > 120:
+            parts = [p.strip() for p in re.split(r"(?<=[。！？!?])\s*", ln) if p.strip()]
+            cleaned_lines.extend(parts)
+        else:
+            cleaned_lines.append(ln)
+    return cleaned_lines
+
+
+@app.post("/api/video/transcripts/import")
+async def import_transcript(
+    live_name: str = Form(...),
+    content: str = Form(default=""),
+    file: UploadFile | None = File(default=None),
+) -> dict[str, Any]:
+    """Import a new livestream transcript via uploaded .txt/.srt/.md file or pasted text."""
+    safe_name = re.sub(r"[\\/:*?\"<>|\n\r\t]+", "_", live_name.strip()).strip(" ._")[:60]
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="请填写直播场次名称")
+
+    raw_text = content or ""
+    if file is not None:
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="上传的文件为空")
+        for enc in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                raw_text = raw_bytes.decode(enc)
+                break
+            except Exception:
+                continue
+        else:
+            raw_text = raw_bytes.decode("utf-8", errors="ignore")
+
+    lines = _normalize_imported_transcript(raw_text)
+    if len(lines) < 20 and sum(len(x) for x in lines) < 300:
+        raise HTTPException(
+            status_code=400,
+            detail=f"直播文字稿内容过短（当前仅 {len(lines)} 行），至少需要约 300 字以上完整口播/直播记录",
+        )
+
+    dst_dir = REPO_ROOT / "livestreams" / safe_name
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_path = dst_dir / "normalized.txt"
+    dst_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    item = {
+        "path": str(dst_path.resolve()),
+        "live_name": safe_name,
+        "lines": len(lines),
+        "valid": True,
+        "label": f"{safe_name}（{len(lines)} 行）",
+    }
+    return {"ok": True, "transcript": item}
 
 
 class CreateLivestreamBatchReq(BaseModel):
@@ -1055,12 +1127,26 @@ def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[s
 # Reusable B-roll Library & Vision Ingest
 # ---------------------------------------------------------------------------
 
+def _classify_broll_category(item: dict[str, Any]) -> str:
+    hay = f"{' '.join(item.get('tags') or [])} {item.get('description') or ''} {item.get('school') or ''}"
+    if any(k in hay for k in ("实验室", "科研", "机械臂", "代码", "算法", "芯片", "电子", "仪器", "工科", "理工")):
+        return "实验室与工科科研"
+    if any(k in hay for k in ("图书馆", "书架", "自习", "教室", "上课", "黑板", "学术", "讲座")):
+        return "图书馆与学习"
+    if any(k in hay for k in ("校门", "主楼", "校徽", "清华", "北大", "北京大学", "北航", "浙大", "浙江大学", "上交", "上海交通", "复旦", "南大", "南京大学", "武大", "哈工大")):
+        return "名校校门与地标"
+    if any(k in hay for k in ("城市", "地铁", "写字楼", "通勤", "职场", "大厂", "夜景", "街道")):
+        return "城市与职场"
+    return "校园风光与建筑"
+
+
 @app.get("/api/video/broll")
-def list_broll(kind: str = "all", q: str = "") -> dict[str, Any]:
+def list_broll(kind: str = "all", q: str = "", category: str = "all") -> dict[str, Any]:
     profile = load_profile()
     merge_vetted_fresh_into_index(profile)
     items = load_broll_index(profile)
     out = []
+    cat_counts: dict[str, int] = {}
     ql = q.strip().lower()
     for x in items:
         if x.get("type") not in ("video", "photo"):
@@ -1075,17 +1161,35 @@ def list_broll(kind: str = "all", q: str = "") -> dict[str, Any]:
             hay = f"{x.get('id','')} {' '.join(x.get('tags') or [])} {x.get('description','')} {x.get('school','')}".lower()
             if ql not in hay:
                 continue
+        cat = _classify_broll_category(x)
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        if category and category != "all" and cat != category:
+            continue
         out.append({
             "id": x["id"],
             "type": x["type"],
+            "category": cat,
             "tags": x.get("tags") or [],
             "school": x.get("school", ""),
             "description": x.get("description", ""),
             "duration_sec": x.get("duration_sec"),
             "resolution": x.get("resolution"),
             "thumb_url": f"/api/video/broll/{x['id']}/thumb",
+            "media_url": f"/api/video/broll/{x['id']}/media",
         })
-    return {"total": len(out), "items": out}
+    cat_order = ["名校校门与地标", "实验室与工科科研", "图书馆与学习", "校园风光与建筑", "城市与职场"]
+    categories = [{"name": c, "count": cat_counts.get(c, 0)} for c in cat_order if cat_counts.get(c, 0) > 0]
+    return {"total": len(out), "categories": categories, "items": out}
+
+
+@app.get("/api/video/broll/{asset_id}/media")
+def broll_media(asset_id: str) -> FileResponse:
+    profile = load_profile()
+    items = load_broll_index(profile)
+    asset = next((x for x in items if x.get("id") == asset_id), None)
+    if not asset or not pathlib.Path(asset["file"]).is_file():
+        raise HTTPException(status_code=404, detail="素材不存在")
+    return FileResponse(str(asset["file"]))
 
 
 @app.get("/api/video/broll/{asset_id}/thumb")
@@ -1130,3 +1234,230 @@ async def upload_and_vision_ingest(file: UploadFile = File(...)) -> dict[str, An
             shutil.copyfileobj(file.file, f)
         res = vision_ingest_asset(tmp, profile, dry_run=False, source_name="StudioUpload")
     return res
+
+
+# ---------------------------------------------------------------------------
+# Studio API Credentials & Configuration Center (Masked Keys Only!)
+# ---------------------------------------------------------------------------
+
+API_PROVIDERS_SPEC = {
+    "atlascloud": {
+        "label": "Atlas Cloud（主写稿模型）",
+        "env_file": pathlib.Path.home() / ".config/atlascloud/.env",
+        "env_key": "ATLASCLOUD_API_KEY",
+        "role": "去水口播写稿 & 全文 AI 改稿（默认 gemini-3.7-flash）",
+    },
+    "deepseek": {
+        "label": "DeepSeek 官方",
+        "env_file": pathlib.Path.home() / ".config/deepseek/.env",
+        "env_key": "DEEPSEEK_API_KEY",
+        "role": "直播选题提炼、划词精修、自然语言返工编译（及写稿回退）",
+    },
+    "minimax": {
+        "label": "MiniMax 语音合成",
+        "env_file": pathlib.Path.home() / ".config/minimax/.env",
+        "env_key": "MINIMAX_API_KEY",
+        "role": "克隆音色分段口播配音",
+    },
+    "runninghub": {
+        "label": "RunningHub 数字人口型",
+        "env_file": pathlib.Path.home() / ".config/runninghub/.env",
+        "env_key": "RUNNINGHUB_API_KEY",
+        "role": "稀疏 5 锚点 LatentSync 1.6 人物对口型",
+    },
+}
+
+WRITER_MODEL_PRESETS = [
+    {"id": "atlas_gem37", "provider": "atlascloud", "model": "google/gemini-3.7-flash", "label": "Gemini 3.7 Flash（推荐 · ~¥0.085/篇 · 28s）"},
+    {"id": "atlas_gpt62", "provider": "atlascloud", "model": "openai/gpt-6.2-sol", "label": "GPT-6.2 Sol（最自然像真人 · ~¥0.23/篇 · 27s）"},
+    {"id": "atlas_gem31pro", "provider": "atlascloud", "model": "google/gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro（强推理 · ~¥0.26/篇 · 89s）"},
+    {"id": "deepseek_flash", "provider": "deepseek", "model": "deepseek-flash", "label": "DeepSeek Flash（极速低价 · ~¥0.04/篇 · 16s）"},
+]
+
+
+def _read_provider_key(provider_id: str) -> str:
+    spec = API_PROVIDERS_SPEC[provider_id]
+    p: pathlib.Path = spec["env_file"]
+    target_k: str = spec["env_key"]
+    if not p.is_file():
+        return ""
+    for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("export "):
+            ln = ln[7:].strip()
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            if k.strip() == target_k:
+                return v.strip().strip("\"'")
+    return ""
+
+
+def _mask_key(val: str) -> str:
+    if not val:
+        return ""
+    if len(val) <= 10:
+        return "*" * max(4, len(val) - 2) + val[-2:]
+    return f"{val[:4]}••••••{val[-4:]}"
+
+
+def _write_provider_key(provider_id: str, new_val: str) -> None:
+    spec = API_PROVIDERS_SPEC[provider_id]
+    p: pathlib.Path = spec["env_file"]
+    target_k: str = spec["env_key"]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines() if p.is_file() else []
+    replaced = False
+    new_lines: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        check = s[7:].strip() if s.startswith("export ") else s
+        if "=" in check and check.split("=", 1)[0].strip() == target_k:
+            prefix = "export " if s.startswith("export ") else ""
+            new_lines.append(f"{prefix}{target_k}={new_val}")
+            replaced = True
+        else:
+            new_lines.append(raw)
+    if not replaced:
+        new_lines.append(f"{target_k}={new_val}")
+    p.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except Exception:
+        pass
+
+
+@app.get("/api/video/config/overview")
+def get_config_overview() -> dict[str, Any]:
+    settings = load_studio_settings()
+    providers = []
+    for pid, spec in API_PROVIDERS_SPEC.items():
+        val = _read_provider_key(pid)
+        providers.append({
+            "id": pid,
+            "label": spec["label"],
+            "role": spec["role"],
+            "env_key": spec["env_key"],
+            "configured": bool(val),
+            "masked": _mask_key(val),
+        })
+    return {
+        "providers": providers,
+        "writer_presets": WRITER_MODEL_PRESETS,
+        "models": settings.get("models") or {},
+        "export_dir": settings.get("export_dir") or "~/Desktop",
+        "budgets": settings.get("budgets") or {},
+        "concurrency": settings.get("concurrency") or {},
+        "subtitle_style": normalize_subtitle_style(settings.get("subtitle_style")),
+        "audio_mix": normalize_audio_mix(settings.get("audio_mix")),
+    }
+
+
+class UpdateApiKeysReq(BaseModel):
+    keys: dict[str, str]
+
+
+@app.put("/api/video/config/api-keys")
+def update_api_keys(req: UpdateApiKeysReq) -> dict[str, Any]:
+    updated: list[str] = []
+    for pid, raw_val in (req.keys or {}).items():
+        if pid not in API_PROVIDERS_SPEC:
+            continue
+        val = (raw_val or "").strip()
+        if not val or "••" in val:
+            continue
+        _write_provider_key(pid, val)
+        updated.append(pid)
+    return {"ok": True, "updated": updated, "overview": get_config_overview()}
+
+
+class TestProviderReq(BaseModel):
+    provider: str
+
+
+@app.post("/api/video/config/test-provider")
+def test_api_provider(req: TestProviderReq) -> dict[str, Any]:
+    pid = req.provider
+    if pid not in API_PROVIDERS_SPEC:
+        raise HTTPException(status_code=400, detail=f"未知服务商: {pid}")
+    key = _read_provider_key(pid)
+    if not key:
+        return {"ok": False, "provider": pid, "message": "尚未配置 API Key"}
+
+    try:
+        if pid == "runninghub":
+            r = urllib.request.Request(
+                "https://www.runninghub.cn/uc/openapi/accountStatus",
+                data=json.dumps({"apikey": key}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Host": "www.runninghub.cn"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("code") == 0:
+                d = data.get("data") or {}
+                bal = float(d.get("remainMoney") or 0.0)
+                return {
+                    "ok": True,
+                    "provider": pid,
+                    "balance_cny": round(bal, 4),
+                    "message": f"连通正常 · 当前余额 ¥{bal:.2f}",
+                }
+            return {"ok": False, "provider": pid, "message": f"鉴权失败：{data.get('msg')}"}
+
+        if pid == "atlascloud":
+            r = urllib.request.Request(
+                "https://api.atlascloud.ai/v1/models",
+                headers={"Authorization": f"Bearer {key}", "User-Agent": "dsh-studio/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(r, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cnt = len(data.get("data") or [])
+            return {"ok": True, "provider": pid, "message": f"连通正常 · 可见 {cnt} 个模型"}
+
+        if pid == "deepseek":
+            r = urllib.request.Request(
+                "https://api.deepseek.com/models",
+                headers={"Authorization": f"Bearer {key}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(r, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cnt = len(data.get("data") or [])
+            return {"ok": True, "provider": pid, "message": f"连通正常 · 可见 {cnt} 个模型"}
+
+        if pid == "minimax":
+            if len(key) < 16:
+                return {"ok": False, "provider": pid, "message": "Key 长度异常，请检查是否完整粘贴"}
+            return {"ok": True, "provider": pid, "message": "密钥格式有效且已就绪（配音按需计费）"}
+    except Exception as e:
+        return {"ok": False, "provider": pid, "message": f"连接失败：{e}"}
+    return {"ok": False, "provider": pid, "message": "不支持的检测类型"}
+
+
+class UpdateStudioConfigReq(BaseModel):
+    writer_provider: str | None = None
+    writer_model: str | None = None
+    export_dir: str | None = None
+    single_video_cap_cny: float | None = None
+    max_concurrent_jobs: int | None = None
+
+
+@app.put("/api/video/config/studio")
+def update_studio_config(req: UpdateStudioConfigReq) -> dict[str, Any]:
+    cfg_path = REPO_ROOT / "configs/studio_settings.json"
+    existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    if req.writer_provider and req.writer_model:
+        models = existing.setdefault("models", {})
+        models.setdefault("script_writer", {}).update({"provider": req.writer_provider, "model": req.writer_model})
+        models.setdefault("script_full_rewrite", {}).update({"provider": req.writer_provider, "model": req.writer_model})
+    if req.export_dir and req.export_dir.strip():
+        existing["export_dir"] = req.export_dir.strip()
+    if req.single_video_cap_cny is not None:
+        existing.setdefault("budgets", {})["single_video_cap_cny"] = max(1.0, min(50.0, round(float(req.single_video_cap_cny), 2)))
+    if req.max_concurrent_jobs is not None:
+        existing.setdefault("concurrency", {})["max_concurrent_jobs"] = max(1, min(4, int(req.max_concurrent_jobs)))
+    atomic_write_json(cfg_path, existing)
+    return {"ok": True, "overview": get_config_overview()}

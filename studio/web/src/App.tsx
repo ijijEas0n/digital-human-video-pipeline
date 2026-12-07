@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Clapperboard, Film, Image as ImageIcon, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { Clapperboard, Film, Image as ImageIcon, PanelLeftClose, PanelLeftOpen, Settings } from 'lucide-react'
 import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import { api } from './api'
 import { BrollLibraryView } from './components/BrollLibraryView'
 import { OverviewPage } from './components/OverviewPage'
 import { ProductionLaunchStage } from './components/ProductionLaunchStage'
 import { ScriptReviewPage } from './components/ScriptReviewPage'
+import { SettingsView } from './components/SettingsView'
 import { VideoReviewPage } from './components/VideoReviewPage'
 import type { BatchJob, RunDetail, RunSummary } from './types'
 
-type NavTab = 'production' | 'broll'
+type NavTab = 'production' | 'broll' | 'settings'
 type ViewMode =
   | { kind: 'overview' }
   | { kind: 'script'; runId: string }
@@ -136,6 +137,7 @@ export function App() {
               {[
                 { id: 'production' as const, label: '视频制作', icon: Clapperboard },
                 { id: 'broll' as const, label: '素材库', icon: ImageIcon },
+                { id: 'settings' as const, label: '设置', icon: Settings },
               ].map((item) => {
                 const Icon = item.icon
                 const active = navTab === item.id
@@ -194,6 +196,17 @@ export function App() {
                 className="h-full w-full"
               >
                 <BrollLibraryView />
+              </motion.div>
+            ) : navTab === 'settings' ? (
+              <motion.div
+                key="settings"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16 }}
+                className="h-full w-full"
+              >
+                <SettingsView />
               </motion.div>
             ) : view.kind === 'overview' ? (
               <motion.div

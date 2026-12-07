@@ -12,6 +12,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Upload,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
@@ -99,10 +100,15 @@ export function OverviewPage({
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
+  const [createTab, setCreateTab] = useState<'select' | 'import'>('select')
   const [transcripts, setTranscripts] = useState<TranscriptOption[]>([])
   const [selectedTranscript, setSelectedTranscript] = useState('')
   const [topicCount, setTopicCount] = useState(5)
   const [submittingBatch, setSubmittingBatch] = useState(false)
+  const [importName, setImportName] = useState('')
+  const [importText, setImportText] = useState('')
+  const [importFile, setImportFile] = useState<File | null>(null)
+  const [importingLive, setImportingLive] = useState(false)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
@@ -201,6 +207,34 @@ export function OverviewPage({
       flash(e instanceof Error ? e.message : '提交失败')
     } finally {
       setSubmittingBatch(false)
+    }
+  }
+
+  const handleImportTranscript = async () => {
+    const name = importName.trim() || (importFile?.name.replace(/\.[^.]+$/, '') ?? '')
+    if (!name) {
+      flash('请先填写直播名称')
+      return
+    }
+    if (!importFile && !importText.trim()) {
+      flash('请上传直播文字稿文件（.txt/.srt/.md）或直接粘贴逐字稿内容')
+      return
+    }
+    setImportingLive(true)
+    try {
+      const res = await api.importTranscript({ liveName: name, content: importText, file: importFile })
+      const added = res.transcript
+      setTranscripts((prev) => [added, ...prev.filter((t) => t.path !== added.path)])
+      setSelectedTranscript(added.path)
+      setImportName('')
+      setImportText('')
+      setImportFile(null)
+      setCreateTab('select')
+      flash(`已添加直播「${added.live_name}」（${added.lines} 行），可直接开始提炼写稿`)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '添加直播失败')
+    } finally {
+      setImportingLive(false)
     }
   }
 
@@ -765,68 +799,167 @@ export function OverviewPage({
                 </button>
               </div>
 
-              <div className="mt-5 space-y-4">
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择已有直播</label>
-                  {transcripts.length === 0 ? (
-                    <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
-                      本地配置目录下暂未发现可用的直播转写文件
+              {/* Dual Tab: Pick existing livestream OR Add a brand-new livestream */}
+              <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-[#f2f2f4] p-1">
+                <button
+                  type="button"
+                  onClick={() => setCreateTab('select')}
+                  className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
+                    createTab === 'select' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
+                  }`}
+                >
+                  选择已有直播 ({transcripts.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreateTab('import')}
+                  className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
+                    createTab === 'import' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
+                  }`}
+                >
+                  + 添加新直播
+                </button>
+              </div>
+
+              {createTab === 'select' ? (
+                <>
+                  <div className="mt-5 space-y-4">
+                    <div>
+                      <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择直播场次</label>
+                      {transcripts.length === 0 ? (
+                        <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
+                          暂无直播文稿，请切到「+ 添加新直播」上传或粘贴逐字稿
+                        </div>
+                      ) : (
+                        <select
+                          value={selectedTranscript}
+                          onChange={(e) => setSelectedTranscript(e.target.value)}
+                          className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                        >
+                          {transcripts.map((t) => (
+                            <option key={t.path} value={t.path} disabled={!t.valid}>
+                              {t.label}
+                              {!t.valid ? '（内容不足）' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
-                  ) : (
-                    <select
-                      value={selectedTranscript}
-                      onChange={(e) => setSelectedTranscript(e.target.value)}
-                      className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
-                    >
-                      {transcripts.map((t) => (
-                        <option key={t.path} value={t.path} disabled={!t.valid}>
-                          {t.label}
-                          {!t.valid ? '（内容不足）' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
 
-                <div>
-                  <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">提炼并生成条数</label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {[3, 5, 8].map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        onClick={() => setTopicCount(n)}
-                        className={`h-9 cursor-pointer rounded-xl border text-[13px] font-medium transition ${
-                          topicCount === n
-                            ? 'border-[#161618] bg-[#161618] text-white'
-                            : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25'
-                        }`}
-                      >
-                        {n} 条
-                      </button>
-                    ))}
+                    <div>
+                      <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">提炼并生成条数</label>
+                      <div className="grid grid-cols-3 gap-2">
+                        {[3, 5, 8].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => setTopicCount(n)}
+                            className={`h-9 cursor-pointer rounded-xl border text-[13px] font-medium transition ${
+                              topicCount === n
+                                ? 'border-[#161618] bg-[#161618] text-white'
+                                : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25'
+                            }`}
+                          >
+                            {n} 条
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
-                </div>
-              </div>
 
-              <div className="mt-6 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setCreateOpen(false)}
-                  className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={submittingBatch || !selectedTranscript}
-                  onClick={handleCreateBatch}
-                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
-                >
-                  {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
-                  开始提炼并写稿
-                </button>
-              </div>
+                  <div className="mt-6 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCreateOpen(false)}
+                      className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingBatch || !selectedTranscript}
+                      onClick={handleCreateBatch}
+                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                    >
+                      {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
+                      开始提炼并写稿
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mt-4 space-y-3.5">
+                    <div>
+                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">直播场次名称</label>
+                      <input
+                        value={importName}
+                        onChange={(e) => setImportName(e.target.value)}
+                        placeholder="如：12月保研专场_机械跨保"
+                        className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">
+                        上传直播逐字稿 / 字幕文件（支持 .txt / .srt / .md）
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-black/[0.18] bg-[#f8f8f9] px-3.5 py-2.5 text-[12.5px] text-[#52525b] transition hover:border-[#161618] hover:bg-white">
+                        <span className="flex items-center gap-2 truncate">
+                          <Upload className="size-4 shrink-0 text-[#71717a]" />
+                          {importFile ? importFile.name : '点击选择本地文字稿或 SRT 字幕文件…'}
+                        </span>
+                        {importFile && (
+                          <span className="ml-2 shrink-0 font-mono text-[11px] text-[#71717a]">
+                            {(importFile.size / 1024).toFixed(1)} KB
+                          </span>
+                        )}
+                        <input
+                          type="file"
+                          accept=".txt,.srt,.md,.vtt,text/plain"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null
+                            setImportFile(f)
+                            if (f && !importName.trim()) {
+                              setImportName(f.name.replace(/\.[^.]+$/, ''))
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">或直接粘贴直播逐字稿</label>
+                      <textarea
+                        rows={5}
+                        value={importText}
+                        onChange={(e) => setImportText(e.target.value)}
+                        placeholder="粘贴完整直播文字记录（自动清洗 SRT 时间戳与空行）…"
+                        className="w-full resize-none rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[12.5px] leading-relaxed text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="mt-5 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCreateTab('select')}
+                      className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                    >
+                      返回选择
+                    </button>
+                    <button
+                      type="button"
+                      disabled={importingLive}
+                      onClick={handleImportTranscript}
+                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                    >
+                      {importingLive && <Loader2 className="size-3.5 animate-spin" />}
+                      保存并选用该直播
+                    </button>
+                  </div>
+                </>
+              )}
             </motion.div>
           </motion.div>
         )}

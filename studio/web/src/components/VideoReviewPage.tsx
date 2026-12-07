@@ -287,6 +287,33 @@ export function VideoReviewPage({
     setTimeout(() => setToast(null), 3400)
   }
 
+  const activeVersionMeta = useMemo(() => {
+    const verObj = versions.find((v) => v.version === activeVer)
+    const histEntry = (detail.rework_history || []).find((h) => h.version === activeVer)
+    const rawItems =
+      (histEntry?.items as ReworkItem[] | undefined) ||
+      ((verObj?.rework_summary as { items?: ReworkItem[] } | null | undefined)?.items ?? [])
+    const labels = rawItems.map((it) => it.label).filter(Boolean)
+    const cost = histEntry?.est_cost_cny ?? (verObj?.rework_summary as { est_cost_cny?: number } | null | undefined)?.est_cost_cny
+    return {
+      isInitial: activeVer === 'v1' && labels.length === 0,
+      labels,
+      cost: typeof cost === 'number' ? cost : null,
+      createdAt: histEntry?.created_at || verObj?.created_at || null,
+    }
+  }, [versions, activeVer, detail.rework_history])
+
+  const getVersionTooltip = (ver: string) => {
+    if (ver === 'v1') return 'v1：初始自动出片版本'
+    const hist = (detail.rework_history || []).find((h) => h.version === ver)
+    const verObj = versions.find((v) => v.version === ver)
+    const rawItems =
+      (hist?.items as ReworkItem[] | undefined) ||
+      ((verObj?.rework_summary as { items?: ReworkItem[] } | null | undefined)?.items ?? [])
+    const labels = rawItems.map((it) => it.label).filter(Boolean)
+    return labels.length > 0 ? `${ver} 改动：${labels.join('；')}` : `${ver} 返工版本`
+  }
+
   const totalDur = useMemo(() => {
     if (detail.voice_meta?.total_duration) return detail.voice_meta.total_duration
     const subs = detail.subtitles_aligned?.subtitles || []
@@ -729,12 +756,16 @@ export function VideoReviewPage({
                 <button
                   key={v.version}
                   type="button"
+                  title={getVersionTooltip(v.version)}
                   onClick={() => onSwitchVersion(v.version)}
-                  className={`cursor-pointer rounded-full px-3 py-1 font-mono text-[11.5px] font-medium transition ${
+                  className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 font-mono text-[11.5px] font-medium transition ${
                     activeVer === v.version ? 'bg-white text-[#161618] shadow-xs' : 'text-[#71717a] hover:text-[#161618]'
                   }`}
                 >
-                  {v.version}
+                  <span>{v.version}</span>
+                  {v.version !== 'v1' && (
+                    <span className={`size-1.5 rounded-full ${activeVer === v.version ? 'bg-emerald-500' : 'bg-black/25'}`} />
+                  )}
                 </button>
               ))}
             </div>
@@ -1267,6 +1298,53 @@ export function VideoReviewPage({
                 </span>
               )}
             </div>
+
+            {/* Version Change Summary Strip (shows exact delta of v1 / v2 / vN at a glance) */}
+            {(versions.length > 1 || activeVersionMeta.labels.length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.055] bg-[#f8f8f9] px-5 py-2.5 text-[11.5px]">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="shrink-0 rounded-md bg-[#161618] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-white">
+                    {activeVer}
+                  </span>
+                  {activeVersionMeta.labels.length > 0 ? (
+                    activeVersionMeta.labels.map((lb, idx) => (
+                      <span
+                        key={idx}
+                        className="inline-flex items-center rounded-md border border-black/[0.08] bg-white px-2 py-0.5 text-[11px] text-[#27272a]"
+                      >
+                        {lb}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[#52525b]">初始自动出片版本（配音 + 实拍配镜 + 5 锚点对口型）</span>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-[#71717a]">
+                  {detail.subtitle_style && (
+                    <span>
+                      {detail.subtitle_style.font === 'bold'
+                        ? '黑体'
+                        : detail.subtitle_style.font === 'songti_regular'
+                          ? '宋体'
+                          : '宋体粗'}
+                      ·Y{detail.subtitle_style.center_y}
+                    </span>
+                  )}
+                  {detail.audio_mix && (
+                    <span>
+                      人声{detail.audio_mix.voice_gain_db >= 0 ? '+' : ''}
+                      {detail.audio_mix.voice_gain_db.toFixed(1)}/BGM
+                      {detail.audio_mix.bgm_muted ? '静音' : `${detail.audio_mix.bgm_gain_db.toFixed(0)}dB`}
+                    </span>
+                  )}
+                  {activeVersionMeta.cost !== null && (
+                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700">
+                      {activeVersionMeta.cost === 0 ? '¥0' : `~¥${activeVersionMeta.cost.toFixed(2)}`}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Minimal Inline "Modify Here" Composer */}
             <AnimatePresence>
