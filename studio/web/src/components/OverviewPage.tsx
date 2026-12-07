@@ -405,6 +405,8 @@ export function OverviewPage({
               const ctaText = primaryCtaLabel(run.review_status)
               const isVideoStage = run.review_status === 'video_pending' || run.review_status === 'approved'
               const isExpanded = expandedRunId === run.run_id
+              const isMenuOpen = menuOpenId === run.run_id
+              const openUpward = filtered.length >= 4 && idx >= filtered.length - 2
               const versionLabel =
                 run.versions.length > 1
                   ? `v1–${run.versions[run.versions.length - 1].version}`
@@ -418,9 +420,9 @@ export function OverviewPage({
                   initial={prefersReduced ? false : { opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.2, delay: Math.min(idx * 0.03, 0.2) }}
-                  className="xm-card-outer"
+                  className={`xm-card-outer relative ${isMenuOpen ? 'z-30' : 'z-0'}`}
                 >
-                  <div className="xm-card-inner relative overflow-hidden">
+                  <div className="xm-card-inner relative">
                     <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 sm:flex-nowrap">
                       {/* Left: Compact Cover / Doc Thumbnail + Title + Single Concise Meta Line */}
                       <button
@@ -587,14 +589,21 @@ export function OverviewPage({
                         </button>
 
                         <AnimatePresence>
-                          {menuOpenId === run.run_id && (
-                            <motion.div
-                              initial={{ opacity: 0, scale: 0.96, y: -4 }}
-                              animate={{ opacity: 1, scale: 1, y: 0 }}
-                              exit={{ opacity: 0, scale: 0.96, y: -4 }}
-                              transition={{ duration: 0.14 }}
-                              className="absolute top-10 right-0 z-30 w-44 rounded-2xl border border-black/[0.08] bg-white/95 p-1.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.16)] backdrop-blur-md"
-                            >
+                          {isMenuOpen && (
+                            <>
+                              <div
+                                className="fixed inset-0 z-20"
+                                onClick={() => setMenuOpenId(null)}
+                              />
+                              <motion.div
+                                initial={{ opacity: 0, scale: 0.96, y: openUpward ? 4 : -4 }}
+                                animate={{ opacity: 1, scale: 1, y: 0 }}
+                                exit={{ opacity: 0, scale: 0.96, y: openUpward ? 4 : -4 }}
+                                transition={{ duration: 0.14 }}
+                                className={`absolute right-0 z-30 w-44 rounded-2xl border border-black/[0.08] bg-white/98 p-1.5 shadow-[0_14px_34px_-8px_rgba(0,0,0,0.2)] backdrop-blur-md ${
+                                  openUpward ? 'bottom-10' : 'top-10'
+                                }`}
+                              >
                               <button
                                 type="button"
                                 onClick={() => {
@@ -639,7 +648,8 @@ export function OverviewPage({
                                   </button>
                                 </>
                               )}
-                            </motion.div>
+                              </motion.div>
+                            </>
                           )}
                         </AnimatePresence>
                       </div>

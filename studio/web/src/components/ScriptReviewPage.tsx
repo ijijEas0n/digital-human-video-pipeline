@@ -69,10 +69,11 @@ interface Props {
   siblingIds: string[]
   onBack: () => void
   onSwitchRun: (runId: string) => void
+  onApprovedNotice?: (title: string, hasNext: boolean) => void
   onSaved: () => void
 }
 
-export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onSaved }: Props) {
+export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onApprovedNotice, onSaved }: Props) {
   const prefersReduced = useReducedMotion()
   const isReadOnly = detail.is_archived || detail.script_locked || ['producing', 'reworking', 'approved'].includes(detail.review_status)
 
@@ -401,11 +402,12 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onSa
       onSaved()
       // Advance cleanly to next pending script in same queue, or return to overview
       const nextSibling = siblingIds.find((id, i) => id !== detail.run_id && i > curIdx) || siblingIds.find((id) => id !== detail.run_id)
+      const approvedTitle = latestDraftRef.current?.title_recommended?.line1 || detail.title_line1 || '当前文案'
+      onApprovedNotice?.(approvedTitle, Boolean(nextSibling))
       if (nextSibling) {
         onSwitchRun(nextSibling)
       } else {
-        flash('已锁定文案并启动后台自动出片，本批待审文案已全部审完')
-        setTimeout(onBack, 900)
+        onBack()
       }
     } catch (e) {
       flash(e instanceof Error ? e.message : '启动制作失败')

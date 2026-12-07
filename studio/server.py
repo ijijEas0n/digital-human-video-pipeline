@@ -798,7 +798,10 @@ def rework_submit(run_id: str, req: SubmitReworkReq) -> dict[str, Any]:
     state = read_state_readonly(run_dir) or {}
     if is_legacy_archived_state(state):
         raise HTTPException(status_code=403, detail="历史归档任务为只读保护，不可直接触发返工")
-    if state.get("review_status") == "approved":
+    is_pure_subtitle_style = bool(req.items) and all(
+        str(x.get("action") or "") == "edit_subtitle_style" for x in req.items
+    )
+    if state.get("review_status") == "approved" and not is_pure_subtitle_style:
         raise HTTPException(status_code=409, detail="该成片已审批完成，如需重做请新建任务")
     if state.get("review_status") in ("producing", "reworking"):
         raise HTTPException(status_code=409, detail="当前视频正在制作中，请等待完成后再提交返工")

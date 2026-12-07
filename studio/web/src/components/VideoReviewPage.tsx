@@ -72,6 +72,7 @@ export function VideoReviewPage({
   const [styleOpen, setStyleOpen] = useState(false)
   const [subStyle, setSubStyle] = useState<SubtitleStyle>(initialSubStyle)
   const [savingDefaultStyle, setSavingDefaultStyle] = useState(false)
+  const [rerenderingStyle, setRerenderingStyle] = useState(false)
 
   // Minimal "Modify Here" composer state (strictly localized; NEVER defaults to seg_01)
   const [composerOpen, setComposerOpen] = useState(false)
@@ -191,25 +192,44 @@ export function VideoReviewPage({
     }
   }
 
-  const handleQueueSubtitleStyleRework = () => {
-    const fontLabels: Record<SubtitleStyle['font'], string> = {
-      songti_bold: '宋体粗',
-      songti_regular: '宋体',
-      bold: '黑体粗',
+  const handleRerenderSubtitleStyleNow = async () => {
+    if (isReadOnlyArchive || isWorking) return
+    if (!isLatestVer) {
+      flash(`请先切回最新版本 ${latestVer} 再重渲字幕样式`)
+      return
     }
-    const newItem: ReworkItem = {
-      id: `rw_substyle_${Date.now()}`,
-      kind: 'executable',
-      action: 'edit_subtitle_style',
-      time_sec: 0,
-      label: `调字幕样式 → ${fontLabels[subStyle.font]} · ${subStyle.font_size}px · Y=${subStyle.center_y}`,
-      params: { ...subStyle },
-      scope_desc: '仅重渲染画面字幕样式与位置（不重配音、不重做口型）',
-      est_cost_cny: 0,
-      warnings: [],
+    setRerenderingStyle(true)
+    try {
+      const fontLabels: Record<SubtitleStyle['font'], string> = {
+        songti_bold: '宋体粗',
+        songti_regular: '宋体',
+        bold: '黑体粗',
+      }
+      const item: ReworkItem = {
+        id: `rw_substyle_${Date.now()}`,
+        kind: 'executable',
+        action: 'edit_subtitle_style',
+        time_sec: 0,
+        label: `调字幕样式 → ${fontLabels[subStyle.font]} · ${subStyle.font_size}px · Y=${subStyle.center_y}`,
+        params: { ...subStyle },
+        scope_desc: '仅重渲染画面字幕样式与位置（不重配音、不重做口型）',
+        est_cost_cny: 0,
+        warnings: [],
+      }
+      await api.submitRework(detail.run_id, {
+        version: activeVer,
+        items: [item],
+        confirm_executable_only: true,
+        budget_confirmed: true,
+      })
+      flash('已开始 ¥0 重渲新版本字幕（约 2 分钟完成，完成后将自动替换画面原字幕）')
+      setStyleOpen(false)
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '发起重渲失败')
+    } finally {
+      setRerenderingStyle(false)
     }
-    setReworkItems((prev) => [...prev.filter((x) => x.action !== 'edit_subtitle_style'), newItem])
-    flash('已加入 0 元返工清单，点右侧「开始返工」即可重渲本条')
   }
 
   const seekTo = (sec: number) => {
@@ -606,11 +626,13 @@ export function VideoReviewPage({
       <div className="flex-1 overflow-y-auto px-6 py-5 md:overflow-hidden">
         <div className="mx-auto grid h-full max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[316px_minmax(0,1fr)] lg:grid-cols-[348px_minmax(0,1fr)]">
           {/* Left: Vertical 9:16 Video Player + Lightweight Issue Marker Strip */}
-          <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between p-4">
-            <div className="relative flex min-h-0 w-full flex-1 items-center justify-center">
+          <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between overflow-y-auto p-4">
+            <div className={`relative flex w-full items-center justify-center transition-all ${styleOpen ? 'min-h-[260px] shrink-0' : 'min-h-0 flex-1'}`}>
               <div
                 ref={previewBoxRef}
-                className="relative flex aspect-[9/16] h-full max-h-[580px] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)]"
+                className={`relative flex aspect-[9/16] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)] transition-all ${
+                  styleOpen ? 'h-[370px]' : 'h-full max-h-[580px]'
+                }`}
               >
                 {detail.active_video_file ? (
                   <video
@@ -628,6 +650,11 @@ export function VideoReviewPage({
                 {/* 1:1 WYSIWYG Subtitle Position / Font / Size Preview Overlay */}
                 {styleOpen && !audioOnly && (
                   <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <div className="absolute top-2 inset-x-0 flex justify-center">
+                      <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[10px] font-medium text-amber-200 backdrop-blur-sm">
+                        新样式位置预览 · 点下方「¥0 重渲本条」后替换画面原字幕
+                      </span>
+                    </div>
                     <div
                       className="absolute inset-x-0 border-t border-dashed border-amber-300/60"
                       style={{ top: `${(1624 / 1920) * 100}%` }}
@@ -646,12 +673,12 @@ export function VideoReviewPage({
                             : "'Songti SC', 'STSong', 'Noto Serif CJK SC', serif",
                         fontWeight: subStyle.font === 'songti_regular' ? 400 : 700,
                         fontSize: `${Math.max(10, subStyle.font_size * (previewBoxW / 1080))}px`,
-                        color: '#ffffff',
+                        color: '#fef08a',
                         textShadow:
-                          '0 1px 4px rgba(0,0,0,0.95), -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000',
+                          '0 1px 4px rgba(0,0,0,0.98), -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000',
                       }}
                     >
-                      <span className="inline-block rounded border border-dashed border-white/55 bg-black/25 px-1.5 py-0.5">
+                      <span className="inline-block rounded border border-dashed border-amber-300/80 bg-black/45 px-1.5 py-0.5">
                         {activeSubtitleText}
                       </span>
                     </div>
@@ -757,7 +784,7 @@ export function VideoReviewPage({
                   initial={{ opacity: 0, height: 0 }}
                   animate={{ opacity: 1, height: 'auto' }}
                   exit={{ opacity: 0, height: 0 }}
-                  className="mt-2.5 w-full overflow-hidden rounded-xl border border-black/[0.08] bg-[#f8f8f9]"
+                  className="mt-2.5 w-full shrink-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#f8f8f9]"
                 >
                   <div className="space-y-2.5 p-3 text-[11.5px]">
                     <div className="flex items-center justify-between">
@@ -839,16 +866,21 @@ export function VideoReviewPage({
                       >
                         {savingDefaultStyle ? '保存中…' : '存为全局默认'}
                       </button>
-                      {!isApproved && !isReadOnlyArchive && !isWorking && (
+                      {!isReadOnlyArchive && !isWorking && (
                         <button
                           type="button"
-                          onClick={handleQueueSubtitleStyleRework}
-                          className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-lg bg-[#161618] px-2 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30]"
+                          disabled={rerenderingStyle}
+                          onClick={handleRerenderSubtitleStyleNow}
+                          className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-[#161618] px-2 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30] disabled:opacity-50"
                         >
-                          加入返工 ¥0
+                          {rerenderingStyle ? <Loader2 className="size-3 animate-spin" /> : null}
+                          {rerenderingStyle ? '提交中…' : '¥0 重渲本条'}
                         </button>
                       )}
                     </div>
+                    <p className="text-[10.5px] leading-snug text-[#71717a]">
+                      旧版画面原字幕已压进视频；点「¥0 重渲本条」将按上方位置与字体生成新版替换（零扣费）。
+                    </p>
                   </div>
                 </motion.div>
               )}
