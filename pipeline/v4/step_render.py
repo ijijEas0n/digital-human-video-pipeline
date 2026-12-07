@@ -9,6 +9,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -26,6 +27,9 @@ from .common import (
 )
 from .studio_config import load_studio_settings
 from .version_store import apply_subtitle_overrides
+
+# Serialize heavy CPU/Metal local render.py subprocesses while keeping cloud audio/lipsync steps concurrent.
+_LOCAL_RENDER_LOCK = threading.Lock()
 
 
 def ffprobe_json(path: pathlib.Path) -> dict[str, Any]:
@@ -156,7 +160,8 @@ def run_render_step(
         tl_path.write_text(json.dumps(tl, ensure_ascii=False, indent=2), encoding="utf-8")
 
         render_py = resolve_repo_path(profile["paths"]["render_py"])
-        subprocess.run([sys.executable, str(render_py), str(tl_path), str(final_mp4)], check=True, stdin=subprocess.DEVNULL)
+        with _LOCAL_RENDER_LOCK:
+            subprocess.run([sys.executable, str(render_py), str(tl_path), str(final_mp4)], check=True, stdin=subprocess.DEVNULL)
 
         # Verify A/V sync & FULL-FILM audio loudness (replaces legacy 16s-only check)
         chk_wav = run_dir / "final_check_full.wav"

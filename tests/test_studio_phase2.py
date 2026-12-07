@@ -531,3 +531,36 @@ def test_v4_core_standards_regression():
         assert all(w["clips"] == 0 and w["rms_db"] > -30.0 for w in wins)
         hard, _soft = evaluate_paragraph_qa(m, "传统工科转AI算法", 0.95)
         assert hard == []
+
+
+# 10. Phase 3 Concurrency & Resume Cost Accounting Regression
+def test_lipsync_resume_cost_accounting_and_render_lock(tmp_path: pathlib.Path):
+    from pipeline.v4.common import compute_file_sha256
+    from pipeline.v4.step_lipsync import _submit_and_download_chunks
+    from pipeline.v4.step_render import _LOCAL_RENDER_LOCK
+
+    # Verify local render lock is a working mutual-exclusion lock
+    assert _LOCAL_RENDER_LOCK.acquire(blocking=False) is True
+    try:
+        assert _LOCAL_RENDER_LOCK.acquire(blocking=False) is False
+    finally:
+        _LOCAL_RENDER_LOCK.release()
+
+    # Verify already-downloaded chunk backfills consumeMoney from rh_tasks.json without API call
+    in_mp4 = tmp_path / "in.mp4"
+    in_wav = tmp_path / "in.wav"
+    out_mp4 = tmp_path / "out.mp4"
+    in_mp4.write_bytes(b"mp4data" * 100)
+    in_wav.write_bytes(b"wavdata" * 100)
+    out_mp4.write_bytes(b"doneout" * 3000)  # > 10000 bytes -> already completed before crash
+
+    fp = f"{compute_file_sha256(in_mp4)}_{compute_file_sha256(in_wav)}"
+    ledger_path = tmp_path / "rh_tasks.json"
+    ledger_path.write_text(
+        json.dumps({"tasks": {fp: {"seg_id": "seg_04", "taskId": "tid_prev_1", "status": "SUCCESS", "consumeMoney": 0.172}}}),
+        encoding="utf-8",
+    )
+    chunks = [{"seg_id": "seg_04", "in_mp4": str(in_mp4), "in_wav": str(in_wav), "out_mp4": str(out_mp4), "dur": 4.4}]
+    total = _submit_and_download_chunks("dummy_key", "dummy_app", 2, chunks, ledger_path=ledger_path)
+    assert total == 0.172
+    assert chunks[0]["taskId"] == "tid_prev_1"

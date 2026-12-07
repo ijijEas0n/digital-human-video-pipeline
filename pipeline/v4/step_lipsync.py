@@ -148,11 +148,14 @@ def _submit_and_download_chunks(
     pending = []
     active = []
     for c in chunks:
-        if pathlib.Path(c["out_mp4"]).is_file() and pathlib.Path(c["out_mp4"]).stat().st_size > 10000:
-            continue
         fp = f"{compute_file_sha256(pathlib.Path(c['in_mp4']))}_{compute_file_sha256(pathlib.Path(c['in_wav']))}"
         c["input_fp"] = fp
         prev = tasks_map.get(fp)
+        if pathlib.Path(c["out_mp4"]).is_file() and pathlib.Path(c["out_mp4"]).stat().st_size > 10000:
+            if prev and prev.get("consumeMoney") is not None:
+                c["consumeMoney"] = float(prev.get("consumeMoney") or 0.0)
+                c["taskId"] = prev.get("taskId")
+            continue
         if prev and prev.get("taskId") and prev.get("status") not in ("FAILED", "ERROR"):
             st = rh_post("/task/openapi/status", {"apiKey": api_key, "taskId": prev["taskId"]})
             state = st.get("data")
