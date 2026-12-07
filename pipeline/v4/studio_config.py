@@ -7,7 +7,7 @@ import os
 import pathlib
 from typing import Any
 
-from .common import REPO_ROOT
+from .common import REPO_ROOT, atomic_write_json
 
 DEFAULT_SETTINGS_PATH = REPO_ROOT / "configs/studio_settings.json"
 
@@ -35,6 +35,11 @@ FALLBACK_SETTINGS: dict[str, Any] = {
     "time_lock": {
         "min_gap_sec": 0.08,
         "max_atempo_ratio": 1.08,
+    },
+    "subtitle_style": {
+        "font": "songti_bold",
+        "font_size": 67,
+        "center_y": 1495,
     },
     "audio_qa": {
         "hard_rms_min_db": -18.5,
@@ -87,3 +92,34 @@ def get_transcript_roots(settings: dict[str, Any] | None = None) -> list[pathlib
 def get_export_dir(settings: dict[str, Any] | None = None) -> pathlib.Path:
     cfg = settings or load_studio_settings()
     return pathlib.Path(cfg.get("export_dir") or "~/Desktop").expanduser().resolve()
+
+
+ALLOWED_SUBTITLE_FONTS = ("songti_bold", "songti_regular", "bold")
+
+
+def normalize_subtitle_style(raw: dict[str, Any] | None, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = dict(FALLBACK_SETTINGS["subtitle_style"])
+    if isinstance(fallback, dict):
+        base.update({k: v for k, v in fallback.items() if v is not None})
+    if isinstance(raw, dict):
+        if raw.get("font") in ALLOWED_SUBTITLE_FONTS:
+            base["font"] = str(raw["font"])
+        if raw.get("font_size") is not None:
+            base["font_size"] = max(48, min(88, int(round(float(raw["font_size"])))))
+        if raw.get("center_y") is not None:
+            base["center_y"] = max(1080, min(1555, int(round(float(raw["center_y"])))))
+    return base
+
+
+def save_default_subtitle_style(style: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
+    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    existing = {}
+    if cfg_path.is_file():
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    norm = normalize_subtitle_style(style, fallback=existing.get("subtitle_style"))
+    existing["subtitle_style"] = norm
+    atomic_write_json(cfg_path, existing)
+    return norm

@@ -10,6 +10,7 @@ import type {
   RunDetail,
   RunSummary,
   ScriptDoc,
+  SubtitleStyle,
   TranscriptOption,
 } from './types'
 
@@ -209,4 +210,11 @@ export const api = {
 
   mediaUrl: (runId: string, relPath: string, bust?: string | number) =>
     `/api/video/runs/${encodeURIComponent(runId)}/media/${relPath}${bust ? `?t=${bust}` : ''}`,
+
+  saveSubtitleStyle: (style: SubtitleStyle) =>
+    req<{ ok: boolean; subtitle_style: SubtitleStyle }>('/api/video/settings/subtitle-style', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(style),
+    }),
 }

@@ -14,11 +14,12 @@ import {
   Send,
   SlidersHorizontal,
   Trash2,
+  Type,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ApiError, api } from '../api'
-import type { BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail } from '../types'
+import type { BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail, SubtitleStyle } from '../types'
 
 interface Props {
   detail: RunDetail
@@ -47,6 +48,8 @@ export function VideoReviewPage({
   const prefersReduced = useReducedMotion()
   const videoRef = useRef<HTMLVideoElement>(null)
   const audioRef = useRef<HTMLAudioElement>(null)
+  const previewBoxRef = useRef<HTMLDivElement>(null)
+  const [previewBoxW, setPreviewBoxW] = useState(290)
 
   const versions = detail.versions || []
   const activeVer = detail.active_version || versions[versions.length - 1]?.version || 'v1'
@@ -59,6 +62,16 @@ export function VideoReviewPage({
   const [audioOnly, setAudioOnly] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [toast, setToast] = useState<string | null>(null)
+
+  // Live subtitle style tuner (position / font / size) on preview canvas
+  const initialSubStyle: SubtitleStyle = {
+    font: detail.subtitle_style?.font || detail.default_subtitle_style?.font || 'songti_bold',
+    font_size: detail.subtitle_style?.font_size ?? detail.default_subtitle_style?.font_size ?? 67,
+    center_y: detail.subtitle_style?.center_y ?? detail.default_subtitle_style?.center_y ?? 1495,
+  }
+  const [styleOpen, setStyleOpen] = useState(false)
+  const [subStyle, setSubStyle] = useState<SubtitleStyle>(initialSubStyle)
+  const [savingDefaultStyle, setSavingDefaultStyle] = useState(false)
 
   // Minimal "Modify Here" composer state (strictly localized; NEVER defaults to seg_01)
   const [composerOpen, setComposerOpen] = useState(false)
@@ -90,7 +103,24 @@ export function VideoReviewPage({
     setExpandedDetailId(null)
     setConfirmModal(null)
     setCurrentTime(0)
+    setSubStyle({
+      font: detail.subtitle_style?.font || detail.default_subtitle_style?.font || 'songti_bold',
+      font_size: detail.subtitle_style?.font_size ?? detail.default_subtitle_style?.font_size ?? 67,
+      center_y: detail.subtitle_style?.center_y ?? detail.default_subtitle_style?.center_y ?? 1495,
+    })
   }, [detail.run_id, activeVer])
+
+  useEffect(() => {
+    const el = previewBoxRef.current
+    if (!el) return
+    const update = () => {
+      if (el.clientWidth > 0) setPreviewBoxW(el.clientWidth)
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   // Auto-persist rework draft per (run_id, activeVer) and refresh consolidated plan preview
   useEffect(() => {
@@ -141,6 +171,46 @@ export function VideoReviewPage({
     }
     return null
   }, [segTimings, currentTime])
+
+  const activeSubtitleText = useMemo(() => {
+    const subs = detail.subtitles_aligned?.subtitles || []
+    const cur = subs.find((s) => currentTime >= s.start && currentTime <= s.end + 0.08)
+    return cur?.text || subs[0]?.text || '扣除专项后真实保研率仅两三成'
+  }, [detail.subtitles_aligned, currentTime])
+
+  const handleSaveDefaultSubtitleStyle = async () => {
+    setSavingDefaultStyle(true)
+    try {
+      const res = await api.saveSubtitleStyle(subStyle)
+      setSubStyle(res.subtitle_style)
+      flash('已保存为全局默认字幕样式，新视频自动生效')
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '保存默认样式失败')
+    } finally {
+      setSavingDefaultStyle(false)
+    }
+  }
+
+  const handleQueueSubtitleStyleRework = () => {
+    const fontLabels: Record<SubtitleStyle['font'], string> = {
+      songti_bold: '宋体粗',
+      songti_regular: '宋体',
+      bold: '黑体粗',
+    }
+    const newItem: ReworkItem = {
+      id: `rw_substyle_${Date.now()}`,
+      kind: 'executable',
+      action: 'edit_subtitle_style',
+      time_sec: 0,
+      label: `调字幕样式 → ${fontLabels[subStyle.font]} · ${subStyle.font_size}px · Y=${subStyle.center_y}`,
+      params: { ...subStyle },
+      scope_desc: '仅重渲染画面字幕样式与位置（不重配音、不重做口型）',
+      est_cost_cny: 0,
+      warnings: [],
+    }
+    setReworkItems((prev) => [...prev.filter((x) => x.action !== 'edit_subtitle_style'), newItem])
+    flash('已加入 0 元返工清单，点右侧「开始返工」即可重渲本条')
+  }
 
   const seekTo = (sec: number) => {
     setCurrentTime(sec)
@@ -538,7 +608,10 @@ export function VideoReviewPage({
           {/* Left: Vertical 9:16 Video Player + Lightweight Issue Marker Strip */}
           <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between p-4">
             <div className="relative flex min-h-0 w-full flex-1 items-center justify-center">
-              <div className="relative flex aspect-[9/16] h-full max-h-[580px] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)]">
+              <div
+                ref={previewBoxRef}
+                className="relative flex aspect-[9/16] h-full max-h-[580px] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)]"
+              >
                 {detail.active_video_file ? (
                   <video
                     ref={videoRef}
@@ -550,6 +623,39 @@ export function VideoReviewPage({
                   />
                 ) : (
                   <div className="py-20 text-[13px] text-white/50">暂无成片</div>
+                )}
+
+                {/* 1:1 WYSIWYG Subtitle Position / Font / Size Preview Overlay */}
+                {styleOpen && !audioOnly && (
+                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <div
+                      className="absolute inset-x-0 border-t border-dashed border-amber-300/60"
+                      style={{ top: `${(1624 / 1920) * 100}%` }}
+                    >
+                      <span className="ml-1.5 rounded bg-black/55 px-1 text-[9px] text-amber-200/90">
+                        底部声明线
+                      </span>
+                    </div>
+                    <div
+                      className="absolute inset-x-2 -translate-y-1/2 text-center leading-[1.18]"
+                      style={{
+                        top: `${(subStyle.center_y / 1920) * 100}%`,
+                        fontFamily:
+                          subStyle.font === 'bold'
+                            ? "'PingFang SC', 'Noto Sans CJK SC', sans-serif"
+                            : "'Songti SC', 'STSong', 'Noto Serif CJK SC', serif",
+                        fontWeight: subStyle.font === 'songti_regular' ? 400 : 700,
+                        fontSize: `${Math.max(10, subStyle.font_size * (previewBoxW / 1080))}px`,
+                        color: '#ffffff',
+                        textShadow:
+                          '0 1px 4px rgba(0,0,0,0.95), -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000',
+                      }}
+                    >
+                      <span className="inline-block rounded border border-dashed border-white/55 bg-black/25 px-1.5 py-0.5">
+                        {activeSubtitleText}
+                      </span>
+                    </div>
+                  </div>
                 )}
 
                 {audioOnly && detail.active_voice_file && (
@@ -617,17 +723,136 @@ export function VideoReviewPage({
                     if (!audioOnly && videoRef.current) videoRef.current.pause()
                     setAudioOnly((v) => !v)
                   }}
-                  className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium transition ${
+                  title="仅听配音"
+                  className={`flex h-9 cursor-pointer items-center gap-1 rounded-full border px-3 text-[12px] font-medium transition ${
                     audioOnly
                       ? 'border-[#161618] bg-[#161618] text-white'
                       : 'border-black/[0.1] bg-white text-[#3f3f46] hover:border-black/25 hover:text-[#161618]'
                   }`}
                 >
                   <Headphones className="size-3.5" />
-                  仅听配音
+                  听音
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setStyleOpen((v) => !v)}
+                title="调整字幕上下位置、字体与字号"
+                className={`flex h-9 cursor-pointer items-center gap-1 rounded-full border px-3 text-[12px] font-medium transition ${
+                  styleOpen
+                    ? 'border-[#161618] bg-[#161618] text-white'
+                    : 'border-black/[0.1] bg-white text-[#3f3f46] hover:border-black/25 hover:text-[#161618]'
+                }`}
+              >
+                <Type className="size-3.5" />
+                字幕
+              </button>
             </div>
+
+            {/* Live Subtitle Style Tuner Panel (Font / Y-Position / Size) */}
+            <AnimatePresence>
+              {styleOpen && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="mt-2.5 w-full overflow-hidden rounded-xl border border-black/[0.08] bg-[#f8f8f9]"
+                >
+                  <div className="space-y-2.5 p-3 text-[11.5px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-[#161618]">字幕预览样式</span>
+                      <button
+                        type="button"
+                        onClick={() => setSubStyle({ font: 'songti_bold', font_size: 67, center_y: 1495 })}
+                        className="cursor-pointer text-[11px] text-[#71717a] hover:text-[#161618]"
+                      >
+                        恢复推荐
+                      </button>
+                    </div>
+
+                    {/* Font selector */}
+                    <div className="grid grid-cols-3 gap-1 rounded-lg bg-black/[0.05] p-0.5">
+                      {(
+                        [
+                          { id: 'songti_bold', label: '宋体粗' },
+                          { id: 'songti_regular', label: '宋体' },
+                          { id: 'bold', label: '黑体粗' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSubStyle((s) => ({ ...s, font: opt.id }))}
+                          className={`h-7 cursor-pointer rounded-md text-[11.5px] font-medium transition ${
+                            subStyle.font === opt.id
+                              ? 'bg-white text-[#161618] shadow-xs'
+                              : 'text-[#52525b] hover:text-[#161618]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Y position slider */}
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#52525b]">
+                        <span>上下位置（避开嘴巴）</span>
+                        <span className="font-mono text-[#161618]">Y = {subStyle.center_y}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1100}
+                        max={1555}
+                        step={5}
+                        value={subStyle.center_y}
+                        onChange={(e) => setSubStyle((s) => ({ ...s, center_y: Number(e.target.value) }))}
+                        className="h-1.5 w-full cursor-pointer accent-[#161618]"
+                      />
+                    </label>
+
+                    {/* Font size slider */}
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#52525b]">
+                        <span>字号大小</span>
+                        <span className="font-mono text-[#161618]">{subStyle.font_size} px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={52}
+                        max={82}
+                        step={1}
+                        value={subStyle.font_size}
+                        onChange={(e) => setSubStyle((s) => ({ ...s, font_size: Number(e.target.value) }))}
+                        className="h-1.5 w-full cursor-pointer accent-[#161618]"
+                      />
+                    </label>
+
+                    {/* Actions */}
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={savingDefaultStyle}
+                        onClick={handleSaveDefaultSubtitleStyle}
+                        className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-lg border border-black/[0.12] bg-white px-2 text-[11.5px] font-medium text-[#161618] transition hover:bg-[#f1f1f4] disabled:opacity-50"
+                      >
+                        {savingDefaultStyle ? '保存中…' : '存为全局默认'}
+                      </button>
+                      {!isApproved && !isReadOnlyArchive && !isWorking && (
+                        <button
+                          type="button"
+                          onClick={handleQueueSubtitleStyleRework}
+                          className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-lg bg-[#161618] px-2 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30]"
+                        >
+                          加入返工 ¥0
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
 
           {/* Right: Synced Script + Minimal Quick-Mark + Consolidated Rework Tray */}

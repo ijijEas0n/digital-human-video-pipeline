@@ -67,8 +67,8 @@ TAGLINE_Y = 381      # 0.1984 * H
 TAGLINE_SIZE = 30
 TITLE_MAX_W = 960
 
-# Subtitles (matched to reference: Noto Sans CJK SC Bold, solid dark stroke + shadow)
-SUB_CENTER_Y = 1178  # 0.6135 * H
+# Subtitles (Songti SC Bold, solid dark stroke + shadow; positioned below chin so mouth is never covered)
+SUB_CENTER_Y = 1495  # 0.7786 * H (clears mouth/chin even on close-up 2-line captions, above 1624 disclaimer)
 SUB_FONT_SIZE = 67
 SUB_MAX_CHARS = 14
 SUB_LINE_GAP = 10
@@ -119,6 +119,10 @@ HELVETICA_CANDIDATES = [
     "/System/Library/Fonts/HelveticaNeue.ttc",
     "/System/Library/Fonts/Helvetica.ttc",
 ]
+SONGTI_CANDIDATES = [
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/System/Library/Fonts/Songti.ttc",
+]
 FALLBACK_ZH_BOLD = "/System/Library/Fonts/STHeiti Medium.ttc"
 FALLBACK_ZH_LIGHT = "/System/Library/Fonts/STHeiti Light.ttc"
 
@@ -167,9 +171,26 @@ class FontManager:
         }
         self.pingfang = find_existing_file(PINGFANG_CANDIDATES)
         self.helvetica = find_existing_file(HELVETICA_CANDIDATES)
+        self.songti = find_existing_file(SONGTI_CANDIDATES)
 
     def get(self, style: str, size: int) -> ImageFont.FreeTypeFont:
         size = max(10, int(round(size)))
+        if style == "songti_bold":
+            if self.songti:
+                for idx in (1, 0, 6, 4):  # Songti SC Bold -> Black -> Regular -> STSong
+                    try:
+                        return ImageFont.truetype(self.songti, size, index=idx)
+                    except Exception:
+                        pass
+            style = "bold"
+        if style == "songti_regular":
+            if self.songti:
+                for idx in (6, 4, 1, 0):  # Songti SC Regular -> STSong -> Bold
+                    try:
+                        return ImageFont.truetype(self.songti, size, index=idx)
+                    except Exception:
+                        pass
+            style = "regular"
         if style == "latin":
             if self.pingfang:
                 try:
@@ -409,9 +430,10 @@ def render_subtitle_overlay(
     font_size_base: int = SUB_FONT_SIZE,
     center_y_base: Optional[int] = None,
     stroke_w_base: int = SUB_STROKE_W,
+    font_style: str = "songti_bold",
 ) -> Optional[CachedOverlay]:
     lines = wrap_subtitle_with_highlights(text, highlights, SUB_MAX_CHARS)
-    font = fonts.get("bold", int(round(font_size_base * scale)))
+    font = fonts.get(font_style, int(round(font_size_base * scale)))
     stroke_w = max(2, int(round(stroke_w_base * scale)))
     line_gap = int(round(SUB_LINE_GAP * scale))
 
@@ -419,7 +441,7 @@ def render_subtitle_overlay(
     line_h = ascent + descent
     total_h = len(lines) * line_h + (len(lines) - 1) * line_gap
     base_cy = SUB_CENTER_Y if center_y_base is None else center_y_base
-    center_y = int(round((base_cy - (52 if (center_y_base is None and len(lines) > 1) else 0)) * scale))
+    center_y = int(round((base_cy - (20 if (center_y_base is None and len(lines) > 1) else 0)) * scale))
     start_y = center_y - total_h // 2
 
     band_top = max(0, start_y - 48)
@@ -1016,6 +1038,12 @@ def render_video(timeline_path: str, output_path: str) -> float:
 
         static_overlays = build_static_overlays(tl, fonts, W, H, scale)
 
+        sub_style = tl.get("subtitle_style") or {}
+        sub_font_style = str(sub_style.get("font") or "songti_bold")
+        sub_font_size = int(round(float(sub_style.get("font_size") or SUB_FONT_SIZE)))
+        sub_center_y = int(round(float(sub_style.get("center_y") or SUB_CENTER_Y)))
+        guide_font_size = max(sub_font_size + 5, int(round(GUIDE_FONT_SIZE * (sub_font_size / float(SUB_FONT_SIZE)))))
+
         sub_entries: List[Tuple[float, float, Optional[CachedOverlay]]] = []
         for s in tl.get("subtitles") or []:
             ov = render_subtitle_overlay(
@@ -1025,7 +1053,9 @@ def render_video(timeline_path: str, output_path: str) -> float:
                 W,
                 H,
                 scale,
-                font_size_base=SUB_FONT_SIZE,
+                font_size_base=sub_font_size,
+                center_y_base=sub_center_y,
+                font_style=sub_font_style,
             )
             sub_entries.append((float(s["start"]), float(s["end"]), ov))
 
@@ -1038,7 +1068,9 @@ def render_video(timeline_path: str, output_path: str) -> float:
                 W,
                 H,
                 scale,
-                font_size_base=GUIDE_FONT_SIZE,
+                font_size_base=guide_font_size,
+                center_y_base=sub_center_y,
+                font_style=sub_font_style,
             )
             guide_entries.append((float(g["start"]), float(g["end"]), g_ov))
 
@@ -1098,6 +1130,7 @@ def render_video(timeline_path: str, output_path: str) -> float:
                     font_size_base=CTA_TEXT_SIZE,
                     center_y_base=CTA_TEXT_Y,
                     stroke_w_base=CTA_TEXT_STROKE_W,
+                    font_style="bold",
                 )
 
         pip_inner_a, pip_border_a = build_pip_frame_template(pip_w, pip_h, pip_radius, pip_border)

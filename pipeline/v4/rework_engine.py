@@ -22,7 +22,7 @@ from .deepseek_client import chat_json
 from .step_audio import run_audio_step
 from .step_lipsync import run_lipsync_step
 from .step_render import run_render_step
-from .studio_config import load_studio_settings
+from .studio_config import load_studio_settings, normalize_subtitle_style
 from .version_store import (
     apply_subtitle_overrides,
     ensure_v1_snapshot_if_missing,
@@ -34,6 +34,7 @@ from .version_store import (
 ALLOWED_ACTIONS = {
     "swap_broll",
     "edit_subtitle",
+    "edit_subtitle_style",
     "edit_title",
     "reroll_audio",
     "patch_lipsync",
@@ -265,6 +266,23 @@ def validate_and_normalize_rework_item(
 
     params = dict(raw_item.get("params") or {})
     t_sec = raw_item.get("time_sec")
+
+    # edit_subtitle_style does NOT depend on playback timestamp
+    if action == "edit_subtitle_style":
+        norm = normalize_subtitle_style(params, fallback=settings.get("subtitle_style"))
+        font_labels = {"songti_bold": "宋体粗", "songti_regular": "宋体", "bold": "黑体粗"}
+        fl = font_labels.get(norm["font"], norm["font"])
+        return {
+            "id": item_id,
+            "kind": "executable",
+            "action": "edit_subtitle_style",
+            "time_sec": 0.0,
+            "label": f"调字幕样式 → {fl} · {norm['font_size']}px · 纵坐标 {norm['center_y']}",
+            "params": norm,
+            "scope_desc": "仅重渲染画面字幕样式与位置（不重配音、不重做口型）",
+            "est_cost_cny": 0.0,
+            "warnings": [],
+        }
 
     # edit_title does NOT depend on playback timestamp
     if action == "edit_title":
@@ -651,6 +669,7 @@ def build_consolidated_rework_plan(
 
     # Deduplicate & merge by target slot
     title_edit: dict[str, Any] | None = None
+    subtitle_style_edit: dict[str, Any] | None = None
     broll_by_shot: dict[int, dict[str, Any]] = {}
     audio_by_para: dict[int, dict[str, Any]] = {}
     sub_by_idx: dict[int, dict[str, Any]] = {}
@@ -662,6 +681,8 @@ def build_consolidated_rework_plan(
         p = x["params"]
         if act == "edit_title":
             title_edit = x
+        elif act == "edit_subtitle_style":
+            subtitle_style_edit = x
         elif act == "swap_broll":
             broll_by_shot[int(p["shot_idx"])] = x
         elif act == "reroll_audio":
@@ -689,6 +710,8 @@ def build_consolidated_rework_plan(
     ordered_exec: list[dict[str, Any]] = []
     if title_edit:
         ordered_exec.append(title_edit)
+    if subtitle_style_edit:
+        ordered_exec.append(subtitle_style_edit)
     for k in sorted(broll_by_shot):
         ordered_exec.append(broll_by_shot[k])
     for k in sorted(audio_by_para):
@@ -720,6 +743,7 @@ def build_consolidated_rework_plan(
         "clarification_items": clarifications,
         "merged_summary": {
             "edit_title": title_edit["params"] if title_edit else None,
+            "edit_subtitle_style": subtitle_style_edit["params"] if subtitle_style_edit else None,
             "swap_broll_shots": sorted(broll_by_shot.keys()),
             "reroll_audio_paras": sorted(audio_by_para.keys()),
             "edit_subtitle_indices": sorted(sub_by_idx.keys()),
@@ -773,6 +797,7 @@ def execute_rework_plan(
         "voice_meta.json",
         "subtitles_aligned.json",
         "subtitle_overrides.json",
+        "subtitle_style.json",
         "audio_qa.json",
         "avatar_synced.mp4",
         "rh_summary.json",
@@ -812,6 +837,13 @@ def execute_rework_plan(
             script["title_recommended"]["line1"] = ms["edit_title"]["line1"]
             script["title_recommended"]["line2"] = ms["edit_title"]["line2"]
             atomic_write_json(run_dir / "script.json", script)
+
+        if ms.get("edit_subtitle_style"):
+            _emit("subtitle_style", "正在更新字幕样式与位置")
+            atomic_write_json(
+                run_dir / "subtitle_style.json",
+                normalize_subtitle_style(ms["edit_subtitle_style"], fallback=load_studio_settings().get("subtitle_style")),
+            )
 
         # 2. B-roll swaps
         broll_items = [x for x in exec_items if x["action"] == "swap_broll"]

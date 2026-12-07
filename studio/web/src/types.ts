@@ -126,6 +126,12 @@ export interface SourceExcerpt {
   full_text?: string
 }
 
+export interface SubtitleStyle {
+  font: 'songti_bold' | 'songti_regular' | 'bold'
+  font_size: number
+  center_y: number
+}
+
 export interface SubtitleItem {
   start: number
   end: number
@@ -249,6 +255,8 @@ export interface RunDetail extends RunSummary {
     subtitles: SubtitleItem[]
     has_overrides?: boolean
   } | null
+  subtitle_style?: SubtitleStyle | null
+  default_subtitle_style?: SubtitleStyle | null
   broll_plan: {
     video_shots: number
     photo_shots: number

@@ -25,7 +25,7 @@ from .common import (
     resolve_repo_path,
     set_step_status,
 )
-from .studio_config import load_studio_settings
+from .studio_config import load_studio_settings, normalize_subtitle_style
 from .version_store import apply_subtitle_overrides
 
 # Serialize heavy CPU/Metal local render.py subprocesses while keeping cloud audio/lipsync steps concurrent.
@@ -128,9 +128,15 @@ def run_render_step(
         if not avatar_video.is_file():
             raise FileNotFoundError(f"Missing avatar video: {avatar_video}")
 
+        sub_style_path = run_dir / "subtitle_style.json"
+        raw_sub_style = json.loads(sub_style_path.read_text(encoding="utf-8")) if sub_style_path.is_file() else None
+        sub_style = normalize_subtitle_style(raw_sub_style, fallback=load_studio_settings().get("subtitle_style"))
+        atomic_write_json(sub_style_path, sub_style)
+
         title = script["title_recommended"]
         tl = {
             "canvas": {"w": int(struct["canvas_w"]), "h": int(struct["canvas_h"]), "fps": int(struct["fps"])},
+            "subtitle_style": sub_style,
             "title": {
                 "line1": title["line1"],
                 "line2": title["line2"],

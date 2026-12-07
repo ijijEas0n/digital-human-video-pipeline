@@ -52,7 +52,13 @@ from pipeline.v4.script_rewrite import (
     validate_editable_script,
 )
 from pipeline.v4.step_script_gen import _extract_transcript_excerpt, generate_script_three_stage
-from pipeline.v4.studio_config import get_export_dir, get_transcript_roots, load_studio_settings
+from pipeline.v4.studio_config import (
+    get_export_dir,
+    get_transcript_roots,
+    load_studio_settings,
+    normalize_subtitle_style,
+    save_default_subtitle_style,
+)
 from pipeline.v4.version_store import (
     get_version_bundle,
     latest_version_num,
@@ -288,6 +294,18 @@ def get_settings() -> dict[str, Any]:
     return load_studio_settings()
 
 
+class SubtitleStyleReq(BaseModel):
+    font: str = "songti_bold"
+    font_size: int = 67
+    center_y: int = 1495
+
+
+@app.put("/api/video/settings/subtitle-style")
+def update_default_subtitle_style(req: SubtitleStyleReq) -> dict[str, Any]:
+    saved = save_default_subtitle_style(req.model_dump())
+    return {"ok": True, "subtitle_style": saved}
+
+
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
     all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
@@ -326,6 +344,11 @@ def get_run_detail(run_id: str, version: str | None = Query(default=None)) -> di
         "audio_qa": bundle.get("audio_qa"),
         "subtitles_aligned": bundle.get("subtitles_aligned"),
         "subtitle_overrides": bundle.get("subtitle_overrides"),
+        "subtitle_style": normalize_subtitle_style(
+            bundle.get("subtitle_style"),
+            fallback=load_studio_settings().get("subtitle_style"),
+        ),
+        "default_subtitle_style": normalize_subtitle_style(load_studio_settings().get("subtitle_style")),
         "broll_plan": bundle.get("broll_plan"),
         "rh_summary": _read_json(run_dir / "rh_summary.json"),
         "verify_result": bundle.get("verify_result"),
