@@ -53,6 +53,14 @@ export function VideoReviewPage({
   const previewBoxRef = useRef<HTMLDivElement>(null)
   const [previewBoxW, setPreviewBoxW] = useState(290)
 
+  // Web Audio real-time dual-track (voice.wav + looping BGM) mixer refs
+  const mixVoiceRef = useRef<HTMLAudioElement>(null)
+  const mixBgmRef = useRef<HTMLAudioElement>(null)
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const voiceGainNodeRef = useRef<GainNode | null>(null)
+  const bgmGainNodeRef = useRef<GainNode | null>(null)
+  const connectedMediaElsRef = useRef<WeakSet<HTMLMediaElement>>(new WeakSet())
+
   const versions = detail.versions || []
   const activeVer = detail.active_version || versions[versions.length - 1]?.version || 'v1'
   const latestVer = versions[versions.length - 1]?.version || activeVer
@@ -87,6 +95,7 @@ export function VideoReviewPage({
   const [savingDefaultMix, setSavingDefaultMix] = useState(false)
   const [rerenderingMix, setRerenderingMix] = useState(false)
   const tunerOpen = styleOpen || mixOpen
+  const liveMixActive = mixOpen && !audioOnly && Boolean(detail.active_voice_file)
 
   // Minimal "Modify Here" composer state (strictly localized; NEVER defaults to seg_01)
   const [composerOpen, setComposerOpen] = useState(false)
@@ -141,6 +150,107 @@ export function VideoReviewPage({
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
+
+  // Ensure Web Audio graph is wired for live voice + BGM preview
+  const ensureLiveMixGraph = () => {
+    const vEl = mixVoiceRef.current
+    const bEl = mixBgmRef.current
+    if (!vEl || !bEl) return null
+    if (!audioCtxRef.current) {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      const ctx = new AudioCtx()
+      const limiter = ctx.createDynamicsCompressor()
+      limiter.threshold.value = -1.5
+      limiter.knee.value = 3
+      limiter.ratio.value = 12
+      limiter.attack.value = 0.002
+      limiter.release.value = 0.05
+      limiter.connect(ctx.destination)
+
+      const vGain = ctx.createGain()
+      const bGain = ctx.createGain()
+      vGain.connect(limiter)
+      bGain.connect(limiter)
+
+      audioCtxRef.current = ctx
+      voiceGainNodeRef.current = vGain
+      bgmGainNodeRef.current = bGain
+    }
+    const ctx = audioCtxRef.current
+    if (!connectedMediaElsRef.current.has(vEl) && voiceGainNodeRef.current) {
+      const src = ctx.createMediaElementSource(vEl)
+      src.connect(voiceGainNodeRef.current)
+      connectedMediaElsRef.current.add(vEl)
+    }
+    if (!connectedMediaElsRef.current.has(bEl) && bgmGainNodeRef.current) {
+      const src = ctx.createMediaElementSource(bEl)
+      src.connect(bgmGainNodeRef.current)
+      connectedMediaElsRef.current.add(bEl)
+    }
+    return ctx
+  }
+
+  // Smoothly update GainNodes on every slider drag with 0ms latency
+  useEffect(() => {
+    const ctx = audioCtxRef.current
+    const vg = voiceGainNodeRef.current
+    const bg = bgmGainNodeRef.current
+    if (!ctx || !vg || !bg) return
+    const now = ctx.currentTime
+    const voiceLin = Math.pow(10, audioMix.voice_gain_db / 20)
+    // Approximate -4dB ducking offset so live preview closely matches sidechain-ducked final mix
+    const bgmLin = audioMix.bgm_muted ? 0 : Math.pow(10, (audioMix.bgm_gain_db - 4) / 20)
+    vg.gain.setTargetAtTime(voiceLin, now, 0.015)
+    bg.gain.setTargetAtTime(bgmLin, now, 0.015)
+  }, [audioMix])
+
+  // Sync dual-track audio elements whenever liveMixActive toggles on/off or video plays/pauses
+  const syncLiveMixTracks = (forcePlay = false) => {
+    const vid = videoRef.current
+    const vEl = mixVoiceRef.current
+    const bEl = mixBgmRef.current
+    if (!liveMixActive || !vid || !vEl || !bEl) {
+      vEl?.pause()
+      bEl?.pause()
+      return
+    }
+    const ctx = ensureLiveMixGraph()
+    if (ctx && ctx.state === 'suspended') {
+      ctx.resume().catch(() => {})
+    }
+    // Apply current gains immediately on graph init
+    if (ctx && voiceGainNodeRef.current && bgmGainNodeRef.current) {
+      voiceGainNodeRef.current.gain.setValueAtTime(Math.pow(10, audioMix.voice_gain_db / 20), ctx.currentTime)
+      bgmGainNodeRef.current.gain.setValueAtTime(
+        audioMix.bgm_muted ? 0 : Math.pow(10, (audioMix.bgm_gain_db - 4) / 20),
+        ctx.currentTime
+      )
+    }
+    const shouldPlay = forcePlay || !vid.paused
+    if (Math.abs(vEl.currentTime - vid.currentTime) > 0.22) {
+      vEl.currentTime = vid.currentTime
+    }
+    if (shouldPlay) {
+      vEl.play().catch(() => {})
+      bEl.play().catch(() => {})
+    } else {
+      vEl.pause()
+      bEl.pause()
+    }
+  }
+
+  useEffect(() => {
+    if (liveMixActive) {
+      syncLiveMixTracks(false)
+    } else {
+      mixVoiceRef.current?.pause()
+      mixBgmRef.current?.pause()
+    }
+    return () => {
+      mixVoiceRef.current?.pause()
+      mixBgmRef.current?.pause()
+    }
+  }, [liveMixActive, detail.run_id, activeVer])
 
   // Auto-persist rework draft per (run_id, activeVer) and refresh consolidated plan preview
   useEffect(() => {
@@ -708,12 +818,48 @@ export function VideoReviewPage({
                     ref={videoRef}
                     key={`${detail.run_id}-${detail.active_video_file}`}
                     controls
-                    onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                    muted={liveMixActive}
+                    onPlay={() => syncLiveMixTracks(true)}
+                    onPause={() => {
+                      mixVoiceRef.current?.pause()
+                      mixBgmRef.current?.pause()
+                    }}
+                    onSeeked={() => syncLiveMixTracks(false)}
+                    onTimeUpdate={(e) => {
+                      const t = e.currentTarget.currentTime
+                      setCurrentTime(t)
+                      if (liveMixActive && mixVoiceRef.current && !e.currentTarget.paused) {
+                        if (Math.abs(mixVoiceRef.current.currentTime - t) > 0.35) {
+                          mixVoiceRef.current.currentTime = t
+                        }
+                      }
+                    }}
                     className={`h-full w-full object-contain ${audioOnly ? 'opacity-25' : ''}`}
                     src={api.mediaUrl(detail.run_id, detail.active_video_file)}
                   />
                 ) : (
                   <div className="py-20 text-[13px] text-white/50">暂无成片</div>
+                )}
+
+                {/* Hidden dual-track audio elements for 0-latency Web Audio live volume preview */}
+                {detail.active_voice_file && (
+                  <>
+                    <audio
+                      ref={mixVoiceRef}
+                      crossOrigin="anonymous"
+                      preload="auto"
+                      src={api.mediaUrl(detail.run_id, detail.active_voice_file)}
+                      className="hidden"
+                    />
+                    <audio
+                      ref={mixBgmRef}
+                      crossOrigin="anonymous"
+                      preload="auto"
+                      loop
+                      src={detail.bgm_url || api.bgmUrl(detail.run_id)}
+                      className="hidden"
+                    />
+                  </>
                 )}
 
                 {/* 1:1 WYSIWYG Subtitle Position / Font / Size Preview Overlay */}
@@ -986,7 +1132,15 @@ export function VideoReviewPage({
                 >
                   <div className="space-y-2.5 p-3 text-[11.5px]">
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-[#161618]">人声与 BGM 音量</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-medium text-[#161618]">人声与 BGM 音量</span>
+                        {liveMixActive && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                            <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
+                            实时试听
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => setAudioMix({ voice_gain_db: 0.0, bgm_gain_db: -32.0, bgm_muted: false })}
@@ -1011,7 +1165,12 @@ export function VideoReviewPage({
                         max={4}
                         step={0.5}
                         value={audioMix.voice_gain_db}
-                        onChange={(e) => setAudioMix((m) => ({ ...m, voice_gain_db: Number(e.target.value) }))}
+                        onChange={(e) => {
+                          setAudioMix((m) => ({ ...m, voice_gain_db: Number(e.target.value) }))
+                          if (liveMixActive && videoRef.current?.paused) {
+                            videoRef.current.play().catch(() => {})
+                          }
+                        }}
                         className="h-1.5 w-full cursor-pointer accent-[#161618]"
                       />
                     </label>
@@ -1045,7 +1204,12 @@ export function VideoReviewPage({
                         step={1}
                         disabled={audioMix.bgm_muted}
                         value={audioMix.bgm_gain_db}
-                        onChange={(e) => setAudioMix((m) => ({ ...m, bgm_gain_db: Number(e.target.value), bgm_muted: false }))}
+                        onChange={(e) => {
+                          setAudioMix((m) => ({ ...m, bgm_gain_db: Number(e.target.value), bgm_muted: false }))
+                          if (liveMixActive && videoRef.current?.paused) {
+                            videoRef.current.play().catch(() => {})
+                          }
+                        }}
                         className="h-1.5 w-full cursor-pointer accent-[#161618] disabled:opacity-40"
                       />
                     </div>
@@ -1073,7 +1237,7 @@ export function VideoReviewPage({
                       )}
                     </div>
                     <p className="text-[10.5px] leading-snug text-[#71717a]">
-                      内置防削波限幅保护；点「¥0 重混本条」按新音量生成新版，不动配音与口型（零扣费）。
+                      打开本面板即自动切换为纯人声+BGM双轨实时试听，边拖滑块边听效果；满意后点「¥0 重混本条」固化进成品。
                     </p>
                   </div>
                 </motion.div>

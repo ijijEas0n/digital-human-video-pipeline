@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -368,6 +369,7 @@ def get_run_detail(run_id: str, version: str | None = Query(default=None)) -> di
             fallback=load_studio_settings().get("audio_mix"),
         ),
         "default_audio_mix": normalize_audio_mix(load_studio_settings().get("audio_mix")),
+        "bgm_url": f"/api/video/runs/{urllib.parse.quote(run_id, safe='')}/bgm",
         "broll_plan": bundle.get("broll_plan"),
         "rh_summary": _read_json(run_dir / "rh_summary.json"),
         "verify_result": bundle.get("verify_result"),
@@ -413,6 +415,25 @@ def serve_run_media(run_id: str, rel_path: str) -> FileResponse:
     if not str(target).startswith(str(run_dir.resolve())) or not target.is_file():
         raise HTTPException(status_code=404, detail="媒体文件不存在")
     return FileResponse(str(target))
+
+
+@app.get("/api/video/runs/{run_id}/bgm")
+def serve_run_bgm(run_id: str) -> FileResponse:
+    run_dir = _resolve_run_dir(run_id)
+    bgm_path: pathlib.Path | None = None
+    tl = _read_json(run_dir / "timeline.json") or {}
+    tl_bgm = ((tl.get("audio") or {}).get("bgm")) or ""
+    if tl_bgm and pathlib.Path(tl_bgm).is_file():
+        bgm_path = pathlib.Path(tl_bgm)
+    if bgm_path is None:
+        profile = load_profile()
+        pool = [pathlib.Path(p) for p in (profile.get("paths", {}).get("bgm_pool") or []) if pathlib.Path(p).is_file()]
+        if pool:
+            h = int(hashlib.md5(run_dir.name.encode("utf-8")).hexdigest()[:8], 16)
+            bgm_path = pool[h % len(pool)]
+    if bgm_path is None or not bgm_path.is_file():
+        raise HTTPException(status_code=404, detail="未找到背景音乐文件")
+    return FileResponse(str(bgm_path))
 
 
 @app.get("/api/video/jobs/{job_id}")

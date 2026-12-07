@@ -265,6 +265,7 @@ export interface RunDetail extends RunSummary {
   default_subtitle_style?: SubtitleStyle | null
   audio_mix?: AudioMixSettings | null
   default_audio_mix?: AudioMixSettings | null
+  bgm_url?: string | null
   broll_plan: {
     video_shots: number
     photo_shots: number

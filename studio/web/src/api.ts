@@ -212,6 +212,8 @@ export const api = {
   mediaUrl: (runId: string, relPath: string, bust?: string | number) =>
     `/api/video/runs/${encodeURIComponent(runId)}/media/${relPath}${bust ? `?t=${bust}` : ''}`,
 
+  bgmUrl: (runId: string) => `/api/video/runs/${encodeURIComponent(runId)}/bgm`,
+
   saveSubtitleStyle: (style: SubtitleStyle) =>
     req<{ ok: boolean; subtitle_style: SubtitleStyle }>('/api/video/settings/subtitle-style', {
       method: 'PUT',
