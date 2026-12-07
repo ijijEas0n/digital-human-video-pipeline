@@ -4,6 +4,7 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import { api } from './api'
 import { BrollLibraryView } from './components/BrollLibraryView'
 import { OverviewPage } from './components/OverviewPage'
+import { ProductionLaunchStage } from './components/ProductionLaunchStage'
 import { ScriptReviewPage } from './components/ScriptReviewPage'
 import { VideoReviewPage } from './components/VideoReviewPage'
 import type { BatchJob, RunDetail, RunSummary } from './types'
@@ -12,6 +13,7 @@ type NavTab = 'production' | 'broll'
 type ViewMode =
   | { kind: 'overview' }
   | { kind: 'script'; runId: string }
+  | { kind: 'launched'; runId: string; title: string; title2?: string; nextRunId: string | null }
   | { kind: 'video'; runId: string; version?: string | null }
 
 export function App() {
@@ -23,7 +25,6 @@ export function App() {
   const [batchJobs, setBatchJobs] = useState<BatchJob[]>([])
   const [loading, setLoading] = useState(true)
   const [activeDetail, setActiveDetail] = useState<RunDetail | null>(null)
-  const [globalBanner, setGlobalBanner] = useState<{ text: string; actionLabel?: string; onAction?: () => void } | null>(null)
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -54,13 +55,13 @@ export function App() {
   )
 
   useEffect(() => {
-    if (!hasRunningJob) return
+    if (!hasRunningJob && view.kind !== 'launched') return
     const timer = window.setInterval(() => {
       refreshRuns()
       if (view.kind === 'video' || view.kind === 'script') {
         loadDetail(view.runId, view.kind === 'video' ? view.version : undefined).catch(() => {})
       }
-    }, 3500)
+    }, 3000)
     return () => window.clearInterval(timer)
   }, [hasRunningJob, refreshRuns, view, loadDetail])
 
@@ -182,40 +183,6 @@ export function App() {
 
         {/* Floating Inner Canvas */}
         <main className="relative m-2 ml-0 flex flex-1 flex-col overflow-hidden rounded-[22px] border border-black/[0.055] bg-[#f8f8f9] shadow-[0_2px_20px_-10px_rgba(0,0,0,0.08)]">
-          <AnimatePresence>
-            {globalBanner && (
-              <motion.div
-                initial={{ opacity: 0, y: -10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="relative z-40 flex shrink-0 items-center justify-between gap-3 bg-[#161618] px-5 py-2.5 text-[12.5px] text-white"
-              >
-                <span className="truncate">{globalBanner.text}</span>
-                <div className="flex shrink-0 items-center gap-2">
-                  {globalBanner.actionLabel && globalBanner.onAction && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const fn = globalBanner.onAction
-                        setGlobalBanner(null)
-                        fn?.()
-                      }}
-                      className="cursor-pointer rounded-full bg-white px-3 py-1 text-[11.5px] font-medium text-[#161618] transition hover:bg-white/90"
-                    >
-                      {globalBanner.actionLabel}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setGlobalBanner(null)}
-                    className="cursor-pointer px-1 text-white/65 hover:text-white"
-                  >
-                    ✕
-                  </button>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
           <AnimatePresence mode="wait">
             {navTab === 'broll' ? (
               <motion.div
@@ -244,6 +211,16 @@ export function App() {
                   loading={loading}
                   onOpenScript={(runId) => setView({ kind: 'script', runId })}
                   onOpenVideo={(runId) => setView({ kind: 'video', runId, version: null })}
+                  onOpenLaunched={(run) => {
+                    const nextPending = runs.find((r) => r.review_status === 'script_pending' && r.run_id !== run.run_id)
+                    setView({
+                      kind: 'launched',
+                      runId: run.run_id,
+                      title: run.title_line1,
+                      title2: run.title_line2,
+                      nextRunId: nextPending ? nextPending.run_id : null,
+                    })
+                  }}
                   onRefresh={refreshRuns}
                 />
               </motion.div>
@@ -257,22 +234,35 @@ export function App() {
                   refreshRuns()
                 }}
                 onSwitchRun={(runId) => setView({ kind: 'script', runId })}
-                onApprovedNotice={(title, hasNext) => {
-                  setGlobalBanner({
-                    text: hasNext
-                      ? `《${title}》已锁定并进入后台自动制作（配音 → 配镜 → 对口型 → 合成），已为你切到下一篇待审文案`
-                      : `《${title}》已锁定并进入后台自动制作，本批待审文案已全部审完`,
-                    actionLabel: '查看制作进度',
-                    onAction: () => {
-                      setNavTab('production')
-                      setView({ kind: 'overview' })
-                      refreshRuns()
-                    },
+                onApprovedLaunch={(payload) => {
+                  refreshRuns()
+                  setView({
+                    kind: 'launched',
+                    runId: payload.runId,
+                    title: payload.title,
+                    title2: payload.title2,
+                    nextRunId: payload.nextRunId,
                   })
                 }}
                 onSaved={() => {
                   refreshRuns()
                   loadDetail(activeDetail.run_id).catch(() => {})
+                }}
+              />
+            ) : view.kind === 'launched' ? (
+              <ProductionLaunchStage
+                key={`launched-${view.runId}`}
+                runId={view.runId}
+                title={view.title}
+                title2={view.title2}
+                liveRun={runs.find((r) => r.run_id === view.runId)}
+                nextRunId={view.nextRunId}
+                remainingPendingCount={runs.filter((r) => r.review_status === 'script_pending' && r.run_id !== view.runId).length}
+                onNextScript={(nextId) => setView({ kind: 'script', runId: nextId })}
+                onOpenVideo={(rid) => setView({ kind: 'video', runId: rid, version: null })}
+                onBackOverview={() => {
+                  setView({ kind: 'overview' })
+                  refreshRuns()
                 }}
               />
             ) : view.kind === 'video' && activeDetail && activeDetail.run_id === view.runId ? (

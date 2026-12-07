@@ -69,11 +69,11 @@ interface Props {
   siblingIds: string[]
   onBack: () => void
   onSwitchRun: (runId: string) => void
-  onApprovedNotice?: (title: string, hasNext: boolean) => void
+  onApprovedLaunch?: (payload: { runId: string; title: string; title2?: string; nextRunId: string | null }) => void
   onSaved: () => void
 }
 
-export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onApprovedNotice, onSaved }: Props) {
+export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onApprovedLaunch, onSaved }: Props) {
   const prefersReduced = useReducedMotion()
   const isReadOnly = detail.is_archived || detail.script_locked || ['producing', 'reworking', 'approved'].includes(detail.review_status)
 
@@ -400,11 +400,21 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
         expected_hash: latestHashRef.current,
       })
       onSaved()
-      // Advance cleanly to next pending script in same queue, or return to overview
-      const nextSibling = siblingIds.find((id, i) => id !== detail.run_id && i > curIdx) || siblingIds.find((id) => id !== detail.run_id)
+      // Show full-canvas animated production launch screen with live stage rail & explicit next-step buttons
+      const nextSibling =
+        siblingIds.find((id, i) => id !== detail.run_id && i > curIdx) ||
+        siblingIds.find((id) => id !== detail.run_id) ||
+        null
       const approvedTitle = latestDraftRef.current?.title_recommended?.line1 || detail.title_line1 || '当前文案'
-      onApprovedNotice?.(approvedTitle, Boolean(nextSibling))
-      if (nextSibling) {
+      const approvedTitle2 = latestDraftRef.current?.title_recommended?.line2 || detail.title_line2 || ''
+      if (onApprovedLaunch) {
+        onApprovedLaunch({
+          runId: detail.run_id,
+          title: approvedTitle,
+          title2: approvedTitle2,
+          nextRunId: nextSibling,
+        })
+      } else if (nextSibling) {
         onSwitchRun(nextSibling)
       } else {
         onBack()

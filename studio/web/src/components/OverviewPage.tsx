@@ -27,6 +27,7 @@ interface Props {
   loading: boolean
   onOpenScript: (runId: string) => void
   onOpenVideo: (runId: string) => void
+  onOpenLaunched?: (run: RunSummary) => void
   onRefresh: () => void
 }
 
@@ -90,6 +91,7 @@ export function OverviewPage({
   loading,
   onOpenScript,
   onOpenVideo,
+  onOpenLaunched,
   onRefresh,
 }: Props) {
   const prefersReduced = useReducedMotion()
@@ -155,6 +157,10 @@ export function OverviewPage({
   }, [batchJobs])
 
   const handleCardPrimary = (run: RunSummary) => {
+    if (run.review_status === 'producing' && onOpenLaunched) {
+      onOpenLaunched(run)
+      return
+    }
     if (run.review_status === 'producing' || run.review_status === 'reworking' || run.review_status === 'failed') {
       setExpandedRunId((cur) => (cur === run.run_id ? null : run.run_id))
       return
