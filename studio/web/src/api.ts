@@ -2,6 +2,7 @@ import type {
   AIRewriteFullResult,
   AIRewriteSelectionResult,
   ActiveJobInfo,
+  AudioMixSettings,
   BatchJob,
   BrollItem,
   LocateResult,
@@ -216,5 +217,12 @@ export const api = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(style),
+    }),
+
+  saveAudioMix: (mix: AudioMixSettings) =>
+    req<{ ok: boolean; audio_mix: AudioMixSettings }>('/api/video/settings/audio-mix', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(mix),
     }),
 }

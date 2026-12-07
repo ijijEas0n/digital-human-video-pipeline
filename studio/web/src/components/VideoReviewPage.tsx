@@ -15,11 +15,13 @@ import {
   SlidersHorizontal,
   Trash2,
   Type,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ApiError, api } from '../api'
-import type { BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail, SubtitleStyle } from '../types'
+import type { AudioMixSettings, BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail, SubtitleStyle } from '../types'
 
 interface Props {
   detail: RunDetail
@@ -74,6 +76,18 @@ export function VideoReviewPage({
   const [savingDefaultStyle, setSavingDefaultStyle] = useState(false)
   const [rerenderingStyle, setRerenderingStyle] = useState(false)
 
+  // Live audio mix tuner (voice / BGM volume)
+  const initialAudioMix: AudioMixSettings = {
+    voice_gain_db: detail.audio_mix?.voice_gain_db ?? detail.default_audio_mix?.voice_gain_db ?? 0.0,
+    bgm_gain_db: detail.audio_mix?.bgm_gain_db ?? detail.default_audio_mix?.bgm_gain_db ?? -32.0,
+    bgm_muted: detail.audio_mix?.bgm_muted ?? detail.default_audio_mix?.bgm_muted ?? false,
+  }
+  const [mixOpen, setMixOpen] = useState(false)
+  const [audioMix, setAudioMix] = useState<AudioMixSettings>(initialAudioMix)
+  const [savingDefaultMix, setSavingDefaultMix] = useState(false)
+  const [rerenderingMix, setRerenderingMix] = useState(false)
+  const tunerOpen = styleOpen || mixOpen
+
   // Minimal "Modify Here" composer state (strictly localized; NEVER defaults to seg_01)
   const [composerOpen, setComposerOpen] = useState(false)
   const [composerLoc, setComposerLoc] = useState<LocateResult | null>(null)
@@ -108,6 +122,11 @@ export function VideoReviewPage({
       font: detail.subtitle_style?.font || detail.default_subtitle_style?.font || 'songti_bold',
       font_size: detail.subtitle_style?.font_size ?? detail.default_subtitle_style?.font_size ?? 67,
       center_y: detail.subtitle_style?.center_y ?? detail.default_subtitle_style?.center_y ?? 1495,
+    })
+    setAudioMix({
+      voice_gain_db: detail.audio_mix?.voice_gain_db ?? detail.default_audio_mix?.voice_gain_db ?? 0.0,
+      bgm_gain_db: detail.audio_mix?.bgm_gain_db ?? detail.default_audio_mix?.bgm_gain_db ?? -32.0,
+      bgm_muted: detail.audio_mix?.bgm_muted ?? detail.default_audio_mix?.bgm_muted ?? false,
     })
   }, [detail.run_id, activeVer])
 
@@ -189,6 +208,56 @@ export function VideoReviewPage({
       flash(e instanceof ApiError ? e.message : '保存默认样式失败')
     } finally {
       setSavingDefaultStyle(false)
+    }
+  }
+
+  const handleSaveDefaultAudioMix = async () => {
+    setSavingDefaultMix(true)
+    try {
+      const res = await api.saveAudioMix(audioMix)
+      setAudioMix(res.audio_mix)
+      flash('已保存为全局默认音量，后续新视频自动生效')
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '保存默认音量失败')
+    } finally {
+      setSavingDefaultMix(false)
+    }
+  }
+
+  const handleRerenderAudioMixNow = async () => {
+    if (isReadOnlyArchive || isWorking) return
+    if (!isLatestVer) {
+      flash(`请先切回最新版本 ${latestVer} 再重混音量`)
+      return
+    }
+    setRerenderingMix(true)
+    try {
+      const vStr = `${audioMix.voice_gain_db >= 0 ? '+' : ''}${audioMix.voice_gain_db.toFixed(1)}dB`
+      const bStr = audioMix.bgm_muted ? '静音' : `${audioMix.bgm_gain_db.toFixed(1)}dB`
+      const item: ReworkItem = {
+        id: `rw_audiomix_${Date.now()}`,
+        kind: 'executable',
+        action: 'edit_audio_mix',
+        time_sec: 0,
+        label: `调混音音量 → 人声 ${vStr} · BGM ${bStr}`,
+        params: { ...audioMix },
+        scope_desc: '仅按新音量重新混音封装（不重配音、不重做口型）',
+        est_cost_cny: 0,
+        warnings: [],
+      }
+      await api.submitRework(detail.run_id, {
+        version: activeVer,
+        items: [item],
+        confirm_executable_only: true,
+        budget_confirmed: true,
+      })
+      flash('已开始 ¥0 重混音量生成新版（不重做口型，零扣费）')
+      setMixOpen(false)
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof ApiError ? e.message : '发起重混音量失败')
+    } finally {
+      setRerenderingMix(false)
     }
   }
 
@@ -627,11 +696,11 @@ export function VideoReviewPage({
         <div className="mx-auto grid h-full max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[316px_minmax(0,1fr)] lg:grid-cols-[348px_minmax(0,1fr)]">
           {/* Left: Vertical 9:16 Video Player + Lightweight Issue Marker Strip */}
           <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between overflow-y-auto p-4">
-            <div className={`relative flex w-full items-center justify-center transition-all ${styleOpen ? 'min-h-[260px] shrink-0' : 'min-h-0 flex-1'}`}>
+            <div className={`relative flex w-full items-center justify-center transition-all ${tunerOpen ? 'min-h-[260px] shrink-0' : 'min-h-0 flex-1'}`}>
               <div
                 ref={previewBoxRef}
                 className={`relative flex aspect-[9/16] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)] transition-all ${
-                  styleOpen ? 'h-[370px]' : 'h-full max-h-[580px]'
+                  tunerOpen ? 'h-[370px]' : 'h-full max-h-[580px]'
                 }`}
               >
                 {detail.active_video_file ? (
@@ -732,15 +801,15 @@ export function VideoReviewPage({
             )}
 
             {/* Player Action Footer */}
-            <div className="mt-3 flex w-full items-center justify-between gap-2">
+            <div className="mt-3 flex w-full items-center justify-between gap-1">
               <button
                 type="button"
                 disabled={isApproved || isWorking}
                 onClick={() => openComposerAt(currentTime)}
-                className="flex h-9 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-45"
+                className="flex h-9 min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-full bg-[#161618] px-2.5 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-45"
               >
-                <MessageSquarePlus className="size-3.5" />
-                修改此处 · {fmtTime(currentTime)}
+                <MessageSquarePlus className="size-3.5 shrink-0" />
+                <span className="whitespace-nowrap">标记 {fmtTime(currentTime)}</span>
               </button>
 
               {detail.active_voice_file && (
@@ -751,7 +820,7 @@ export function VideoReviewPage({
                     setAudioOnly((v) => !v)
                   }}
                   title="仅听配音"
-                  className={`flex h-9 cursor-pointer items-center gap-1 rounded-full border px-3 text-[12px] font-medium transition ${
+                  className={`flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11.5px] font-medium transition ${
                     audioOnly
                       ? 'border-[#161618] bg-[#161618] text-white'
                       : 'border-black/[0.1] bg-white text-[#3f3f46] hover:border-black/25 hover:text-[#161618]'
@@ -764,9 +833,12 @@ export function VideoReviewPage({
 
               <button
                 type="button"
-                onClick={() => setStyleOpen((v) => !v)}
+                onClick={() => {
+                  setStyleOpen((v) => !v)
+                  setMixOpen(false)
+                }}
                 title="调整字幕上下位置、字体与字号"
-                className={`flex h-9 cursor-pointer items-center gap-1 rounded-full border px-3 text-[12px] font-medium transition ${
+                className={`flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11.5px] font-medium transition ${
                   styleOpen
                     ? 'border-[#161618] bg-[#161618] text-white'
                     : 'border-black/[0.1] bg-white text-[#3f3f46] hover:border-black/25 hover:text-[#161618]'
@@ -774,6 +846,23 @@ export function VideoReviewPage({
               >
                 <Type className="size-3.5" />
                 字幕
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMixOpen((v) => !v)
+                  setStyleOpen(false)
+                }}
+                title="调整人声与背景音乐音量"
+                className={`flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11.5px] font-medium transition ${
+                  mixOpen
+                    ? 'border-[#161618] bg-[#161618] text-white'
+                    : 'border-black/[0.1] bg-white text-[#3f3f46] hover:border-black/25 hover:text-[#161618]'
+                }`}
+              >
+                <Volume2 className="size-3.5" />
+                音量
               </button>
             </div>
 
@@ -880,6 +969,111 @@ export function VideoReviewPage({
                     </div>
                     <p className="text-[10.5px] leading-snug text-[#71717a]">
                       旧版画面原字幕已压进视频；点「¥0 重渲本条」将按上方位置与字体生成新版替换（零扣费）。
+                    </p>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* Live Audio Mix Tuner Panel (Voice & BGM Volume) */}
+            <AnimatePresence>
+              {mixOpen && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="mt-2.5 w-full shrink-0 overflow-hidden rounded-xl border border-black/[0.08] bg-[#f8f8f9]"
+                >
+                  <div className="space-y-2.5 p-3 text-[11.5px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-[#161618]">人声与 BGM 音量</span>
+                      <button
+                        type="button"
+                        onClick={() => setAudioMix({ voice_gain_db: 0.0, bgm_gain_db: -32.0, bgm_muted: false })}
+                        className="cursor-pointer text-[11px] text-[#71717a] hover:text-[#161618]"
+                      >
+                        恢复推荐
+                      </button>
+                    </div>
+
+                    {/* Voice gain slider */}
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#52525b]">
+                        <span>人声音量（标准 0 dB）</span>
+                        <span className="font-mono text-[#161618]">
+                          {audioMix.voice_gain_db >= 0 ? '+' : ''}
+                          {audioMix.voice_gain_db.toFixed(1)} dB
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-6}
+                        max={4}
+                        step={0.5}
+                        value={audioMix.voice_gain_db}
+                        onChange={(e) => setAudioMix((m) => ({ ...m, voice_gain_db: Number(e.target.value) }))}
+                        className="h-1.5 w-full cursor-pointer accent-[#161618]"
+                      />
+                    </label>
+
+                    {/* BGM gain slider + mute toggle */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#52525b]">
+                        <span>背景音乐 BGM（推荐 -32 dB）</span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-[#161618]">
+                            {audioMix.bgm_muted ? '已静音' : `${audioMix.bgm_gain_db.toFixed(1)} dB`}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAudioMix((m) => ({ ...m, bgm_muted: !m.bgm_muted }))}
+                            className={`inline-flex h-5 cursor-pointer items-center gap-0.5 rounded px-1.5 text-[10.5px] font-medium transition ${
+                              audioMix.bgm_muted
+                                ? 'bg-[#161618] text-white'
+                                : 'border border-black/[0.12] bg-white text-[#52525b] hover:text-[#161618]'
+                            }`}
+                          >
+                            {audioMix.bgm_muted ? <VolumeX className="size-3" /> : <Volume2 className="size-3" />}
+                            {audioMix.bgm_muted ? '恢复' : '静音'}
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min={-50}
+                        max={-16}
+                        step={1}
+                        disabled={audioMix.bgm_muted}
+                        value={audioMix.bgm_gain_db}
+                        onChange={(e) => setAudioMix((m) => ({ ...m, bgm_gain_db: Number(e.target.value), bgm_muted: false }))}
+                        className="h-1.5 w-full cursor-pointer accent-[#161618] disabled:opacity-40"
+                      />
+                    </div>
+
+                    {/* Actions */}
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={savingDefaultMix}
+                        onClick={handleSaveDefaultAudioMix}
+                        className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-lg border border-black/[0.12] bg-white px-2 text-[11.5px] font-medium text-[#161618] transition hover:bg-[#f1f1f4] disabled:opacity-50"
+                      >
+                        {savingDefaultMix ? '保存中…' : '存为全局默认'}
+                      </button>
+                      {!isReadOnlyArchive && !isWorking && (
+                        <button
+                          type="button"
+                          disabled={rerenderingMix}
+                          onClick={handleRerenderAudioMixNow}
+                          className="flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-[#161618] px-2 text-[11.5px] font-medium text-white transition hover:bg-[#2c2c30] disabled:opacity-50"
+                        >
+                          {rerenderingMix ? <Loader2 className="size-3 animate-spin" /> : null}
+                          {rerenderingMix ? '提交中…' : '¥0 重混本条'}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] leading-snug text-[#71717a]">
+                      内置防削波限幅保护；点「¥0 重混本条」按新音量生成新版，不动配音与口型（零扣费）。
                     </p>
                   </div>
                 </motion.div>

@@ -25,7 +25,7 @@ from .common import (
     resolve_repo_path,
     set_step_status,
 )
-from .studio_config import load_studio_settings, normalize_subtitle_style
+from .studio_config import load_studio_settings, normalize_audio_mix, normalize_subtitle_style
 from .version_store import apply_subtitle_overrides
 
 # Serialize heavy CPU/Metal local render.py subprocesses while keeping cloud audio/lipsync steps concurrent.
@@ -123,14 +123,22 @@ def run_render_step(
             h = int(hashlib.md5(run_dir.name.encode("utf-8")).hexdigest()[:8], 16)
             bgm_path = bgm_pool[h % len(bgm_pool)]
 
-        bgm_gain_db = float(voice_preset.get("mix_spec", {}).get("bgm_gain_db", -32.0))
+        default_bgm_db = float(voice_preset.get("mix_spec", {}).get("bgm_gain_db", -32.0))
+        studio_cfg = load_studio_settings()
+        audio_mix_path = run_dir / "audio_mix.json"
+        raw_audio_mix = json.loads(audio_mix_path.read_text(encoding="utf-8")) if audio_mix_path.is_file() else None
+        mix_fallback = dict(studio_cfg.get("audio_mix") or {})
+        mix_fallback.setdefault("bgm_gain_db", default_bgm_db)
+        audio_mix = normalize_audio_mix(raw_audio_mix, fallback=mix_fallback)
+        atomic_write_json(audio_mix_path, audio_mix)
+
         avatar_video = run_dir / ("avatar_base.mp4" if preview_no_lipsync else "avatar_synced.mp4")
         if not avatar_video.is_file():
             raise FileNotFoundError(f"Missing avatar video: {avatar_video}")
 
         sub_style_path = run_dir / "subtitle_style.json"
         raw_sub_style = json.loads(sub_style_path.read_text(encoding="utf-8")) if sub_style_path.is_file() else None
-        sub_style = normalize_subtitle_style(raw_sub_style, fallback=load_studio_settings().get("subtitle_style"))
+        sub_style = normalize_subtitle_style(raw_sub_style, fallback=studio_cfg.get("subtitle_style"))
         atomic_write_json(sub_style_path, sub_style)
 
         title = script["title_recommended"]
@@ -146,7 +154,9 @@ def run_render_step(
             "audio": {
                 "voice": str(run_dir / "voice.wav"),
                 "bgm": bgm_path,
-                "bgm_gain_db": bgm_gain_db,
+                "voice_gain_db": float(audio_mix["voice_gain_db"]),
+                "bgm_gain_db": float(audio_mix["bgm_gain_db"]),
+                "bgm_muted": bool(audio_mix["bgm_muted"]),
             },
             "avatar": {"video": str(avatar_video)},
             "subtitles": [

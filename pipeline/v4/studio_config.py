@@ -41,6 +41,11 @@ FALLBACK_SETTINGS: dict[str, Any] = {
         "font_size": 67,
         "center_y": 1495,
     },
+    "audio_mix": {
+        "voice_gain_db": 0.0,
+        "bgm_gain_db": -32.0,
+        "bgm_muted": False,
+    },
     "audio_qa": {
         "hard_rms_min_db": -18.5,
         "hard_rms_max_db": -13.5,
@@ -121,5 +126,33 @@ def save_default_subtitle_style(style: dict[str, Any], path: pathlib.Path | None
             existing = {}
     norm = normalize_subtitle_style(style, fallback=existing.get("subtitle_style"))
     existing["subtitle_style"] = norm
+    atomic_write_json(cfg_path, existing)
+    return norm
+
+
+def normalize_audio_mix(raw: dict[str, Any] | None, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = dict(FALLBACK_SETTINGS["audio_mix"])
+    if isinstance(fallback, dict):
+        base.update({k: v for k, v in fallback.items() if v is not None})
+    if isinstance(raw, dict):
+        if raw.get("voice_gain_db") is not None:
+            base["voice_gain_db"] = round(max(-6.0, min(4.0, float(raw["voice_gain_db"]))), 1)
+        if raw.get("bgm_gain_db") is not None:
+            base["bgm_gain_db"] = round(max(-50.0, min(-16.0, float(raw["bgm_gain_db"]))), 1)
+        if raw.get("bgm_muted") is not None:
+            base["bgm_muted"] = bool(raw["bgm_muted"])
+    return base
+
+
+def save_default_audio_mix(mix: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
+    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    existing = {}
+    if cfg_path.is_file():
+        try:
+            existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    norm = normalize_audio_mix(mix, fallback=existing.get("audio_mix"))
+    existing["audio_mix"] = norm
     atomic_write_json(cfg_path, existing)
     return norm

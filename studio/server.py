@@ -56,7 +56,9 @@ from pipeline.v4.studio_config import (
     get_export_dir,
     get_transcript_roots,
     load_studio_settings,
+    normalize_audio_mix,
     normalize_subtitle_style,
+    save_default_audio_mix,
     save_default_subtitle_style,
 )
 from pipeline.v4.version_store import (
@@ -306,6 +308,18 @@ def update_default_subtitle_style(req: SubtitleStyleReq) -> dict[str, Any]:
     return {"ok": True, "subtitle_style": saved}
 
 
+class AudioMixReq(BaseModel):
+    voice_gain_db: float = 0.0
+    bgm_gain_db: float = -32.0
+    bgm_muted: bool = False
+
+
+@app.put("/api/video/settings/audio-mix")
+def update_default_audio_mix(req: AudioMixReq) -> dict[str, Any]:
+    saved = save_default_audio_mix(req.model_dump())
+    return {"ok": True, "audio_mix": saved}
+
+
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
     all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
@@ -349,6 +363,11 @@ def get_run_detail(run_id: str, version: str | None = Query(default=None)) -> di
             fallback=load_studio_settings().get("subtitle_style"),
         ),
         "default_subtitle_style": normalize_subtitle_style(load_studio_settings().get("subtitle_style")),
+        "audio_mix": normalize_audio_mix(
+            bundle.get("audio_mix"),
+            fallback=load_studio_settings().get("audio_mix"),
+        ),
+        "default_audio_mix": normalize_audio_mix(load_studio_settings().get("audio_mix")),
         "broll_plan": bundle.get("broll_plan"),
         "rh_summary": _read_json(run_dir / "rh_summary.json"),
         "verify_result": bundle.get("verify_result"),
@@ -798,10 +817,10 @@ def rework_submit(run_id: str, req: SubmitReworkReq) -> dict[str, Any]:
     state = read_state_readonly(run_dir) or {}
     if is_legacy_archived_state(state):
         raise HTTPException(status_code=403, detail="历史归档任务为只读保护，不可直接触发返工")
-    is_pure_subtitle_style = bool(req.items) and all(
-        str(x.get("action") or "") == "edit_subtitle_style" for x in req.items
+    is_pure_zero_cost_packaging = bool(req.items) and all(
+        str(x.get("action") or "") in ("edit_subtitle_style", "edit_audio_mix") for x in req.items
     )
-    if state.get("review_status") == "approved" and not is_pure_subtitle_style:
+    if state.get("review_status") == "approved" and not is_pure_zero_cost_packaging:
         raise HTTPException(status_code=409, detail="该成片已审批完成，如需重做请新建任务")
     if state.get("review_status") in ("producing", "reworking"):
         raise HTTPException(status_code=409, detail="当前视频正在制作中，请等待完成后再提交返工")

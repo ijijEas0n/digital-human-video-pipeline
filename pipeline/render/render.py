@@ -1013,6 +1013,8 @@ def render_video(timeline_path: str, output_path: str) -> float:
     voice_path = resolve_path(audio_cfg.get("voice"), base_dir)
     bgm_path = resolve_path(audio_cfg.get("bgm"), base_dir)
     bgm_gain_db = float(audio_cfg.get("bgm_gain_db", -22.0))
+    voice_gain_db = float(audio_cfg.get("voice_gain_db", 0.0))
+    bgm_muted = bool(audio_cfg.get("bgm_muted", False))
 
     temp_dir = tempfile.mkdtemp(prefix="dsh_render_")
     try:
@@ -1177,19 +1179,20 @@ def render_video(timeline_path: str, output_path: str) -> float:
         except Exception:
             pass
         voice_pan = "pan=stereo|c0=c0|c1=c0," if voice_is_mono else ""
+        voice_vol = f"volume={voice_gain_db:.1f}dB," if abs(voice_gain_db) > 0.05 else ""
 
-        if bgm_path and os.path.isfile(bgm_path):
+        if bgm_path and os.path.isfile(bgm_path) and not bgm_muted and bgm_gain_db > -55.0:
             ffmpeg_cmd += ["-stream_loop", "-1", "-i", bgm_path]
             filter_complex = (
-                f"[1:a]{voice_pan}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=2[v_main][v_sc];"
-                f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={bgm_gain_db}dB[bgm_att];"
+                f"[1:a]{voice_pan}{voice_vol}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=2[v_main][v_sc];"
+                f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={bgm_gain_db:.1f}dB[bgm_att];"
                 f"[bgm_att][v_sc]sidechaincompress=threshold=0.02:ratio=6:attack=50:release=400:makeup=1[bgm_ducked];"
                 f"[v_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:attack=2:release=40:level=disabled[aout]"
             )
             ffmpeg_cmd += ["-filter_complex", filter_complex, "-map", "0:v:0", "-map", "[aout]"]
         else:
             ffmpeg_cmd += [
-                "-af", f"{voice_pan}aresample=44100,aformat=channel_layouts=stereo",
+                "-af", f"{voice_pan}{voice_vol}aresample=44100,aformat=channel_layouts=stereo,alimiter=limit=0.95:attack=2:release=40:level=disabled",
                 "-map", "0:v:0",
                 "-map", "1:a:0",
             ]

@@ -22,7 +22,7 @@ from .deepseek_client import chat_json
 from .step_audio import run_audio_step
 from .step_lipsync import run_lipsync_step
 from .step_render import run_render_step
-from .studio_config import load_studio_settings, normalize_subtitle_style
+from .studio_config import load_studio_settings, normalize_audio_mix, normalize_subtitle_style
 from .version_store import (
     apply_subtitle_overrides,
     ensure_v1_snapshot_if_missing,
@@ -35,6 +35,7 @@ ALLOWED_ACTIONS = {
     "swap_broll",
     "edit_subtitle",
     "edit_subtitle_style",
+    "edit_audio_mix",
     "edit_title",
     "reroll_audio",
     "patch_lipsync",
@@ -266,6 +267,23 @@ def validate_and_normalize_rework_item(
 
     params = dict(raw_item.get("params") or {})
     t_sec = raw_item.get("time_sec")
+
+    # edit_audio_mix does NOT depend on playback timestamp
+    if action == "edit_audio_mix":
+        norm = normalize_audio_mix(params, fallback=settings.get("audio_mix"))
+        v_str = f"{norm['voice_gain_db']:+.1f}dB"
+        b_str = "静音" if norm["bgm_muted"] else f"{norm['bgm_gain_db']:.1f}dB"
+        return {
+            "id": item_id,
+            "kind": "executable",
+            "action": "edit_audio_mix",
+            "time_sec": 0.0,
+            "label": f"调混音音量 → 人声 {v_str} · BGM {b_str}",
+            "params": norm,
+            "scope_desc": "仅按新音量重新混音封装（不重配音、不重做口型）",
+            "est_cost_cny": 0.0,
+            "warnings": [],
+        }
 
     # edit_subtitle_style does NOT depend on playback timestamp
     if action == "edit_subtitle_style":
@@ -670,6 +688,7 @@ def build_consolidated_rework_plan(
     # Deduplicate & merge by target slot
     title_edit: dict[str, Any] | None = None
     subtitle_style_edit: dict[str, Any] | None = None
+    audio_mix_edit: dict[str, Any] | None = None
     broll_by_shot: dict[int, dict[str, Any]] = {}
     audio_by_para: dict[int, dict[str, Any]] = {}
     sub_by_idx: dict[int, dict[str, Any]] = {}
@@ -683,6 +702,8 @@ def build_consolidated_rework_plan(
             title_edit = x
         elif act == "edit_subtitle_style":
             subtitle_style_edit = x
+        elif act == "edit_audio_mix":
+            audio_mix_edit = x
         elif act == "swap_broll":
             broll_by_shot[int(p["shot_idx"])] = x
         elif act == "reroll_audio":
@@ -712,6 +733,8 @@ def build_consolidated_rework_plan(
         ordered_exec.append(title_edit)
     if subtitle_style_edit:
         ordered_exec.append(subtitle_style_edit)
+    if audio_mix_edit:
+        ordered_exec.append(audio_mix_edit)
     for k in sorted(broll_by_shot):
         ordered_exec.append(broll_by_shot[k])
     for k in sorted(audio_by_para):
@@ -744,6 +767,7 @@ def build_consolidated_rework_plan(
         "merged_summary": {
             "edit_title": title_edit["params"] if title_edit else None,
             "edit_subtitle_style": subtitle_style_edit["params"] if subtitle_style_edit else None,
+            "edit_audio_mix": audio_mix_edit["params"] if audio_mix_edit else None,
             "swap_broll_shots": sorted(broll_by_shot.keys()),
             "reroll_audio_paras": sorted(audio_by_para.keys()),
             "edit_subtitle_indices": sorted(sub_by_idx.keys()),
@@ -798,6 +822,7 @@ def execute_rework_plan(
         "subtitles_aligned.json",
         "subtitle_overrides.json",
         "subtitle_style.json",
+        "audio_mix.json",
         "audio_qa.json",
         "avatar_synced.mp4",
         "rh_summary.json",
@@ -843,6 +868,13 @@ def execute_rework_plan(
             atomic_write_json(
                 run_dir / "subtitle_style.json",
                 normalize_subtitle_style(ms["edit_subtitle_style"], fallback=load_studio_settings().get("subtitle_style")),
+            )
+
+        if ms.get("edit_audio_mix"):
+            _emit("audio_mix", "正在更新人声与 BGM 混音音量")
+            atomic_write_json(
+                run_dir / "audio_mix.json",
+                normalize_audio_mix(ms["edit_audio_mix"], fallback=load_studio_settings().get("audio_mix")),
             )
 
         # 2. B-roll swaps

@@ -132,6 +132,12 @@ export interface SubtitleStyle {
   center_y: number
 }
 
+export interface AudioMixSettings {
+  voice_gain_db: number
+  bgm_gain_db: number
+  bgm_muted: boolean
+}
+
 export interface SubtitleItem {
   start: number
   end: number
@@ -257,6 +263,8 @@ export interface RunDetail extends RunSummary {
   } | null
   subtitle_style?: SubtitleStyle | null
   default_subtitle_style?: SubtitleStyle | null
+  audio_mix?: AudioMixSettings | null
+  default_audio_mix?: AudioMixSettings | null
   broll_plan: {
     video_shots: number
     photo_shots: number
