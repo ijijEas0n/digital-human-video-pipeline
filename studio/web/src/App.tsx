@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Clapperboard, Film, Image as ImageIcon, PanelLeftClose, PanelLeftOpen, Settings } from 'lucide-react'
-import { AnimatePresence, MotionConfig, motion } from 'motion/react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, Clapperboard, Film, Image as ImageIcon, PanelLeftClose, PanelLeftOpen, RefreshCw, Settings } from 'lucide-react'
+import { MotionConfig, motion } from 'motion/react'
 import { api } from './api'
 import { BrollLibraryView } from './components/BrollLibraryView'
 import { OverviewPage } from './components/OverviewPage'
@@ -26,6 +26,8 @@ export function App() {
   const [batchJobs, setBatchJobs] = useState<BatchJob[]>([])
   const [loading, setLoading] = useState(true)
   const [activeDetail, setActiveDetail] = useState<RunDetail | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const detailReqSeqRef = useRef(0)
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -38,9 +40,20 @@ export function App() {
     }
   }, [])
 
-  const loadDetail = useCallback(async (runId: string, version?: string | null) => {
-    const d = await api.getRun(runId, version)
-    setActiveDetail(d)
+  const loadDetail = useCallback(async (runId: string, version?: string | null, silent = false) => {
+    const seq = ++detailReqSeqRef.current
+    if (!silent) setDetailError(null)
+    try {
+      const d = await api.getRun(runId, version)
+      if (detailReqSeqRef.current === seq) {
+        setActiveDetail(d)
+        setDetailError(null)
+      }
+    } catch (e) {
+      if (detailReqSeqRef.current === seq && !silent) {
+        setDetailError(e instanceof Error ? e.message : '加载任务详情失败，请稍后重试')
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -55,24 +68,32 @@ export function App() {
     [runs, batchJobs]
   )
 
+  const scriptStillGenerating =
+    view.kind === 'script' &&
+    (!activeDetail || activeDetail.run_id !== view.runId || !activeDetail.script)
+
   useEffect(() => {
     if (!hasRunningJob && view.kind !== 'launched') return
     const timer = window.setInterval(() => {
       refreshRuns()
-      if (view.kind === 'video' || view.kind === 'script') {
-        loadDetail(view.runId, view.kind === 'video' ? view.version : undefined).catch(() => {})
+      if (view.kind === 'video') {
+        loadDetail(view.runId, view.version, true).catch(() => {})
+      } else if (view.kind === 'script' && scriptStillGenerating) {
+        loadDetail(view.runId, undefined, true).catch(() => {})
       }
     }, 1500)
     return () => window.clearInterval(timer)
-  }, [hasRunningJob, refreshRuns, view, loadDetail])
+  }, [hasRunningJob, refreshRuns, view, loadDetail, scriptStillGenerating])
 
   useEffect(() => {
     if (view.kind === 'script') {
-      loadDetail(view.runId).catch(() => {})
+      loadDetail(view.runId, undefined, false)
     } else if (view.kind === 'video') {
-      loadDetail(view.runId, view.version).catch(() => {})
+      loadDetail(view.runId, view.version, false)
     } else {
+      detailReqSeqRef.current++
       setActiveDetail(null)
+      setDetailError(null)
     }
   }, [view, loadDetail])
 
@@ -185,121 +206,147 @@ export function App() {
 
         {/* Floating Inner Canvas */}
         <main className="relative m-2 ml-0 flex flex-1 flex-col overflow-hidden rounded-[22px] border border-black/[0.055] bg-[#f8f8f9] shadow-[0_2px_20px_-10px_rgba(0,0,0,0.08)]">
-          <AnimatePresence mode="wait">
-            {navTab === 'broll' ? (
-              <motion.div
-                key="broll"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="h-full w-full"
-              >
-                <BrollLibraryView />
-              </motion.div>
-            ) : navTab === 'settings' ? (
-              <motion.div
-                key="settings"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="h-full w-full"
-              >
-                <SettingsView />
-              </motion.div>
-            ) : view.kind === 'overview' ? (
-              <motion.div
-                key="overview"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: 0.16 }}
-                className="h-full w-full"
-              >
-                <OverviewPage
-                  runs={runs}
-                  archivedRuns={archivedRuns}
-                  batchJobs={batchJobs}
-                  loading={loading}
-                  onOpenScript={(runId) => setView({ kind: 'script', runId })}
-                  onOpenVideo={(runId) => setView({ kind: 'video', runId, version: null })}
-                  onOpenLaunched={(run) => {
-                    const nextPending = runs.find((r) => r.review_status === 'script_pending' && r.run_id !== run.run_id)
-                    setView({
-                      kind: 'launched',
-                      runId: run.run_id,
-                      title: run.title_line1,
-                      title2: run.title_line2,
-                      nextRunId: nextPending ? nextPending.run_id : null,
-                    })
-                  }}
-                  onRefresh={refreshRuns}
-                />
-              </motion.div>
-            ) : view.kind === 'script' && activeDetail && activeDetail.run_id === view.runId ? (
-              <ScriptReviewPage
-                key={`script-${activeDetail.run_id}`}
-                detail={activeDetail}
-                siblingIds={scriptSiblings}
-                onBack={() => {
-                  setView({ kind: 'overview' })
-                  refreshRuns()
-                }}
-                onSwitchRun={(runId) => setView({ kind: 'script', runId })}
-                onApprovedLaunch={(payload) => {
-                  refreshRuns()
+          {navTab === 'broll' ? (
+            <motion.div
+              key="broll"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.14 }}
+              className="h-full w-full"
+            >
+              <BrollLibraryView />
+            </motion.div>
+          ) : navTab === 'settings' ? (
+            <motion.div
+              key="settings"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.14 }}
+              className="h-full w-full"
+            >
+              <SettingsView />
+            </motion.div>
+          ) : view.kind === 'overview' ? (
+            <motion.div
+              key="overview"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.14 }}
+              className="h-full w-full"
+            >
+              <OverviewPage
+                runs={runs}
+                archivedRuns={archivedRuns}
+                batchJobs={batchJobs}
+                loading={loading}
+                onOpenScript={(runId) => setView({ kind: 'script', runId })}
+                onOpenVideo={(runId) => setView({ kind: 'video', runId, version: null })}
+                onOpenLaunched={(run) => {
+                  const nextPending = runs.find((r) => r.review_status === 'script_pending' && r.run_id !== run.run_id)
                   setView({
                     kind: 'launched',
-                    runId: payload.runId,
-                    title: payload.title,
-                    title2: payload.title2,
-                    nextRunId: payload.nextRunId,
+                    runId: run.run_id,
+                    title: run.title_line1,
+                    title2: run.title_line2,
+                    nextRunId: nextPending ? nextPending.run_id : null,
                   })
                 }}
-                onSaved={() => {
-                  refreshRuns()
-                  loadDetail(activeDetail.run_id).catch(() => {})
-                }}
+                onRefresh={refreshRuns}
               />
-            ) : view.kind === 'launched' ? (
-              <ProductionLaunchStage
-                key={`launched-${view.runId}`}
-                runId={view.runId}
-                title={view.title}
-                title2={view.title2}
-                liveRun={runs.find((r) => r.run_id === view.runId)}
-                nextRunId={view.nextRunId}
-                remainingPendingCount={runs.filter((r) => r.review_status === 'script_pending' && r.run_id !== view.runId).length}
-                onNextScript={(nextId) => setView({ kind: 'script', runId: nextId })}
-                onOpenVideo={(rid) => setView({ kind: 'video', runId: rid, version: null })}
-                onBackOverview={() => {
-                  setView({ kind: 'overview' })
-                  refreshRuns()
-                }}
-              />
-            ) : view.kind === 'video' && activeDetail && activeDetail.run_id === view.runId ? (
-              <VideoReviewPage
-                key={`video-${activeDetail.run_id}`}
-                detail={activeDetail}
-                siblingIds={videoSiblings}
-                onBack={() => {
-                  setView({ kind: 'overview' })
-                  refreshRuns()
-                }}
-                onSwitchRun={(runId) => setView({ kind: 'video', runId, version: null })}
-                onSwitchVersion={(ver) => setView({ kind: 'video', runId: view.runId, version: ver })}
-                onUpdated={() => {
-                  refreshRuns()
-                  loadDetail(activeDetail.run_id, view.version).catch(() => {})
-                }}
-              />
-            ) : (
-              <div key="loading" className="flex h-full items-center justify-center text-[13px] text-[#9c9ca5]">
-                正在加载…
+            </motion.div>
+          ) : view.kind === 'script' && activeDetail && activeDetail.run_id === view.runId ? (
+            <ScriptReviewPage
+              key={`script-${activeDetail.run_id}`}
+              detail={activeDetail}
+              siblingIds={scriptSiblings}
+              onBack={() => {
+                setView({ kind: 'overview' })
+                refreshRuns()
+              }}
+              onSwitchRun={(runId) => setView({ kind: 'script', runId })}
+              onApprovedLaunch={(payload) => {
+                refreshRuns()
+                setView({
+                  kind: 'launched',
+                  runId: payload.runId,
+                  title: payload.title,
+                  title2: payload.title2,
+                  nextRunId: payload.nextRunId,
+                })
+              }}
+              onSaved={() => {
+                refreshRuns()
+                loadDetail(activeDetail.run_id, undefined, true).catch(() => {})
+              }}
+            />
+          ) : view.kind === 'launched' ? (
+            <ProductionLaunchStage
+              key={`launched-${view.runId}`}
+              runId={view.runId}
+              title={view.title}
+              title2={view.title2}
+              liveRun={runs.find((r) => r.run_id === view.runId)}
+              nextRunId={view.nextRunId}
+              remainingPendingCount={runs.filter((r) => r.review_status === 'script_pending' && r.run_id !== view.runId).length}
+              onNextScript={(nextId) => setView({ kind: 'script', runId: nextId })}
+              onOpenVideo={(rid) => setView({ kind: 'video', runId: rid, version: null })}
+              onBackOverview={() => {
+                setView({ kind: 'overview' })
+                refreshRuns()
+              }}
+            />
+          ) : view.kind === 'video' && activeDetail && activeDetail.run_id === view.runId ? (
+            <VideoReviewPage
+              key={`video-${activeDetail.run_id}`}
+              detail={activeDetail}
+              siblingIds={videoSiblings}
+              onBack={() => {
+                setView({ kind: 'overview' })
+                refreshRuns()
+              }}
+              onSwitchRun={(runId) => setView({ kind: 'video', runId, version: null })}
+              onSwitchVersion={(ver) => setView({ kind: 'video', runId: view.runId, version: ver })}
+              onUpdated={() => {
+                refreshRuns()
+                loadDetail(activeDetail.run_id, view.version, true).catch(() => {})
+              }}
+            />
+          ) : detailError ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="flex size-10 items-center justify-center rounded-2xl bg-red-50 text-red-600">
+                <AlertCircle className="size-5" />
               </div>
-            )}
-          </AnimatePresence>
+              <div className="text-[14px] font-medium text-[#18181b]">无法打开该任务详情</div>
+              <div className="max-w-md text-[12.5px] text-[#71717a]">{detailError}</div>
+              <div className="mt-1 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (view.kind === 'script') loadDetail(view.runId, undefined, false)
+                    else if (view.kind === 'video') loadDetail(view.runId, view.version, false)
+                  }}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+                >
+                  <RefreshCw className="size-3.5" />
+                  重试加载
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setView({ kind: 'overview' })
+                    refreshRuns()
+                  }}
+                  className="inline-flex h-8 cursor-pointer items-center rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#3f3f46] hover:bg-[#f4f4f5]"
+                >
+                  返回列表
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex h-full items-center justify-center text-[13px] text-[#9c9ca5]">
+              正在加载…
+            </div>
+          )}
         </main>
       </div>
     </MotionConfig>

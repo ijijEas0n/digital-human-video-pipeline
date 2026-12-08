@@ -142,15 +142,26 @@ def _encode_run_id(run_dir: pathlib.Path) -> str:
 
 
 def _resolve_run_dir(run_id: str) -> pathlib.Path:
-    if not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]+", run_id):
+    if (
+        not run_id
+        or len(run_id) > 240
+        or "/" in run_id
+        or "\\" in run_id
+        or ".." in run_id
+        or any(ord(ch) < 32 for ch in run_id)
+    ):
         raise HTTPException(status_code=400, detail="无效的任务编号")
-    parts = run_id.split("__")
-    candidate = (RUNS_ROOT / pathlib.Path(*parts)).resolve()
-    if not str(candidate).startswith(str(RUNS_ROOT.resolve())):
-        raise HTTPException(status_code=400, detail="非法路径")
-    if not candidate.is_dir():
-        raise HTTPException(status_code=404, detail=f"未找到任务: {run_id}")
-    return candidate
+    root_resolved = RUNS_ROOT.resolve()
+    parts = [p for p in run_id.split("__") if p]
+    if parts:
+        candidate = (RUNS_ROOT / pathlib.Path(*parts)).resolve()
+        if str(candidate).startswith(str(root_resolved) + os.sep) and candidate.is_dir():
+            return candidate
+    # Fallback: match discovered run directories verbatim (rescues batches whose folder name contains '__')
+    for d in _discover_run_dirs():
+        if _encode_run_id(d) == run_id:
+            return d
+    raise HTTPException(status_code=404, detail=f"未找到任务: {run_id}")
 
 
 def _discover_run_dirs() -> list[pathlib.Path]:

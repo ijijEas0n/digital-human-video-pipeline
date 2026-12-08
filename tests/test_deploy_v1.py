@@ -139,3 +139,58 @@ def test_health_endpoint_and_upgrade_active_job_guard(tmp_path: pathlib.Path, mo
     with tarfile.open(bak, "r:gz") as tf:
         names = tf.getnames()
         assert "config/studio_settings.json" in names
+
+
+def test_resolve_run_dir_rescues_double_underscore_and_blocks_traversal(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    dsh_home = tmp_path / "rescue_studio"
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+    monkeypatch.delenv("STUDIO_RUNS_ROOT", raising=False)
+    monkeypatch.setenv("DSH_ISOLATED_SECRETS", "1")
+
+    import studio.server as srv
+
+    srv = importlib.reload(srv)
+    # Simulate a legacy batch folder whose name contained '__' (e.g. from a livestream title ending in punctuation)
+    bad_batch = dsh_home / "data" / "runs" / "live_保研直播_12月8日__1209_0015" / "topic_01"
+    bad_batch.mkdir(parents=True, exist_ok=True)
+    (bad_batch / "topic.json").write_text(
+        json.dumps({"topic_id": "topic_01", "title_line1": "标题1", "title_line2": "标题2"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (bad_batch / "script.json").write_text(
+        json.dumps(
+            {
+                "title_recommended": {"line1": "标题1", "line2": "标题2"},
+                "tts_text_full": "这是一段已经写好的第一版测试口播稿。",
+                "segments": [{"seg_id": "seg_01", "text": "这是一段已经写好的第一版测试口播稿。"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (bad_batch / "state.json").write_text(
+        json.dumps({"review_status": "script_pending", "script_rev": 1, "is_archived": False}),
+        encoding="utf-8",
+    )
+
+    client = TestClient(srv.app)
+    r_list = client.get("/api/video/runs")
+    assert r_list.status_code == 200
+    runs = r_list.json()["runs"]
+    assert len(runs) == 1
+    rid = runs[0]["run_id"]
+    assert "__" in rid
+
+    # Must resolve and return full script detail instead of 404!
+    r_det = client.get(f"/api/video/runs/{rid}")
+    assert r_det.status_code == 200
+    det = r_det.json()
+    assert det["run_id"] == rid
+    assert det["script"]["tts_text_full"] == "这是一段已经写好的第一版测试口播稿。"
+
+    # Path traversal must still be blocked
+    r_bad = client.get("/api/video/runs/..__etc")
+    assert r_bad.status_code == 400
+

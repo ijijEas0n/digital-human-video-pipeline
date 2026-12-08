@@ -772,7 +772,8 @@ class StudioJobManager:
                 if ej.get("status") in ("queued", "running"):
                     return json.loads(json.dumps(ej))
 
-            live_slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", tpath.parent.name)[:18]
+            live_slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", tpath.parent.name).strip("_")
+            live_slug = re.sub(r"_+", "_", live_slug)[:18].strip("_") or "live"
             batch_id = f"live_{live_slug}_{time.strftime('%m%d_%H%M')}"
             job_id = f"batch_{uuid.uuid4().hex[:8]}"
             job = {
@@ -848,7 +849,8 @@ class StudioJobManager:
                         angle_name = str(w.get("angle_name") or "")
                         angle_desc = str(w.get("angle_desc") or "")
 
-                        base_slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", str(mother_id or f"topic_{idx:02d}"))[:24]
+                        base_slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", str(mother_id or f"topic_{idx:02d}")).strip("_")
+                        base_slug = re.sub(r"_+", "_", base_slug)[:24].strip("_") or f"topic_{idx:02d}"
                         tid = f"{base_slug}_c{var_idx}" if is_multi else base_slug
                         run_dir = batch_dir / tid
                         n = 2
