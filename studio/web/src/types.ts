@@ -62,6 +62,12 @@ export interface RunSummary {
   name: string
   batch: string
   live_name: string
+  mother_topic_id?: string | null
+  mother_title?: string | null
+  variant_index?: number
+  variant_angle?: string | null
+  has_source_transcript?: boolean
+  mother_existing_count?: number
   is_archived: boolean
   review_status: ReviewStatus
   script_rev: number

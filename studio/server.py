@@ -249,11 +249,25 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "render": {"status": (steps.get("render") or {}).get("status") or ("done" if has_video else "pending"), "metric": f"{verify.get('final_size_mb')}MB" if verify else ("已出片" if has_video else "—")},
     }
 
+    mother_topic_id = str(src.get("mother_topic_id") or topic.get("mother_topic_id") or topic.get("topic_id") or "").strip() or None
+    mother_title = str(src.get("mother_title") or topic.get("mother_title") or "").strip() or None
+    raw_var_idx = src.get("variant_index") or topic.get("variant_index")
+    variant_index = int(raw_var_idx) if raw_var_idx else 1
+    variant_angle = str(src.get("variant_angle") or topic.get("variant_angle") or "").strip() or None
+    raw_tp = src.get("transcript_path") or topic.get("transcript")
+    line_ranges = src.get("line_ranges") or topic.get("line_ranges") or []
+    has_source_transcript = bool(raw_tp and line_ranges and pathlib.Path(str(raw_tp)).expanduser().is_file())
+
     return {
         "run_id": run_id,
         "name": run_dir.name,
         "batch": batch_id,
         "live_name": live_name,
+        "mother_topic_id": mother_topic_id,
+        "mother_title": mother_title,
+        "variant_index": variant_index,
+        "variant_angle": variant_angle,
+        "has_source_transcript": has_source_transcript,
         "is_archived": is_archived,
         "review_status": review_status,
         "script_rev": int(state.get("script_rev") or 1),
@@ -338,6 +352,17 @@ def update_default_disclaimer(req: DisclaimerReq) -> dict[str, Any]:
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
     all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
+    # Count how many scripts already exist per (live_name, mother_topic_id)
+    mother_counts: dict[tuple[str, str], int] = {}
+    for r in all_summaries:
+        mid = r.get("mother_topic_id")
+        if mid:
+            key = (str(r.get("live_name") or ""), str(mid))
+            mother_counts[key] = mother_counts.get(key, 0) + 1
+    for r in all_summaries:
+        mid = r.get("mother_topic_id")
+        r["mother_existing_count"] = mother_counts.get((str(r.get("live_name") or ""), str(mid)), 1) if mid else 1
+
     active = [r for r in all_summaries if not r["is_archived"]]
     archived = [r for r in all_summaries if r["is_archived"]]
     return {
@@ -353,6 +378,16 @@ def get_run_detail(run_id: str, version: str | None = Query(default=None)) -> di
     summary = _build_run_summary(run_dir)
     state = read_state_readonly(run_dir) or {}
     topic = _read_json(run_dir / "topic.json") or {}
+    src = state.get("source") or {}
+    raw_tp = src.get("transcript_path") or topic.get("transcript")
+    mother_existing_count = 1
+    if raw_tp and summary.get("mother_topic_id"):
+        try:
+            titles_by_mid, _ = _collect_mother_usage(pathlib.Path(str(raw_tp)).expanduser().resolve())
+            mother_existing_count = max(1, len(titles_by_mid.get(str(summary["mother_topic_id"]), [])))
+        except Exception:
+            mother_existing_count = 1
+    summary["mother_existing_count"] = mother_existing_count
     bundle = get_version_bundle(run_dir, version=version)
     active_ver = bundle.get("version") or "v1"
     drafts = _load_rework_drafts(run_dir)
@@ -673,6 +708,93 @@ def analyze_livestream(req: AnalyzeLivestreamReq) -> dict[str, Any]:
     try:
         job = JOB_MANAGER.submit_livestream_analyze(tpath, idempotency_key=idem)
         return {"ok": True, "cached": False, "pool": None, "job": job}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class CreateDerivativesReq(BaseModel):
+    count: int = 1
+    custom_angle: str | None = None
+    idempotency_key: str | None = None
+
+
+@app.post("/api/video/runs/{run_id}/derivatives")
+def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, Any]:
+    """Generate 1..10 derivative scripts (二创 ~ 十创) from an existing run's grounded mother topic."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    topic = _read_json(run_dir / "topic.json") or {}
+    src = state.get("source") or {}
+
+    raw_tp = src.get("transcript_path") or topic.get("transcript")
+    if not raw_tp:
+        raise HTTPException(status_code=400, detail="该稿件缺少关联的直播逐字稿路径，无法溯源原话进行二创")
+    tpath = pathlib.Path(str(raw_tp)).expanduser().resolve()
+    line_ranges = src.get("line_ranges") or topic.get("line_ranges") or []
+    if not line_ranges:
+        raise HTTPException(status_code=400, detail="该稿件缺少直播原话行号区间，拒绝无依据二创")
+
+    mother_id = str(src.get("mother_topic_id") or topic.get("mother_topic_id") or topic.get("topic_id") or run_dir.name).strip()
+    titles_by_mid, existing_angles_by_topic = _collect_mother_usage(tpath)
+    existing_count = len(titles_by_mid.get(mother_id, []))
+    max_total = 10
+    remaining = max(0, max_total - existing_count)
+    if remaining <= 0:
+        raise HTTPException(status_code=409, detail=f"该母题已累计创作 {existing_count} 篇，已达到十创上限")
+
+    req_count = max(1, min(max_total, int(req.count)))
+    if req_count > remaining:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该母题当前已有 {existing_count} 篇，最多还可追加 {remaining} 篇（单母题上限 10 创）",
+        )
+
+    # Prefer full mother-topic metadata from cached pool if present, falling back to topic.json
+    mother_topic_data: dict[str, Any] | None = None
+    pool = load_livestream_pool(tpath)
+    if pool and isinstance(pool.get("topics"), list):
+        for pt in pool["topics"]:
+            if isinstance(pt, dict) and str(pt.get("topic_id") or "") == mother_id:
+                mother_topic_data = json.loads(json.dumps(pt))
+                break
+    if not mother_topic_data:
+        mother_topic_data = {
+            "topic_id": mother_id,
+            "title_line1": str(topic.get("title_line1") or ""),
+            "title_line2": str(topic.get("title_line2") or ""),
+            "hook": str(topic.get("hook") or ""),
+            "core_points": topic.get("core_points") or [],
+            "audience": str(topic.get("audience") or ""),
+            "line_ranges": line_ranges,
+        }
+
+    custom_angle = (req.custom_angle or "").strip()
+    idem = req.idempotency_key or hashlib.sha256(
+        f"deriv:{run_id}:{mother_id}:{req_count}:{existing_count}:{custom_angle}".encode()
+    ).hexdigest()[:16]
+
+    try:
+        job = JOB_MANAGER.submit_livestream_batch(
+            tpath,
+            num_topics=req_count,
+            exclude_titles=[],
+            idempotency_key=idem,
+            selected_items=[
+                {
+                    "topic": mother_topic_data,
+                    "count": req_count,
+                    "custom_angle": custom_angle,
+                }
+            ],
+            existing_angles_by_topic=existing_angles_by_topic,
+        )
+        return {
+            "ok": True,
+            "mother_topic_id": mother_id,
+            "existing_count": existing_count,
+            "creating_count": req_count,
+            "job": job,
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CopyPlus,
   Eye,
   GitCompare,
   Loader2,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ApiError, api } from '../api'
+import { DerivativeModal } from './DerivativeModal'
 import type {
   AIRewriteFullResult,
   AIRewriteSelectionResult,
@@ -110,6 +112,7 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
 
   const [approving, setApproving] = useState(false)
   const [rejecting, setRejecting] = useState(false)
+  const [derivOpen, setDerivOpen] = useState(false)
 
   const saveTimerRef = useRef<number | null>(null)
   const savingPromiseRef = useRef<Promise<boolean> | null>(null)
@@ -512,6 +515,17 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
         </div>
 
         <div className="flex items-center gap-2">
+          {!detail.is_archived && detail.has_source_transcript && (
+            <button
+              type="button"
+              onClick={() => setDerivOpen(true)}
+              className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.1] bg-white px-3.5 text-[12.5px] font-medium text-[#161618] transition hover:border-black/25 hover:bg-[#f6f6f7]"
+            >
+              <CopyPlus className="size-3.5" />
+              二创 / 多创
+            </button>
+          )}
+
           {!isReadOnly && (
             <>
               <button
@@ -586,7 +600,7 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 <X className="size-3.5" />
               </button>
             </div>
-          </motion.div>
+    </motion.div>
         )}
       </AnimatePresence>
 
@@ -617,7 +631,7 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 {aiLoading ? '生成中…' : '生成候选版'}
               </button>
             </div>
-          </motion.div>
+    </motion.div>
         )}
       </AnimatePresence>
 
@@ -684,7 +698,7 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 </button>
               </div>
             </div>
-          </motion.div>
+    </motion.div>
         )}
       </AnimatePresence>
 
@@ -781,7 +795,7 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                           <X className="size-3.5" />
                         </button>
                       </div>
-                    </motion.div>
+    </motion.div>
                   )}
                 </AnimatePresence>
 
@@ -1024,6 +1038,19 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
           </aside>
         </div>
       </div>
+
+      <DerivativeModal
+        open={derivOpen}
+        runId={detail.run_id}
+        title={detail.mother_title || detail.title_line1}
+        liveName={detail.live_name}
+        existingCount={detail.mother_existing_count || 1}
+        onClose={() => setDerivOpen(false)}
+        onSubmitted={(n) => {
+          flash(`已开始生成 ${n} 篇不同角度衍生文案，返回列表即可逐条审稿`)
+          onSaved()
+        }}
+      />
     </motion.div>
   )
 }

@@ -679,3 +679,31 @@ def test_mother_topic_pool_and_multi_derivatives(studio_client, tmp_path: pathli
     r_pool2 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
     assert r_pool2.status_code == 200
     assert r_pool2.json()["pool"]["topics"][0]["generated_count"] == 2
+
+    # Test panel-level POST /api/video/runs/{run_id}/derivatives (up to 10 total cap!)
+    first_run_id = j["created_runs"][0]
+    # Exceeding 10 total (already 2 + requesting 9 = 11) must be rejected with 400
+    r_over = client.post(f"/api/video/runs/{first_run_id}/derivatives", json={"count": 9})
+    assert r_over.status_code == 400
+
+    # Requesting 3 more (2 + 3 = 5 total) succeeds with distinct angles & custom_angle
+    r_deriv = client.post(
+        f"/api/video/runs/{first_run_id}/derivatives",
+        json={"count": 3, "custom_angle": "侧重双非机械大二学生"},
+    )
+    assert r_deriv.status_code == 200
+    assert r_deriv.json()["existing_count"] == 2
+    assert r_deriv.json()["creating_count"] == 3
+    djid = r_deriv.json()["job"]["job_id"]
+    for _ in range(50):
+        dj = client.get(f"/api/video/jobs/{djid}").json()
+        if dj["status"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert dj["status"] == "done"
+    assert len(dj["created_runs"]) == 3
+    assert len(calls) == 5
+    assert "侧重双非机械大二学生" in (calls[-1]["variation_directive"] or "")
+    # Pool now reflects 5 total generated scripts for this mother topic
+    r_pool3 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
+    assert r_pool3.json()["pool"]["topics"][0]["generated_count"] == 5

@@ -239,6 +239,19 @@ export const api = {
       ),
     }),
 
+  createDerivatives: (runId: string, count: number, customAngle?: string) =>
+    req<{
+      ok: boolean
+      mother_topic_id: string
+      existing_count: number
+      creating_count: number
+      job: BatchJob
+    }>(`/api/video/runs/${encodeURIComponent(runId)}/derivatives`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ count, custom_angle: customAngle || null }),
+    }),
+
   listBroll: (kind = 'all', q = '', category = 'all') =>
     req<{ total: number; categories: BrollCategory[]; items: BrollItem[] }>(
       `/api/video/broll?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}`

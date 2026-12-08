@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  CopyPlus,
   FileText,
   FolderOpen,
   Loader2,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../api'
+import { DerivativeModal } from './DerivativeModal'
 import type {
   ActiveJobInfo,
   BatchJob,
@@ -129,6 +131,7 @@ export function OverviewPage({
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importingLive, setImportingLive] = useState(false)
   const [retryingId, setRetryingId] = useState<string | null>(null)
+  const [derivTarget, setDerivTarget] = useState<RunSummary | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
   const flash = (msg: string) => {
@@ -353,18 +356,12 @@ export function OverviewPage({
 
   const selectedSummary = useMemo(() => {
     let motherCount = 0
-    let scriptCount = 0
-    let hasDerivatives = false
     for (const t of displayedTopics) {
-      const sel = topicSelections[t.topic_id]
-      if (sel?.checked) {
+      if (topicSelections[t.topic_id]?.checked) {
         motherCount += 1
-        const c = Math.max(1, Math.min(3, sel.count || 1))
-        scriptCount += c
-        if (c > 1) hasDerivatives = true
       }
     }
-    return { motherCount, scriptCount, hasDerivatives }
+    return { motherCount }
   }, [displayedTopics, topicSelections])
 
   const handleStartAnalyze = async (force = false) => {
@@ -403,26 +400,17 @@ export function OverviewPage({
   const toggleTopicChecked = (topicId: string) => {
     setTopicSelections((prev) => {
       const cur = prev[topicId] || { checked: false, count: 1 }
-      return { ...prev, [topicId]: { ...cur, checked: !cur.checked } }
+      return { ...prev, [topicId]: { ...cur, checked: !cur.checked, count: 1 } }
     })
-  }
-
-  const setTopicDerivativeCount = (topicId: string, count: number) => {
-    setTopicSelections((prev) => ({
-      ...prev,
-      [topicId]: { checked: true, count },
-    }))
   }
 
   const selectAllTopics = (checked: boolean) => {
     const topics = currentPool?.topics || []
-    setTopicSelections((prev) => {
-      const next: Record<string, { checked: boolean; count: number }> = {}
-      for (const t of topics) {
-        next[t.topic_id] = { checked, count: prev[t.topic_id]?.count || 1 }
-      }
-      return next
-    })
+    const next: Record<string, { checked: boolean; count: number }> = {}
+    for (const t of topics) {
+      next[t.topic_id] = { checked, count: 1 }
+    }
+    setTopicSelections(next)
   }
 
   const handleCreateBatchFromPool = async () => {
@@ -431,19 +419,18 @@ export function OverviewPage({
       .filter((t: MotherTopic) => topicSelections[t.topic_id]?.checked)
       .map((t: MotherTopic) => ({
         topic: t,
-        count: Math.max(1, Math.min(3, topicSelections[t.topic_id]?.count || 1)),
+        count: 1,
       }))
     if (items.length === 0) {
       flash('请至少勾选 1 个原始母料')
       return
     }
-    const totalScripts = items.reduce((acc, it) => acc + it.count, 0)
     setSubmittingBatch(true)
     try {
-      await api.createLivestreamBatch(selectedTranscript, totalScripts, items)
+      await api.createLivestreamBatch(selectedTranscript, items.length, items)
       setCreateOpen(false)
       setTab('all')
-      flash(`已开始生成 ${totalScripts} 篇口播稿（来自 ${items.length} 个母料），完成后将逐条出现在待审文案中`)
+      flash(`已开始生成 ${items.length} 篇第一版文案，进面板看稿后可随时二创或批量十创`)
       onRefresh()
     } catch (e) {
       flash(e instanceof Error ? e.message : '提交写稿失败')
@@ -751,6 +738,11 @@ export function OverviewPage({
                               {statusMetaLabel(run)}
                             </span>
                             <span>{run.live_name}</span>
+                            {run.variant_index && run.variant_index > 1 && (
+                              <span className="rounded-full bg-[#f3e8ff] px-2 py-0.5 text-[10.5px] font-medium text-[#6b21a8]">
+                                第 {run.variant_index} 创{run.variant_angle ? ` · ${run.variant_angle}` : ''}
+                              </span>
+                            )}
                             {run.duration_sec > 0 ? (
                               <>
                                 <span className="text-black/15">·</span>
@@ -845,6 +837,18 @@ export function OverviewPage({
                               <RefreshCw className="size-3.5" />
                             )}
                             重试
+                          </button>
+                        )}
+
+                        {!run.is_archived && run.has_source_transcript && (
+                          <button
+                            type="button"
+                            onClick={() => setDerivTarget(run)}
+                            title={`基于同一母题继续二创/多创（当前已有 ${run.mother_existing_count || 1} / 10 篇）`}
+                            className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full border border-black/[0.09] bg-white px-3 text-[12px] font-medium text-[#52525b] transition hover:border-black/25 hover:bg-[#f6f6f7] hover:text-[#141416]"
+                          >
+                            <CopyPlus className="size-3.5" />
+                            二创
                           </button>
                         )}
 
@@ -1046,7 +1050,7 @@ export function OverviewPage({
                   )}
                   <h2 className="text-[16px] font-semibold text-[#141416]">
                     {modalStep === 'pick_topics'
-                      ? '挑选原始母料与衍生条数'
+                      ? '审查并挑选原始母料'
                       : modalStep === 'analyzing'
                         ? 'AI 正在拆解直播原始母料'
                         : '从直播创作'}
@@ -1131,14 +1135,14 @@ export function OverviewPage({
                               </button>
                             </div>
                             <p className="mt-1 text-[12px] leading-relaxed text-[#166534]/80">
-                              母料已存盘复用，可直接进入挑选要拍的母料，并指定单母料生成 1 创 / 2 创 / 3 创。
+                              母料已存盘复用，可直接进入审查母料并生成第一版文案；进面板看稿后可随时一键二创或批量十创。
                             </p>
                           </div>
                         ) : (
                           <div className="rounded-xl border border-black/[0.07] bg-[#f8f8f9] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
-                            <p className="font-medium text-[#141416]">AI 先拆真实母料，再由你挑选生成条数</p>
+                            <p className="font-medium text-[#141416]">AI 先拆真实母料，审查后再生成第一版文案</p>
                             <p className="mt-1 text-[#71717a]">
-                              AI 会通读整场直播，按真实干货自动拆解所有独立母料（不硬凑条数、结果永久存盘）；拆完后你可以勾选母料，并对好母料选择 ×1 / ×2 / ×3 多角度衍生。
+                              AI 会通读整场直播，按真实干货自动拆解独立母料（不硬凑条数、结果永久存盘）；先勾选生成第一版文案，进入面板后可随时对好母题一键二创或批量十创。
                             </p>
                           </div>
                         )}
@@ -1442,45 +1446,6 @@ export function OverviewPage({
                                 </div>
                               )}
                             </div>
-
-                            {/* Derivative Count Selector: 1x / 2x / 3x */}
-                            <div className="flex shrink-0 flex-col items-end gap-1">
-                              <div
-                                className={`inline-flex rounded-lg border p-0.5 transition ${
-                                  sel.checked
-                                    ? 'border-black/[0.1] bg-[#f2f2f4]'
-                                    : 'border-black/[0.06] bg-[#f8f8f9] opacity-55'
-                                }`}
-                                title="同一原始母料可生成 1~3 条不同切入角度的口播稿（一创 / 二创 / 三创）"
-                              >
-                                {[1, 2, 3].map((n) => {
-                                  const active = sel.checked && sel.count === n
-                                  return (
-                                    <button
-                                      key={n}
-                                      type="button"
-                                      onClick={() => setTopicDerivativeCount(t.topic_id, n)}
-                                      className={`h-6 min-w-[30px] cursor-pointer rounded-md px-1.5 text-[11.5px] font-medium transition ${
-                                        active
-                                          ? 'bg-[#161618] text-white shadow-xs'
-                                          : 'text-[#52525b] hover:text-[#141416]'
-                                      }`}
-                                    >
-                                      ×{n}
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                              <span className="text-[10.5px] text-[#9a9aa2]">
-                                {!sel.checked
-                                  ? '未选'
-                                  : sel.count === 1
-                                    ? '一创'
-                                    : sel.count === 2
-                                      ? '一+二创'
-                                      : '一/二/三创'}
-                              </span>
-                            </div>
                           </div>
 
                           {/* Expandable verbatim transcript evidence */}
@@ -1533,11 +1498,8 @@ export function OverviewPage({
                   {/* Sticky Modal Footer */}
                   <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
                     <div className="text-[12.5px] text-[#52525b]">
-                      已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 共生成{' '}
-                      <span className="font-semibold text-[#141416]">{selectedSummary.scriptCount}</span> 条口播稿
-                      {selectedSummary.hasDerivatives && (
-                        <span className="ml-1.5 text-[11.5px] text-[#71717a]">（自动区分角度防撞稿）</span>
-                      )}
+                      已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 生成第一版文案
+                      <span className="ml-1.5 text-[11.5px] text-[#71717a]">（进面板后可随时二创至十创）</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1549,14 +1511,14 @@ export function OverviewPage({
                       </button>
                       <button
                         type="button"
-                        disabled={modalStep === 'analyzing' || submittingBatch || selectedSummary.scriptCount === 0}
+                        disabled={modalStep === 'analyzing' || submittingBatch || selectedSummary.motherCount === 0}
                         onClick={handleCreateBatchFromPool}
                         className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
                       >
                         {(modalStep === 'analyzing' || submittingBatch) && <Loader2 className="size-3.5 animate-spin" />}
                         {modalStep === 'analyzing'
                           ? `拆解中（已出 ${liveTopics.length} 个）`
-                          : `开始批量写稿（${selectedSummary.scriptCount} 条）`}
+                          : `生成第一版文案（${selectedSummary.motherCount} 篇）`}
                       </button>
                     </div>
                   </div>
@@ -1566,6 +1528,24 @@ export function OverviewPage({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Derivative / Up to 10x Multi-Creation Modal from Main Panel */}
+      <DerivativeModal
+        open={Boolean(derivTarget)}
+        runId={derivTarget?.run_id || ''}
+        title={
+          derivTarget
+            ? `${derivTarget.mother_title || derivTarget.title_line1}`
+            : ''
+        }
+        liveName={derivTarget?.live_name || ''}
+        existingCount={derivTarget?.mother_existing_count || 1}
+        onClose={() => setDerivTarget(null)}
+        onSubmitted={(n) => {
+          flash(`已开始基于该母题创作 ${n} 篇不同角度衍生文案，完成后将自动出现在待审文案中`)
+          onRefresh()
+        }}
+      />
     </div>
   )
 }

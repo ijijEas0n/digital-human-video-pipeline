@@ -49,7 +49,35 @@ VARIANT_ANGLES: list[tuple[str, str]] = [
     ),
     (
         "实操破局",
-        "从具体受众（如双非、跨保或大一大二同学）的可执行破局顺序切入，强调时间节点与先后取舍，严禁复用前两版的标题和开头。",
+        "从具体受众的可执行破局顺序切入，强调时间节点、优先级与先后取舍，严禁复用前作的标题和开头。",
+    ),
+    (
+        "双非逆袭",
+        "聚焦普通本科/双非或弱背景同学如何利用直播原话里的规则漏洞与信息差实现弯道超车，视角更贴近普通学生。",
+    ),
+    (
+        "导师视角",
+        "站在高校导师与夏令营面试官的考核压力与筛选心理切入，揭示导师真正看重和淘汰的底层标准。",
+    ),
+    (
+        "低年级布局",
+        "面向大一大二早鸟同学，从时间复利和提前避开无效内卷的角度拆解该如何提早卡位。",
+    ),
+    (
+        "大三急救",
+        "面向大三时间紧迫、简历偏空的冲刺同学，讲清最后阶段必须果断砍掉什么、死磕什么。",
+    ),
+    (
+        "对比算账",
+        "把两条不同准备路径的时间成本、考核权重与最终去向并排算清一笔硬账，用强烈反差推动判断。",
+    ),
+    (
+        "案例复盘",
+        "直接以直播原话中提到的真实个案/亲身经历开场，通过具体故事细节自然推导出可复用的保研策略。",
+    ),
+    (
+        "破除误区",
+        "专门拆解保研学生和家长最容易深信不疑的一个惯性误区，逐层纠偏直击决策盲区。",
     ),
 ]
 
@@ -643,20 +671,22 @@ class StudioJobManager:
                 if not isinstance(item, dict):
                     continue
                 topic_data = item.get("topic") if isinstance(item.get("topic"), dict) else item
-                cnt = max(1, min(3, int(item.get("count") or 1)))
+                cnt = max(1, min(10, int(item.get("count") or 1)))
+                custom_angle = str(item.get("custom_angle") or "").strip()
                 mother_id = str(topic_data.get("topic_id") or f"topic_{idx:02d}").strip()
                 prior_angles = list((existing_angles_by_topic or {}).get(mother_id) or [])
                 prior_count = len(prior_angles)
                 for v_i in range(cnt):
                     global_var_idx = prior_count + v_i  # 0-based total variant index for this mother topic
                     angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
+                    full_angle_desc = f"{angle_desc}（额外侧重：{custom_angle}）" if custom_angle else angle_desc
                     expanded_plan.append({
                         "topic": topic_data,
                         "mother_topic_id": mother_id,
                         "variant_index": global_var_idx + 1,
                         "is_multi_variant": cnt > 1 or prior_count > 0,
                         "angle_name": angle_name,
-                        "angle_desc": angle_desc,
+                        "angle_desc": full_angle_desc,
                     })
             if not expanded_plan:
                 raise ValueError("请至少勾选 1 个原始母料再开始写稿")
