@@ -8,15 +8,18 @@ import pathlib
 from typing import Any
 
 from .common import REPO_ROOT, atomic_write_json
+from .runtime_paths import (
+    get_default_export_dir,
+    get_livestreams_root,
+    get_settings_path,
+    is_standalone_mode,
+)
 
 DEFAULT_SETTINGS_PATH = REPO_ROOT / "configs/studio_settings.json"
 
 FALLBACK_SETTINGS: dict[str, Any] = {
     "schema_version": "1.0",
-    "transcript_roots": [
-        "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces",
-        str(REPO_ROOT),
-    ],
+    "transcript_roots": [],
     "export_dir": "~/Desktop",
     "budgets": {
         "single_video_cap_cny": 3.0,
@@ -79,8 +82,20 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def load_studio_settings(path: pathlib.Path | None = None) -> dict[str, Any]:
-    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    cfg_path = path or get_settings_path()
     settings = dict(FALLBACK_SETTINGS)
+    if is_standalone_mode():
+        settings["export_dir"] = str(get_default_export_dir())
+    # Always inherit repo defaults first when standalone config file does not exist yet
+    if cfg_path != DEFAULT_SETTINGS_PATH and DEFAULT_SETTINGS_PATH.is_file():
+        try:
+            repo_defaults = json.loads(DEFAULT_SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(repo_defaults, dict):
+                settings = _deep_merge(settings, repo_defaults)
+                if is_standalone_mode():
+                    settings["export_dir"] = str(get_default_export_dir())
+        except Exception:
+            pass
     if cfg_path.is_file():
         try:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -91,6 +106,14 @@ def load_studio_settings(path: pathlib.Path | None = None) -> dict[str, Any]:
     env_roots = os.environ.get("STUDIO_TRANSCRIPT_ROOTS", "").strip()
     if env_roots:
         settings["transcript_roots"] = [p.strip() for p in env_roots.split(os.pathsep) if p.strip()]
+    else:
+        roots = [str(p).strip() for p in (settings.get("transcript_roots") or []) if str(p).strip()]
+        live_root = str(get_livestreams_root())
+        if live_root not in roots:
+            roots.insert(0, live_root)
+        if not is_standalone_mode() and str(REPO_ROOT) not in roots:
+            roots.append(str(REPO_ROOT))
+        settings["transcript_roots"] = roots
     env_export = os.environ.get("STUDIO_EXPORT_DIR", "").strip()
     if env_export:
         settings["export_dir"] = env_export
@@ -104,7 +127,7 @@ def get_transcript_roots(settings: dict[str, Any] | None = None) -> list[pathlib
 
 def get_export_dir(settings: dict[str, Any] | None = None) -> pathlib.Path:
     cfg = settings or load_studio_settings()
-    return pathlib.Path(cfg.get("export_dir") or "~/Desktop").expanduser().resolve()
+    return pathlib.Path(cfg.get("export_dir") or str(get_default_export_dir())).expanduser().resolve()
 
 
 ALLOWED_SUBTITLE_FONTS = ("songti_bold", "songti_regular", "bold")
@@ -125,7 +148,7 @@ def normalize_subtitle_style(raw: dict[str, Any] | None, fallback: dict[str, Any
 
 
 def save_default_subtitle_style(style: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
-    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    cfg_path = path or get_settings_path()
     existing = {}
     if cfg_path.is_file():
         try:
@@ -153,7 +176,7 @@ def normalize_audio_mix(raw: dict[str, Any] | None, fallback: dict[str, Any] | N
 
 
 def save_default_audio_mix(mix: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
-    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    cfg_path = path or get_settings_path()
     existing = {}
     if cfg_path.is_file():
         try:
@@ -183,7 +206,7 @@ def normalize_disclaimer(raw: dict[str, Any] | None, fallback: dict[str, Any] | 
 
 
 def save_default_disclaimer(disc: dict[str, Any], path: pathlib.Path | None = None) -> dict[str, Any]:
-    cfg_path = path or pathlib.Path(os.environ.get("STUDIO_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)))
+    cfg_path = path or get_settings_path()
     existing = {}
     if cfg_path.is_file():
         try:

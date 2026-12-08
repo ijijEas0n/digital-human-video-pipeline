@@ -13,10 +13,9 @@ from typing import Any
 
 import cv2
 
-from .common import clear_proxy_env, load_env_key
+from .common import clear_proxy_env
+from .runtime_paths import read_provider_key, require_provider_key
 
-DEEPSEEK_ENV = pathlib.Path.home() / ".config/deepseek/.env"
-ATLAS_ENV = pathlib.Path.home() / ".config/atlascloud/.env"
 API_URL = "https://api.deepseek.com/chat/completions"
 ATLAS_API_URL = "https://api.atlascloud.ai/v1/chat/completions"
 
@@ -58,7 +57,7 @@ def chat_completion(
 ) -> dict[str, Any]:
     """Call DeepSeek Chat Completions API (defaults to deepseek-flash)."""
     clear_proxy_env()
-    api_key = load_env_key(DEEPSEEK_ENV, "DEEPSEEK_API_KEY")
+    api_key = require_provider_key("deepseek")
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -134,9 +133,9 @@ def atlas_chat_completion(
     timeout: int = 120,
     retries: int = 3,
 ) -> dict[str, Any]:
-    """Call Atlas Cloud OpenAI-compatible Chat Completions API (reads key from ~/.config/atlascloud/.env)."""
+    """Call Atlas Cloud OpenAI-compatible Chat Completions API."""
     clear_proxy_env()
-    api_key = load_env_key(ATLAS_ENV, "ATLASCLOUD_API_KEY")
+    api_key = require_provider_key("atlascloud")
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -193,7 +192,7 @@ def atlas_chat_completion_stream(
 ) -> dict[str, Any]:
     """Stream Atlas Cloud Chat Completions over SSE so callers can incrementally parse outputs & report real progress."""
     clear_proxy_env()
-    api_key = load_env_key(ATLAS_ENV, "ATLASCLOUD_API_KEY")
+    api_key = require_provider_key("atlascloud")
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -287,7 +286,7 @@ def chat_json_provider(
     """Unified JSON chat helper supporting Atlas Cloud (Gemini 3.7 Flash, etc.) & DeepSeek with safe fallback."""
     use_provider = provider
     use_model = model
-    if use_provider == "atlascloud" and not ATLAS_ENV.is_file() and not os.environ.get("ATLASCLOUD_API_KEY"):
+    if use_provider == "atlascloud" and not read_provider_key("atlascloud"):
         if fallback_provider and fallback_model:
             use_provider = fallback_provider
             use_model = fallback_model

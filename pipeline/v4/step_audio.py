@@ -26,9 +26,9 @@ from .common import (
     set_step_status,
     validate_script_dict,
 )
+from .runtime_paths import get_hf_cache_dir, require_provider_key
 from .studio_config import load_studio_settings
 
-MINIMAX_ENV = pathlib.Path.home() / ".config/minimax/.env"
 WHISPER_ALIGN_SCRIPT = pathlib.Path(__file__).resolve().parent / "whisper_align.py"
 
 # Common ASR mispronunciations that indicate TTS number reading failure
@@ -424,7 +424,7 @@ def run_audio_step(
     set_step_status(run_dir, "audio", "running")
     t0 = time.perf_counter()
     try:
-        api_key = load_env_key(MINIMAX_ENV, "MINIMAX_API_KEY")
+        api_key = require_provider_key("minimax")
         segs_dir = run_dir / "tts_paras"
         segs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -531,7 +531,10 @@ def run_audio_step(
 
             whisper_py = profile["paths"]["venv_audio_python"]
             env = os.environ.copy()
-            env["HF_HUB_OFFLINE"] = "1"
+            hf_dir = get_hf_cache_dir()
+            if hf_dir is not None:
+                env["HF_HOME"] = str(hf_dir)
+            env.setdefault("HF_HUB_OFFLINE", "1")
             env.pop("ALL_PROXY", None)
             env.pop("all_proxy", None)
             subprocess.run([whisper_py, "-u", str(WHISPER_ALIGN_SCRIPT), "--run-dir", str(run_dir)], check=True, env=env)

@@ -350,6 +350,7 @@ export const api = {
     export_dir?: string
     single_video_cap_cny?: number
     max_concurrent_jobs?: number
+    voice_id?: string
   }) =>
     req<{ ok: boolean; overview: StudioConfigOverview }>('/api/video/config/studio', {
       method: 'PUT',

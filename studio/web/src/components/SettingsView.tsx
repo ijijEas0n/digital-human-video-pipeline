@@ -14,6 +14,7 @@ export function SettingsView() {
   const [writerProvider, setWriterProvider] = useState('atlascloud')
   const [writerModel, setWriterModel] = useState('google/gemini-3.7-flash')
   const [exportDir, setExportDir] = useState('~/Desktop')
+  const [voiceId, setVoiceId] = useState('')
   const [singleCap, setSingleCap] = useState(3.0)
   const [maxConc, setMaxConc] = useState(2)
   const [savingStudio, setSavingStudio] = useState(false)
@@ -35,6 +36,7 @@ export function SettingsView() {
       setWriterProvider(data.models?.script_writer?.provider || 'atlascloud')
       setWriterModel(data.models?.script_writer?.model || 'google/gemini-3.7-flash')
       setExportDir(data.export_dir || '~/Desktop')
+      setVoiceId(data.voice_id || '')
       setSingleCap(Number(data.budgets?.single_video_cap_cny ?? 3.0))
       setMaxConc(Number(data.concurrency?.max_concurrent_jobs ?? 2))
       setDiscEnabled(data.disclaimer?.enabled ?? true)
@@ -79,7 +81,7 @@ export function SettingsView() {
       const res = await api.updateApiKeys(nonEmpty)
       setCfg(res.overview)
       setKeyDrafts({})
-      flash(`已安全更新 ${res.updated.length} 项 API 密钥（仅保存在本机 ~/.config，不入库）`)
+      flash(`已安全更新 ${res.updated.length} 项 API 密钥（仅保存在本机数据目录，不入库）`)
     } catch (e) {
       flash(e instanceof Error ? e.message : '保存密钥失败')
     } finally {
@@ -96,6 +98,7 @@ export function SettingsView() {
         export_dir: exportDir,
         single_video_cap_cny: singleCap,
         max_concurrent_jobs: maxConc,
+        voice_id: voiceId.trim() || undefined,
       })
       setCfg(res.overview)
       flash('工作台模型与偏好设置已保存生效')
@@ -131,6 +134,11 @@ export function SettingsView() {
       <header className="flex shrink-0 items-center justify-between border-b border-black/[0.06] bg-white/85 px-6 py-3.5 backdrop-blur-md">
         <div className="flex items-center gap-2.5">
           <h1 className="text-[16px] font-semibold tracking-[-0.02em] text-[#141416]">设置与 API 配置</h1>
+          {cfg?.app_version && (
+            <span className="rounded-full bg-[#f2f2f4] px-2 py-0.5 font-mono text-[11px] font-medium text-[#52525b]">
+              v{cfg.app_version}
+            </span>
+          )}
           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
             <ShieldCheck className="size-3" />
             密钥仅存本机 · 掩码保护
@@ -284,13 +292,22 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block text-[12px] font-medium text-[#52525b]">MiniMax 配音音色 ID</label>
+                    <input
+                      value={voiceId}
+                      onChange={(e) => setVoiceId(e.target.value)}
+                      placeholder="本账号克隆或系统 voice_id"
+                      className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 font-mono text-[12px] outline-none focus:border-[#161618] focus:bg-white"
+                    />
+                  </div>
                   <div>
                     <label className="mb-1 block text-[12px] font-medium text-[#52525b]">审后导出目录</label>
                     <input
                       value={exportDir}
                       onChange={(e) => setExportDir(e.target.value)}
-                      className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 font-mono text-[12.5px] outline-none focus:border-[#161618] focus:bg-white"
+                      className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 font-mono text-[12px] outline-none focus:border-[#161618] focus:bg-white"
                     />
                   </div>
                   <div>
@@ -317,6 +334,11 @@ export function SettingsView() {
                     />
                   </div>
                 </div>
+                {cfg.data_dir && (
+                  <div className="rounded-xl border border-black/[0.06] bg-[#fafafa] px-3.5 py-2 text-[11.5px] text-[#71717a]">
+                    客户数据目录（更新与回滚均不会覆盖）：<span className="font-mono text-[#3f3f46]">{cfg.data_dir}</span>
+                  </div>
+                )}
               </div>
             </section>
 

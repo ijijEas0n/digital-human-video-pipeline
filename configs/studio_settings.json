@@ -1,9 +1,6 @@
 {
   "schema_version": "1.0",
-  "transcript_roots": [
-    "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces",
-    "/Users/eason/Documents/数字人口播探索"
-  ],
+  "transcript_roots": [],
   "export_dir": "~/Desktop",
   "budgets": {
     "note": "可配置候选测试默认值，非正式业务预授权额度；实际超限须人工确认",

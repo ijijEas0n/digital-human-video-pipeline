@@ -27,7 +27,8 @@ from .common import (
     utc_now_iso,
 )
 
-RH_ENV = pathlib.Path.home() / ".config/runninghub/.env"
+from .runtime_paths import require_provider_key
+
 SAMPLE_RATE = 44100
 
 
@@ -279,7 +280,7 @@ def run_lipsync_step(
     t0 = time.perf_counter()
     try:
         avatar_base = build_rotated_avatar_base(run_dir, profile, rotation_idx=rotation_idx, force=force)
-        api_key = load_env_key(RH_ENV, "RUNNINGHUB_API_KEY")
+        api_key = require_provider_key("runninghub")
         webapp_id = profile["runninghub"]["webapp_id"]
         max_concurrent = int(profile["runninghub"].get("max_concurrent", 2))
 

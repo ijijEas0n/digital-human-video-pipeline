@@ -32,11 +32,16 @@ from .step_script_gen import (
     generate_script_three_stage,
     mine_topics_from_transcript,
 )
+from .runtime_paths import get_pools_dir
 from .studio_config import get_transcript_roots, load_studio_settings
 from .version_store import snapshot_current_to_version
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-POOLS_DIR = REPO_ROOT / "livestreams" / "_pools"
+POOLS_DIR: pathlib.Path | None = None  # Overridable in tests; None resolves dynamically via runtime_paths.get_pools_dir()
+
+
+def _pools_dir() -> pathlib.Path:
+    return POOLS_DIR if POOLS_DIR is not None else get_pools_dir()
 
 VARIANT_ANGLES: list[tuple[str, str]] = [
     (
@@ -86,7 +91,7 @@ def get_pool_path(transcript_path: pathlib.Path) -> pathlib.Path:
     tpath = transcript_path.resolve()
     h = hashlib.sha256(str(tpath).encode("utf-8")).hexdigest()[:10]
     slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", tpath.parent.name).strip("_")[:24] or "live"
-    return POOLS_DIR / f"{slug}_{h}.json"
+    return _pools_dir() / f"{slug}_{h}.json"
 
 
 def load_livestream_pool(transcript_path: pathlib.Path) -> dict[str, Any] | None:
@@ -103,7 +108,8 @@ def load_livestream_pool(transcript_path: pathlib.Path) -> dict[str, Any] | None
 
 
 def save_livestream_pool(transcript_path: pathlib.Path, pool_data: dict[str, Any]) -> pathlib.Path:
-    POOLS_DIR.mkdir(parents=True, exist_ok=True)
+    pdir = _pools_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
     p = get_pool_path(transcript_path)
     atomic_write_json(p, pool_data)
     return p
@@ -114,7 +120,7 @@ def get_angles_cache_path(transcript_path: pathlib.Path, mother_topic_id: str) -
     key = f"{tpath}::{mother_topic_id.strip()}"
     h = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", mother_topic_id.strip()).strip("_")[:20] or "mother"
-    return POOLS_DIR / "_angles" / f"{slug}_{h}.json"
+    return _pools_dir() / "_angles" / f"{slug}_{h}.json"
 
 
 def load_cached_derivative_angles(transcript_path: pathlib.Path, mother_topic_id: str) -> dict[str, Any] | None:
@@ -627,7 +633,7 @@ class StudioJobManager:
                                 j["stream_chars"] = stream_chars
                                 j["elapsed_sec"] = round(time.monotonic() - t0, 1)
 
-                    tmp_out = POOLS_DIR / f"_work_{job_id}"
+                    tmp_out = _pools_dir() / f"_work_{job_id}"
                     mined = mine_topics_from_transcript(
                         tpath,
                         tmp_out,

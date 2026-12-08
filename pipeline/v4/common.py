@@ -15,7 +15,15 @@ from typing import Any
 
 import numpy as np
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+from .runtime_paths import (
+    REPO_ROOT,
+    get_assets_root,
+    get_profile_override_path,
+    get_python_executable,
+    get_voice_override_path,
+    is_standalone_mode,
+)
+
 DEFAULT_PROFILE_PATH = REPO_ROOT / "configs/account_baoyan.json"
 
 PIPELINE_STEPS = [
@@ -111,14 +119,90 @@ def resolve_repo_path(p: str | pathlib.Path) -> pathlib.Path:
     return (REPO_ROOT / path).resolve()
 
 
+def _deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge_dict(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve_asset_path(raw_val: str, assets_root: pathlib.Path) -> str:
+    p = pathlib.Path(raw_val).expanduser()
+    if p.is_absolute():
+        return str(p)
+    # Map portable "assets/..." paths into active assets_root (data/assets in standalone mode, REPO_ROOT/assets in dev mode)
+    norm = raw_val.lstrip("./")
+    if norm == "assets":
+        return str(assets_root.resolve())
+    if norm.startswith("assets/"):
+        rel = norm[len("assets/"):]
+        return str((assets_root / rel).resolve())
+    return str((REPO_ROOT / p).resolve())
+
+
 def load_profile(profile_path: str | pathlib.Path | None = None) -> dict[str, Any]:
     path = resolve_repo_path(profile_path or DEFAULT_PROFILE_PATH)
-    return json.loads(path.read_text(encoding="utf-8"))
+    prof = json.loads(path.read_text(encoding="utf-8"))
+
+    # Merge optional customer profile override from DATA_DIR/config/account_profile.json
+    ov_path = get_profile_override_path()
+    if profile_path is None and ov_path and ov_path.is_file():
+        try:
+            ov = json.loads(ov_path.read_text(encoding="utf-8"))
+            if isinstance(ov, dict):
+                prof = _deep_merge_dict(prof, ov)
+        except Exception:
+            pass
+
+    assets_root = get_assets_root()
+    paths = dict(prof.get("paths") or {})
+    for key in ("broll_dir", "broll_index", "broll_usage", "avatar_base_dir", "cta_avatar"):
+        val = str(paths.get(key) or "").strip()
+        if val:
+            resolved = _resolve_asset_path(val, assets_root)
+            # Graceful dev fallback if assets/avatar_bases not populated yet in dev repo checkout
+            if not is_standalone_mode() and key == "avatar_base_dir" and not pathlib.Path(resolved).is_dir():
+                legacy_dir = pathlib.Path.home() / "Desktop" / "数字人底片_去字"
+                if legacy_dir.is_dir():
+                    resolved = str(legacy_dir)
+            if not is_standalone_mode() and key == "cta_avatar" and not pathlib.Path(resolved).is_file():
+                legacy_ava = pathlib.Path.home() / "Desktop" / "头像.jpg"
+                if legacy_ava.is_file():
+                    resolved = str(legacy_ava)
+            paths[key] = resolved
+
+    raw_bgm = paths.get("bgm_pool") or []
+    paths["bgm_pool"] = [_resolve_asset_path(str(x), assets_root) for x in raw_bgm if str(x).strip()]
+
+    py_exe = get_python_executable()
+    for py_key in ("venv_main_python", "venv_audio_python"):
+        raw_py = str(paths.get(py_key) or "").strip()
+        if not raw_py or raw_py == "auto" or not pathlib.Path(raw_py).expanduser().is_file():
+            paths[py_key] = py_exe
+
+    prof["paths"] = paths
+    return prof
 
 
 def load_voice_preset(profile: dict[str, Any]) -> dict[str, Any]:
     vp_path = resolve_repo_path(profile["voice_preset"])
-    return json.loads(vp_path.read_text(encoding="utf-8"))
+    vp = json.loads(vp_path.read_text(encoding="utf-8"))
+    ov_path = get_voice_override_path()
+    if ov_path and ov_path.is_file():
+        try:
+            ov = json.loads(ov_path.read_text(encoding="utf-8"))
+            if isinstance(ov, dict):
+                # Allow customer voice_id / speed / model override while strictly protecting v4 audio red lines
+                for safe_k in ("voice_id", "speed", "model"):
+                    if ov.get(safe_k) not in (None, ""):
+                        vp[safe_k] = ov[safe_k]
+                vp["voice_modify"] = None
+        except Exception:
+            pass
+    return vp
 
 
 def load_env_key(env_file: str | pathlib.Path, key_name: str) -> str:

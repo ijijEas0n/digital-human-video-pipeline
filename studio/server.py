@@ -20,6 +20,7 @@ import cv2
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -36,9 +37,25 @@ from pipeline.v4.common import (
     compute_script_hash,
     is_legacy_archived_state,
     load_profile,
+    load_voice_preset,
     read_state_readonly,
     update_state_atomic,
     utc_now_iso,
+)
+from pipeline.v4.runtime_paths import (
+    ensure_data_layout,
+    get_app_version,
+    get_data_dir,
+    get_default_export_dir,
+    get_hf_cache_dir,
+    get_livestreams_root,
+    get_provider_secret_write_path,
+    get_runs_root,
+    get_settings_path,
+    get_thumb_cache_dir,
+    get_voice_override_path,
+    is_standalone_mode,
+    read_provider_key,
 )
 from pipeline.v4.job_orchestrator import (
     VARIANT_ANGLES,
@@ -82,15 +99,18 @@ from pipeline.v4.version_store import (
     resolve_version_video_path,
 )
 
-RUNS_ROOT = pathlib.Path(os.environ.get("STUDIO_RUNS_ROOT", str(REPO_ROOT / "runs"))).resolve()
-THUMB_CACHE_DIR = REPO_ROOT / "assets" / "broll" / ".studio_thumbs"
+RUNS_ROOT = get_runs_root()
+THUMB_CACHE_DIR = get_thumb_cache_dir()
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
+WEB_DIST_DIR = REPO_ROOT / "studio" / "web" / "dist"
 
 JOB_MANAGER = StudioJobManager(RUNS_ROOT)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if is_standalone_mode():
+        ensure_data_layout()
     recovered = JOB_MANAGER.recover_orphaned_jobs()
     if recovered:
         print(f"[studio] Recovered {len(recovered)} orphaned jobs on startup: {recovered}", flush=True)
@@ -168,9 +188,6 @@ def _discover_run_dirs() -> list[pathlib.Path]:
     return found
 
 
-DEFAULT_ZB7_TRANSCRIPT = pathlib.Path(
-    "/Users/eason/Documents/文稿 - Eason的MacBook Air/剪直播切片/workspaces/baoyan/01_transcription/主播版7/normalized.txt"
-)
 KNOWN_LINE_RANGES: dict[str, list[list[int]]] = {
     "t05_ai_transfer": [[110, 130], [1705, 1770], [2040, 2075], [3260, 3295]],
     "t05_copy": [[110, 130], [1705, 1770], [2040, 2075], [3260, 3295]],
@@ -185,11 +202,11 @@ KNOWN_LINE_RANGES: dict[str, list[list[int]]] = {
 def _load_source_quotes(run_dir: pathlib.Path, topic: dict[str, Any], state: dict[str, Any] | None) -> dict[str, Any]:
     src = (state or {}).get("source") or {}
     raw_tp = src.get("transcript_path") or topic.get("transcript")
-    tpath = pathlib.Path(raw_tp) if raw_tp else DEFAULT_ZB7_TRANSCRIPT
+    tpath = pathlib.Path(str(raw_tp)).expanduser() if raw_tp else None
     ranges = src.get("line_ranges") or topic.get("line_ranges") or KNOWN_LINE_RANGES.get(run_dir.name) or []
-    live_name = src.get("live_name") or (tpath.parent.name if tpath.is_file() else "主播版7")
+    live_name = src.get("live_name") or (tpath.parent.name if (tpath and tpath.is_file()) else "")
     excerpts: list[dict[str, Any]] = []
-    if tpath.is_file() and ranges:
+    if tpath and tpath.is_file() and ranges:
         all_lines = tpath.read_text(encoding="utf-8", errors="ignore").splitlines()
         for pair in ranges[:6]:
             if not isinstance(pair, list) or len(pair) != 2:
@@ -205,7 +222,7 @@ def _load_source_quotes(run_dir: pathlib.Path, topic: dict[str, Any], state: dic
                 })
     return {
         "live_name": live_name,
-        "transcript_path": str(tpath) if tpath.is_file() else None,
+        "transcript_path": str(tpath) if (tpath and tpath.is_file()) else None,
         "line_ranges": ranges,
         "excerpts": excerpts,
     }
@@ -332,10 +349,6 @@ def _load_rework_drafts(run_dir: pathlib.Path) -> dict[str, list[dict[str, Any]]
 # ---------------------------------------------------------------------------
 # Health, Settings, Run Listing & Version-Aligned Detail
 # ---------------------------------------------------------------------------
-
-@app.get("/api/video/health")
-def health() -> dict[str, Any]:
-    return {"ok": True, "repo": str(REPO_ROOT), "runs_root": str(RUNS_ROOT), "time": utc_now_iso()}
 
 
 @app.get("/api/video/settings")
@@ -711,7 +724,7 @@ async def import_transcript(
             detail=f"直播文字稿内容过短（当前仅 {len(lines)} 行），至少需要约 300 字以上完整口播/直播记录",
         )
 
-    dst_dir = REPO_ROOT / "livestreams" / safe_name
+    dst_dir = get_livestreams_root() / safe_name
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_path = dst_dir / "normalized.txt"
     dst_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1854,25 +1867,21 @@ async def upload_and_vision_ingest(file: UploadFile = File(...)) -> dict[str, An
 API_PROVIDERS_SPEC = {
     "atlascloud": {
         "label": "Atlas Cloud（主写稿模型）",
-        "env_file": pathlib.Path.home() / ".config/atlascloud/.env",
         "env_key": "ATLASCLOUD_API_KEY",
         "role": "去水口播写稿 & 全文 AI 改稿（默认 gemini-3.7-flash）",
     },
     "deepseek": {
         "label": "DeepSeek 官方",
-        "env_file": pathlib.Path.home() / ".config/deepseek/.env",
         "env_key": "DEEPSEEK_API_KEY",
         "role": "直播选题提炼、划词精修、自然语言返工编译（及写稿回退）",
     },
     "minimax": {
         "label": "MiniMax 语音合成",
-        "env_file": pathlib.Path.home() / ".config/minimax/.env",
         "env_key": "MINIMAX_API_KEY",
         "role": "克隆音色分段口播配音",
     },
     "runninghub": {
         "label": "RunningHub 数字人口型",
-        "env_file": pathlib.Path.home() / ".config/runninghub/.env",
         "env_key": "RUNNINGHUB_API_KEY",
         "role": "稀疏 5 锚点 LatentSync 1.6 人物对口型",
     },
@@ -1887,22 +1896,7 @@ WRITER_MODEL_PRESETS = [
 
 
 def _read_provider_key(provider_id: str) -> str:
-    spec = API_PROVIDERS_SPEC[provider_id]
-    p: pathlib.Path = spec["env_file"]
-    target_k: str = spec["env_key"]
-    if not p.is_file():
-        return ""
-    for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-        ln = raw.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        if ln.startswith("export "):
-            ln = ln[7:].strip()
-        if "=" in ln:
-            k, v = ln.split("=", 1)
-            if k.strip() == target_k:
-                return v.strip().strip("\"'")
-    return ""
+    return read_provider_key(provider_id)
 
 
 def _mask_key(val: str) -> str:
@@ -1915,7 +1909,7 @@ def _mask_key(val: str) -> str:
 
 def _write_provider_key(provider_id: str, new_val: str) -> None:
     spec = API_PROVIDERS_SPEC[provider_id]
-    p: pathlib.Path = spec["env_file"]
+    p: pathlib.Path = get_provider_secret_write_path(provider_id)
     target_k: str = spec["env_key"]
     p.parent.mkdir(parents=True, exist_ok=True)
     lines = p.read_text(encoding="utf-8", errors="ignore").splitlines() if p.is_file() else []
@@ -1939,9 +1933,75 @@ def _write_provider_key(provider_id: str, new_val: str) -> None:
         pass
 
 
+@app.get("/api/video/health")
+def get_studio_health() -> dict[str, Any]:
+    """Machine-readable health & pre-upgrade safety check (active jobs, assets, whisper, version)."""
+    profile = load_profile()
+    vp = load_voice_preset(profile)
+    broll_idx = pathlib.Path(profile["paths"]["broll_index"])
+    broll_count = 0
+    if broll_idx.is_file():
+        try:
+            items = json.loads(broll_idx.read_text(encoding="utf-8"))
+            broll_count = sum(
+                1 for x in items if x.get("prefer", False) and x.get("file") and pathlib.Path(x["file"]).is_file()
+            )
+        except Exception:
+            broll_count = 0
+    ava_dir = pathlib.Path(profile["paths"]["avatar_base_dir"])
+    ava_files = sorted(p.name for p in ava_dir.glob("*.mp4")) if ava_dir.is_dir() else []
+    bgm_list = profile["paths"].get("bgm_pool") or []
+    bgm_ready = bool(bgm_list and pathlib.Path(bgm_list[0]).is_file())
+    cta_ready = pathlib.Path(profile["paths"]["cta_avatar"]).is_file()
+
+    # Count any actively running production/rework/batch jobs so updater never interrupts live work
+    active_runs: list[dict[str, Any]] = []
+    for d in _discover_run_dirs():
+        st = read_state_readonly(d) or {}
+        if st.get("is_archived"):
+            continue
+        if st.get("review_status") in ("producing", "reworking"):
+            active_runs.append({
+                "run_id": _encode_run_id(d),
+                "review_status": st.get("review_status"),
+                "stage": (st.get("active_job") or {}).get("stage"),
+            })
+    active_batch = [
+        j for j in JOB_MANAGER.list_batch_jobs() if j.get("status") in ("queued", "running")
+    ]
+    hf_dir = get_hf_cache_dir() or (pathlib.Path.home() / ".cache" / "huggingface")
+    whisper_ready = any(hf_dir.rglob("*faster-whisper-small*")) if hf_dir.is_dir() else False
+
+    return {
+        "ok": True,
+        "version": get_app_version(),
+        "repo": str(REPO_ROOT),
+        "time": utc_now_iso(),
+        "standalone_mode": is_standalone_mode(),
+        "data_dir": str(get_data_dir() or REPO_ROOT),
+        "runs_root": str(RUNS_ROOT),
+        "frontend_built": (WEB_DIST_DIR / "index.html").is_file(),
+        "active_production_jobs": len(active_runs) + len(active_batch),
+        "active_runs": active_runs,
+        "active_batches": len(active_batch),
+        "voice_id": vp.get("voice_id"),
+        "assets": {
+            "broll_ready": broll_count >= 16,
+            "broll_count": broll_count,
+            "avatar_bases_ready": len(ava_files) >= 1,
+            "avatar_base_count": len(ava_files),
+            "bgm_ready": bgm_ready,
+            "cta_avatar_ready": cta_ready,
+        },
+        "whisper_ready": whisper_ready,
+    }
+
+
 @app.get("/api/video/config/overview")
 def get_config_overview() -> dict[str, Any]:
     settings = load_studio_settings()
+    profile = load_profile()
+    vp = load_voice_preset(profile)
     providers = []
     for pid, spec in API_PROVIDERS_SPEC.items():
         val = _read_provider_key(pid)
@@ -1954,10 +2014,14 @@ def get_config_overview() -> dict[str, Any]:
             "masked": _mask_key(val),
         })
     return {
+        "app_version": get_app_version(),
+        "standalone_mode": is_standalone_mode(),
+        "data_dir": str(get_data_dir() or REPO_ROOT),
+        "voice_id": vp.get("voice_id") or "",
         "providers": providers,
         "writer_presets": WRITER_MODEL_PRESETS,
         "models": settings.get("models") or {},
-        "export_dir": settings.get("export_dir") or "~/Desktop",
+        "export_dir": settings.get("export_dir") or str(get_default_export_dir()),
         "budgets": settings.get("budgets") or {},
         "concurrency": settings.get("concurrency") or {},
         "subtitle_style": normalize_subtitle_style(settings.get("subtitle_style")),
@@ -2010,11 +2074,27 @@ def test_api_provider(req: TestProviderReq) -> dict[str, Any]:
             if data.get("code") == 0:
                 d = data.get("data") or {}
                 bal = float(d.get("remainMoney") or 0.0)
+                # Also verify the LatentSync webappId is accessible under this API key (free read-only)
+                profile = load_profile()
+                webapp_id = str((profile.get("runninghub") or {}).get("webapp_id") or "")
+                wf_note = ""
+                if webapp_id:
+                    try:
+                        wr = urllib.request.Request(
+                            f"https://www.runninghub.cn/api/webapp/apiCallDemo?apiKey={urllib.parse.quote(key)}&webappId={urllib.parse.quote(webapp_id)}",
+                            headers={"Host": "www.runninghub.cn"},
+                            method="GET",
+                        )
+                        with urllib.request.urlopen(wr, timeout=12) as wresp:
+                            wd = json.loads(wresp.read().decode("utf-8"))
+                        wf_note = " · 口型工作流可用" if wd.get("code") == 0 else f" · 工作流不可用({wd.get('msg')})"
+                    except Exception:
+                        wf_note = ""
                 return {
                     "ok": True,
                     "provider": pid,
                     "balance_cny": round(bal, 4),
-                    "message": f"连通正常 · 当前余额 ¥{bal:.2f}",
+                    "message": f"连通正常 · 当前余额 ¥{bal:.2f}{wf_note}",
                 }
             return {"ok": False, "provider": pid, "message": f"鉴权失败：{data.get('msg')}"}
 
@@ -2043,7 +2123,34 @@ def test_api_provider(req: TestProviderReq) -> dict[str, Any]:
         if pid == "minimax":
             if len(key) < 16:
                 return {"ok": False, "provider": pid, "message": "Key 长度异常，请检查是否完整粘贴"}
-            return {"ok": True, "provider": pid, "message": "密钥格式有效且已就绪（配音按需计费）"}
+            profile = load_profile()
+            vp = load_voice_preset(profile)
+            want_vid = str(vp.get("voice_id") or "").strip()
+            r = urllib.request.Request(
+                "https://api.minimaxi.com/v1/get_voice",
+                data=json.dumps({"voice_type": "all"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            br = data.get("base_resp") or {}
+            if br.get("status_code") not in (None, 0):
+                return {"ok": False, "provider": pid, "message": f"MiniMax 鉴权失败：{br.get('status_msg') or br}"}
+            all_ids: set[str] = set()
+            for bucket in ("system_voice", "voice_cloning", "voice_generation"):
+                for item in (data.get(bucket) or []):
+                    if isinstance(item, dict) and item.get("voice_id"):
+                        all_ids.add(str(item["voice_id"]))
+            if want_vid and want_vid in all_ids:
+                return {"ok": True, "provider": pid, "message": f"连通正常 · 音色「{want_vid}」已就绪"}
+            if want_vid:
+                return {
+                    "ok": False,
+                    "provider": pid,
+                    "message": f"密钥有效，但当前音色「{want_vid}」不在此 MiniMax 账号下（请克隆音色或在下方更换为本账号可用 voice_id）",
+                }
+            return {"ok": True, "provider": pid, "message": f"连通正常 · 账号可用 {len(all_ids)} 个音色"}
     except Exception as e:
         return {"ok": False, "provider": pid, "message": f"连接失败：{e}"}
     return {"ok": False, "provider": pid, "message": "不支持的检测类型"}
@@ -2055,11 +2162,12 @@ class UpdateStudioConfigReq(BaseModel):
     export_dir: str | None = None
     single_video_cap_cny: float | None = None
     max_concurrent_jobs: int | None = None
+    voice_id: str | None = None
 
 
 @app.put("/api/video/config/studio")
 def update_studio_config(req: UpdateStudioConfigReq) -> dict[str, Any]:
-    cfg_path = REPO_ROOT / "configs/studio_settings.json"
+    cfg_path = get_settings_path()
     existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     if req.writer_provider and req.writer_model:
         models = existing.setdefault("models", {})
@@ -2072,4 +2180,42 @@ def update_studio_config(req: UpdateStudioConfigReq) -> dict[str, Any]:
     if req.max_concurrent_jobs is not None:
         existing.setdefault("concurrency", {})["max_concurrent_jobs"] = max(1, min(4, int(req.max_concurrent_jobs)))
     atomic_write_json(cfg_path, existing)
+
+    if req.voice_id is not None and req.voice_id.strip():
+        vid = req.voice_id.strip()
+        ov_path = get_voice_override_path() or (REPO_ROOT / "configs/voice_preset.json")
+        v_doc = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
+        v_doc["voice_id"] = vid
+        v_doc["voice_modify"] = None
+        atomic_write_json(ov_path, v_doc)
+
     return {"ok": True, "overview": get_config_overview()}
+
+
+# ---------------------------------------------------------------------------
+# Production Static SPA Serving (Zero Vite/Node Needed at Runtime!)
+# ---------------------------------------------------------------------------
+
+if (WEB_DIST_DIR / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(WEB_DIST_DIR / "assets")), name="studio-web-assets")
+
+
+@app.get("/", include_in_schema=False)
+def serve_spa_root():
+    idx = WEB_DIST_DIR / "index.html"
+    if idx.is_file():
+        return FileResponse(str(idx))
+    return {"ok": True, "service": "Digital Human Studio API", "version": get_app_version(), "hint": "Run frontend build in studio/web to enable built-in UI."}
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa_fallback(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found")
+    candidate = (WEB_DIST_DIR / full_path).resolve()
+    if str(candidate).startswith(str(WEB_DIST_DIR.resolve())) and candidate.is_file():
+        return FileResponse(str(candidate))
+    idx = WEB_DIST_DIR / "index.html"
+    if idx.is_file():
+        return FileResponse(str(idx))
+    raise HTTPException(status_code=404, detail="Frontend build not found")

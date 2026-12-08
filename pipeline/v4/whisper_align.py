@@ -10,7 +10,8 @@ import pathlib
 import re
 import time
 
-os.environ["HF_HUB_OFFLINE"] = "1"
+if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() not in ("1", "true", "yes"):
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.pop("ALL_PROXY", None)
 os.environ.pop("all_proxy", None)
 
@@ -215,8 +216,15 @@ def main() -> None:
         whisper_words = [w for seg in cached["segments"] for w in seg["words"]]
         whisper_segs = cached["segments"]
     else:
-        print("[whisper] Loading faster-whisper small offline...", flush=True)
-        model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
+        print("[whisper] Loading faster-whisper small...", flush=True)
+        try:
+            model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
+        except Exception:
+            if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
+                os.environ["HF_HUB_OFFLINE"] = "0"
+                model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=False)
+            else:
+                raise RuntimeError("未找到本地 faster-whisper small 模型，请先运行安装/自检脚本完成模型预下载")
         segments_gen, info = model.transcribe(
             str(voice_wav),
             language="zh",

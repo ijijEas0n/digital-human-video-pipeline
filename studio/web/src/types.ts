@@ -356,6 +356,10 @@ export interface WriterModelPreset {
 }
 
 export interface StudioConfigOverview {
+  app_version?: string
+  standalone_mode?: boolean
+  data_dir?: string
+  voice_id?: string
   providers: ApiProviderStatus[]
   writer_presets: WriterModelPreset[]
   models: Record<string, { provider?: string; model?: string; fallback_provider?: string; fallback_model?: string }>
