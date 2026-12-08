@@ -62,7 +62,7 @@ export function App() {
       if (view.kind === 'video' || view.kind === 'script') {
         loadDetail(view.runId, view.kind === 'video' ? view.version : undefined).catch(() => {})
       }
-    }, 3000)
+    }, 1500)
     return () => window.clearInterval(timer)
   }, [hasRunningJob, refreshRuns, view, loadDetail])
 

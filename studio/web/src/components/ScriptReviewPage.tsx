@@ -142,6 +142,19 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
     setExpandedQuotes({})
   }, [detail.run_id])
 
+  // Auto-populate draft as soon as background batch writing finishes generating script.json
+  useEffect(() => {
+    if (!draft && detail.script) {
+      const cloned = structuredClone(detail.script)
+      setDraft(cloned)
+      latestDraftRef.current = cloned
+      setScriptRev(detail.script_rev || 1)
+      latestRevRef.current = detail.script_rev || 1
+      setScriptHash(detail.script_hash || null)
+      latestHashRef.current = detail.script_hash || null
+    }
+  }, [draft, detail.script, detail.script_rev, detail.script_hash])
+
   const flash = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(null), 3200)
@@ -927,6 +940,14 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                   </span>
                 </div>
               </>
+            ) : detail.nodes?.script?.status === 'running' || detail.nodes?.script?.status === 'pending' ? (
+              <div className="flex flex-col items-center justify-center py-20 text-center">
+                <div className="flex size-10 items-center justify-center rounded-2xl bg-[#161618] text-white shadow-sm">
+                  <Loader2 className="size-4 animate-spin" />
+                </div>
+                <p className="mt-3.5 text-[14px] font-semibold text-[#141416]">AI 正在基于右侧直播原话撰写口播稿…</p>
+                <p className="mt-1 text-[12px] text-[#71717a]">写完通过质检后会自动刷新展示在这里，无需手动刷新</p>
+              </div>
             ) : (
               <div className="py-16 text-center text-[13px] text-[#9c9ca5]">暂无文案</div>
             )}

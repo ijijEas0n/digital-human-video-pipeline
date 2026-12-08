@@ -88,7 +88,16 @@ function primaryCtaLabel(status: ReviewStatus): string {
   }
 }
 
+function isRunWritingScript(run: RunSummary): boolean {
+  return (
+    run.review_status === 'script_pending' &&
+    run.spoken_chars === 0 &&
+    (run.nodes?.script?.status === 'running' || run.nodes?.script?.status === 'pending')
+  )
+}
+
 function statusMetaLabel(run: RunSummary): string {
+  if (isRunWritingScript(run)) return '正在写稿…'
   if (run.review_status === 'producing') return run.active_job?.progress_label || '正在制作'
   if (run.review_status === 'reworking') return run.active_job?.progress_label || '正在返工'
   if (run.review_status === 'failed') return '制作异常'
@@ -574,38 +583,61 @@ export function OverviewPage({
       {/* Active Livestream Creation Batch Banner */}
       {activeBatchJobs.length > 0 && tab !== 'archived' && (
         <div className="mx-auto w-full max-w-[1040px] space-y-2 px-6 pt-4">
-          {activeBatchJobs.map((bj) => (
-            <div
-              key={bj.job_id}
-              className="flex items-center justify-between gap-3 rounded-2xl border border-black/[0.08] bg-white px-4 py-3 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.08)]"
-            >
-              <div className="flex min-w-0 items-center gap-3">
-                {bj.status === 'failed' ? (
-                  <AlertCircle className="size-4 shrink-0 text-red-600" />
-                ) : (
-                  <Loader2 className="size-4 shrink-0 animate-spin text-[#161618]" />
-                )}
-                <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium text-[#161618]">
-                    {bj.live_name} · {bj.progress_label}
+          {activeBatchJobs.map((bj) => {
+            const total = Math.max(1, bj.num_topics || 1)
+            const doneCount = bj.created_runs.length + bj.failed_topics.length
+            const pct =
+              bj.status === 'done'
+                ? 100
+                : Math.min(96, Math.max(6, Math.round(((doneCount + 0.35) / total) * 100)))
+            return (
+              <div
+                key={bj.job_id}
+                className="rounded-2xl border border-black/[0.08] bg-white px-4 py-3 shadow-[0_2px_10px_-6px_rgba(0,0,0,0.08)]"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {bj.status === 'failed' ? (
+                      <AlertCircle className="size-4 shrink-0 text-red-600" />
+                    ) : (
+                      <Loader2 className="size-4 shrink-0 animate-spin text-[#161618]" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-medium text-[#161618]">
+                        {bj.live_name} · {bj.progress_label}
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] text-[#71717a]">
+                        已实时生成 {bj.created_runs.length} / {bj.num_topics} 篇（每写完 1 篇自动出现在下方列表）
+                        {bj.failed_topics.length > 0 ? ` · ${bj.failed_topics.length} 篇需单独重试` : ''}
+                      </div>
+                    </div>
                   </div>
-                  <div className="mt-0.5 text-[11.5px] text-[#71717a]">
-                    已生成 {bj.created_runs.length} / {bj.num_topics} 条
-                    {bj.failed_topics.length > 0 ? ` · ${bj.failed_topics.length} 条需单独重试` : ''}
+                  <div className="flex shrink-0 items-center gap-2">
+                    {bj.status !== 'failed' && (
+                      <span className="font-mono text-[12px] font-semibold text-[#141416]">{pct}%</span>
+                    )}
+                    {bj.status === 'failed' && (
+                      <button
+                        type="button"
+                        onClick={() => setCreateOpen(true)}
+                        className="shrink-0 cursor-pointer rounded-full border border-black/[0.12] px-3 py-1 text-[12px] font-medium text-[#161618] hover:bg-[#f2f2f4]"
+                      >
+                        重新提交
+                      </button>
+                    )}
                   </div>
                 </div>
+                {bj.status !== 'failed' && (
+                  <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.07]">
+                    <div
+                      className="h-full rounded-full bg-[#161618] transition-all duration-500 ease-out"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                )}
               </div>
-              {bj.status === 'failed' && (
-                <button
-                  type="button"
-                  onClick={() => setCreateOpen(true)}
-                  className="shrink-0 cursor-pointer rounded-full border border-black/[0.12] px-3 py-1 text-[12px] font-medium text-[#161618] hover:bg-[#f2f2f4]"
-                >
-                  重新提交
-                </button>
-              )}
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
 
@@ -670,8 +702,10 @@ export function OverviewPage({
             </div>
           ) : (
             filtered.map((run, idx) => {
-              const prog = getStageProgress(run.review_status, run.has_cover)
-              const ctaText = primaryCtaLabel(run.review_status)
+              const writingNow = isRunWritingScript(run)
+              const progBase = getStageProgress(run.review_status, run.has_cover)
+              const prog = writingNow ? { ...progBase, isRunning: true } : progBase
+              const ctaText = writingNow ? '写稿中…' : primaryCtaLabel(run.review_status)
               const isVideoStage = run.review_status === 'video_pending' || run.review_status === 'approved'
               const isExpanded = expandedRunId === run.run_id
               const isMenuOpen = menuOpenId === run.run_id
@@ -696,8 +730,9 @@ export function OverviewPage({
                       {/* Left: Compact Cover / Doc Thumbnail + Title + Single Concise Meta Line */}
                       <button
                         type="button"
+                        disabled={writingNow}
                         onClick={() => handleCardPrimary(run)}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-3.5 text-left"
+                        className={`flex min-w-0 flex-1 items-center gap-3.5 text-left ${writingNow ? 'cursor-default' : 'cursor-pointer'}`}
                       >
                         {run.has_cover && run.cover_url ? (
                           <div className="relative h-[62px] w-[46px] shrink-0 overflow-hidden rounded-[9px] bg-[#161618] ring-1 ring-black/[0.08]">
@@ -840,7 +875,7 @@ export function OverviewPage({
                           </button>
                         )}
 
-                        {!run.is_archived && run.has_source_transcript && (
+                        {!run.is_archived && run.has_source_transcript && !writingNow && (
                           <button
                             type="button"
                             onClick={() => setDerivTarget(run)}
@@ -854,15 +889,19 @@ export function OverviewPage({
 
                         <button
                           type="button"
+                          disabled={writingNow}
                           onClick={() => handleCardPrimary(run)}
-                          className={`flex h-[34px] cursor-pointer items-center gap-1 rounded-full px-3.5 text-[12.5px] font-medium transition active:scale-[0.98] ${
-                            isVideoStage
-                              ? 'bg-[#161618] text-white hover:bg-[#2c2c30]'
-                              : 'border border-black/[0.11] bg-white text-[#161618] hover:border-black/30 hover:bg-[#f6f6f7]'
+                          className={`flex h-[34px] items-center gap-1 rounded-full px-3.5 text-[12.5px] font-medium transition ${
+                            writingNow
+                              ? 'cursor-default border border-black/[0.07] bg-[#f4f4f5] text-[#71717a]'
+                              : isVideoStage
+                                ? 'cursor-pointer bg-[#161618] text-white hover:bg-[#2c2c30] active:scale-[0.98]'
+                                : 'cursor-pointer border border-black/[0.11] bg-white text-[#161618] hover:border-black/30 hover:bg-[#f6f6f7] active:scale-[0.98]'
                           }`}
                         >
+                          {writingNow && <Loader2 className="size-3 animate-spin" />}
                           {ctaText}
-                          <ChevronRight className="size-3.5 opacity-65" />
+                          {!writingNow && <ChevronRight className="size-3.5 opacity-65" />}
                         </button>
 
                         <button
