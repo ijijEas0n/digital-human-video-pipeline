@@ -565,6 +565,7 @@ class StudioJobManager:
                         "transcript_lines": int(mined.get("transcript_lines") or 0),
                         "analyzed_at": analyzed_at,
                         "est_cost_cny": float(mined.get("est_cost_cny") or 0.0),
+                        "mined_by": mined.get("mined_by"),
                         "topics": topics,
                     }
                     save_livestream_pool(tpath, pool_doc)

@@ -70,67 +70,159 @@ def mine_topics_from_transcript(
     exclude_titles: list[str] | None = None,
     progress_cb: Any | None = None,
 ) -> dict[str, Any]:
-    """Two-step grounded mother-topic mining: deepseek-flash scans chunks -> synthesizes independent mother topics."""
+    """Grounded mother-topic mining: prefers full-context single-pass Gemini 3.7 Flash (no hard 550-line chopping),
+    with automatic overlapped chunking for ultra-long streams or fallback to DeepSeek."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     total_lines = len(lines)
     total_cost = 0.0
-    raw_findings = []
 
-    chunk_ranges = [(s, min(total_lines, s + chunk_lines)) for s in range(0, total_lines, chunk_lines)]
-    total_chunks = max(1, len(chunk_ranges))
-    print(f"[mine] Scanning {transcript_path.name} ({total_lines} lines) in {total_chunks} chunks...", flush=True)
-    for chunk_idx, (start_idx, end_idx) in enumerate(chunk_ranges, start=1):
-        if callable(progress_cb):
-            progress_cb(chunk_idx - 1, total_chunks, f"AI 正在通读直播（第 {chunk_idx}/{total_chunks} 段）")
-        block = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(start_idx + 1, end_idx + 1) if lines[i - 1].strip())
-        if len(block) < 100:
-            continue
-        prompt = (
-            "你是教育/保研垂类短视频内容矿工。请从下面这段真实主播直播转写中，提取所有有反常识信息差、具体案例、真实数据或强烈痛点的独立干货观点（通常 1~5 个；若本段纯属闲聊/互动/口水，可返回空数组 []，绝不硬凑）。\n"
-            "严格要求：\n"
-            "1. 严禁编造任何原文没有的院校、数字或案例；\n"
-            "2. 保留原文里的具体数据、学院名、真实案例和准确行号区间；\n"
-            "3. 严格输出纯 JSON 对象：\n"
-            '{"findings":[{"claim":"一句话核心反常识观点","evidence_facts":["带数字/校名的具体事实"],"line_start":100,"line_end":180,"audience":"受众"}]}\n\n'
-            f"直播转写片段（L{start_idx+1}-L{end_idx}）：\n{block}"
-        )
-        res_json, meta = chat_json([{"role": "user", "content": prompt}], model="deepseek-flash", max_tokens=8192)
-        total_cost += meta["est_cny"]
-        chunk_items = res_json.get("findings") if isinstance(res_json, dict) else (res_json if isinstance(res_json, list) else [])
-        if isinstance(chunk_items, list):
-            raw_findings.extend(chunk_items)
-        print(f"  chunk L{start_idx+1}-L{end_idx}: {len(chunk_items) if isinstance(chunk_items, list) else 0} findings", flush=True)
-
-    if callable(progress_cb):
-        progress_cb(total_chunks, total_chunks, "AI 正在合并去重并提炼独立原始母料…")
+    settings = load_studio_settings()
+    m_cfg = (settings.get("models") or {}).get("topic_miner") or {}
+    miner_provider = str(m_cfg.get("provider") or "atlascloud")
+    miner_model = str(m_cfg.get("model") or "google/gemini-3.7-flash")
+    fb_provider = str(m_cfg.get("fallback_provider") or "deepseek")
+    fb_model = str(m_cfg.get("fallback_model") or "deepseek-flash")
 
     excl_note = f"\n需避开以下已做过的选题（若无全新增量请跳过）：{exclude_titles}" if exclude_titles else ""
     if num_topics is None or int(num_topics) <= 0:
         count_rule = (
-            "请根据素材里**真实存在的独立干货密度**自适应决定母料数量（不设固定条数，有几条就出几条，建议上限 15 条）：\n"
-            "- 同一个底层话题如果在不同时间点被反复提到，必须**合并成 1 个母料**并把所有对应行号区间合并进 `line_ranges`；\n"
-            "- 没有硬核事实/案例支撑的空泛口水直接丢弃，**严禁为了凑数把单薄观点硬拆成多条**，也不要遗漏有独立爆款潜力的硬核母料。"
+            "请根据整场直播里**真实存在的独立干货密度**自适应决定母料数量（不设固定条数，有几条真实独立母料就拆几条，建议上限 15 条）：\n"
+            "- 跳过开场寒暄、点赞/加群互动、设备调试、重复口播广告和没有事实支撑的泛泛空话；\n"
+            "- 同一个底层话题如果在不同时间点被反复提到或补充案例，必须**合并成 1 个母料**并把所有对应区间合并进 `line_ranges`；\n"
+            "- **严禁为了凑数把单薄观点硬拆成多条**，也不要遗漏有独立爆款潜力的硬核案例/规则母料。"
         )
     else:
         count_rule = (
             f"请合并去重后，按爆款潜力与事实密度从高到低，筛选出最值得拍的 **至多 {int(num_topics)} 个独立原始母料**（宁缺毋滥，素材不足时不硬凑）。"
         )
 
-    synth_prompt = (
-        f"你是顶级保研短视频选题策划。请把以下从直播原片挖出的真实观点素材，提炼成可供后续一创/二创/三创的「原始话题母料池」。\n"
-        f"{count_rule}{excl_note}\n"
-        "每个原始母料必须满足：\n"
-        "1. 主题边界清晰独立，包含真实学校/数据/案例/规则等硬核依据（不硬套三件事模板）；\n"
-        "2. 给出两行竖屏参考标题（主标 ≤11 字，副标 ≤12 字，犀利具体，禁止鸡汤）；\n"
-        "3. 给出 `evidence_summary`（30~60 字概括原话中的真实案例/数字/机制依据）和 `core_points`（2~4 条核心干货要点）；\n"
-        "4. 标明对应直播原话行号区间 `line_ranges`（形如 `[[1235,1331],[2429,2454]]`），方便后续写稿和二创精准回溯原话。\n\n"
-        "严格输出纯 JSON：\n"
-        '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
-        f"真实直播观点素材：\n{json.dumps(raw_findings, ensure_ascii=False)}"
+    numbered_full = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(1, total_lines + 1) if lines[i - 1].strip())
+    use_full_context = (
+        miner_provider == "atlascloud"
+        and total_lines <= 5000
+        and len(numbered_full) <= 180_000
     )
-    synthesized, meta2 = chat_json([{"role": "user", "content": synth_prompt}], model="deepseek-flash", max_tokens=12288)
-    total_cost += meta2["est_cny"]
+
+    synthesized: dict[str, Any] | None = None
+    actual_provider = miner_provider
+    actual_model = miner_model
+    mining_mode = "full_context"
+
+    if use_full_context:
+        if callable(progress_cb):
+            progress_cb(0, 1, f"Gemini 正在全文通读整场直播（共 {total_lines} 行），直接拆解原始母料…")
+        print(f"[mine] Full-context single-pass via {miner_provider}:{miner_model} on {transcript_path.name} ({total_lines} lines, {len(numbered_full)} chars)...", flush=True)
+        full_prompt = (
+            "你是教育/保研垂类顶级短视频内容总监。下面是一场真实主播直播的**完整带行号转写**（从头到尾未截断）。\n"
+            "请你从全局视角通读整场直播，把它拆解成一份高质量、可供后续一创/二创/三创的「原始话题母料池」。\n"
+            f"{count_rule}{excl_note}\n\n"
+            "每个原始母料必须满足：\n"
+            "1. **绝不编造**：所有学校、学院、数字、案例、机制必须 100% 来自下方原话，严禁补充原话没有的事实；\n"
+            "2. **精准边界与合并**：完整覆盖主播讨论该话题的所有起止行号区间 `line_ranges`（形如 `[[120,210],[1840,1890]]`），如果主播把一个完整案例分几段讲，请完整包进来，不要截半截；\n"
+            "3. **犀利参考标题**：给出两行竖屏封面参考标题（主标 ≤11 字，副标 ≤12 字，有反常识冲突与具体落点，禁止鸡汤和空泛套话）；\n"
+            "4. **高密度母料摘要**：给出 `evidence_summary`（35~70 字概括原话中的真实案例/数字/规则依据）和 `core_points`（2~4 条核心干货要点），并按爆款潜力与信息密度从高到低排序。\n\n"
+            "严格输出纯 JSON（不要额外解释）：\n"
+            '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据/规则概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
+            f"完整直播转写（共 {total_lines} 行）：\n{numbered_full}"
+        )
+        try:
+            synthesized, meta_full = chat_json_provider(
+                [{"role": "user", "content": full_prompt}],
+                provider=miner_provider,
+                model=miner_model,
+                max_tokens=12288,
+                timeout=180,
+                fallback_provider=None,
+                fallback_model=None,
+            )
+            total_cost += float(meta_full.get("est_cny") or 0.0)
+            actual_provider = str(meta_full.get("provider") or miner_provider)
+            actual_model = str(meta_full.get("model") or miner_model)
+            mining_mode = "full_context"
+        except Exception as e:
+            print(f"[mine] Full-context Gemini failed ({e}), falling back to overlapped chunked mode via {fb_provider}:{fb_model}", flush=True)
+            synthesized = None
+            miner_provider = fb_provider
+            miner_model = fb_model
+
+    if synthesized is None:
+        # Overlapped chunked mode (for ultra-long >5000-line streams or fallback model)
+        mining_mode = "chunked_overlap"
+        eff_chunk = 3200 if miner_provider == "atlascloud" else chunk_lines
+        overlap = 60
+        step = max(200, eff_chunk - overlap)
+        chunk_ranges: list[tuple[int, int]] = []
+        s_idx = 0
+        while s_idx < total_lines:
+            e_idx = min(total_lines, s_idx + eff_chunk)
+            chunk_ranges.append((s_idx, e_idx))
+            if e_idx >= total_lines:
+                break
+            s_idx += step
+        total_chunks = max(1, len(chunk_ranges))
+        raw_findings: list[Any] = []
+        print(f"[mine] Overlapped chunked scan via {miner_provider}:{miner_model} on {transcript_path.name} ({total_lines} lines in {total_chunks} chunks)...", flush=True)
+        for chunk_idx, (start_idx, end_idx) in enumerate(chunk_ranges, start=1):
+            if callable(progress_cb):
+                progress_cb(chunk_idx - 1, total_chunks, f"AI 正在通读直播（第 {chunk_idx}/{total_chunks} 段）…")
+            block = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(start_idx + 1, end_idx + 1) if lines[i - 1].strip())
+            if len(block) < 100:
+                continue
+            prompt = (
+                "你是教育/保研垂类短视频内容矿工。请从下面这段真实主播直播转写中，提取所有有反常识信息差、具体案例、真实数据或强烈痛点的独立干货观点（通常 1~5 个；若本段纯属闲聊/互动/口水，可返回空数组 []，绝不硬凑）。\n"
+                "严格要求：\n"
+                "1. 严禁编造任何原文没有的院校、数字或案例；\n"
+                "2. 保留原文里的具体数据、学院名、真实案例和准确行号区间；\n"
+                "3. 严格输出纯 JSON 对象：\n"
+                '{"findings":[{"claim":"一句话核心反常识观点","evidence_facts":["带数字/校名的具体事实"],"line_start":100,"line_end":180,"audience":"受众"}]}\n\n'
+                f"直播转写片段（L{start_idx+1}-L{end_idx}）：\n{block}"
+            )
+            res_json, meta = chat_json_provider(
+                [{"role": "user", "content": prompt}],
+                provider=miner_provider,
+                model=miner_model,
+                max_tokens=8192,
+                timeout=150,
+                fallback_provider=fb_provider,
+                fallback_model=fb_model,
+            )
+            total_cost += float(meta.get("est_cny") or 0.0)
+            chunk_items = res_json.get("findings") if isinstance(res_json, dict) else (res_json if isinstance(res_json, list) else [])
+            if isinstance(chunk_items, list):
+                raw_findings.extend(chunk_items)
+            print(f"  chunk L{start_idx+1}-L{end_idx}: {len(chunk_items) if isinstance(chunk_items, list) else 0} findings", flush=True)
+
+        if callable(progress_cb):
+            progress_cb(total_chunks, total_chunks, "AI 正在合并去重并提炼独立原始母料…")
+
+        synth_prompt = (
+            f"你是顶级保研短视频选题策划。请把以下从直播原片挖出的真实观点素材，提炼成可供后续一创/二创/三创的「原始话题母料池」。\n"
+            f"{count_rule}{excl_note}\n"
+            "每个原始母料必须满足：\n"
+            "1. 主题边界清晰独立，包含真实学校/数据/案例/规则等硬核依据（不硬套三件事模板）；\n"
+            "2. 给出两行竖屏参考标题（主标 ≤11 字，副标 ≤12 字，犀利具体，禁止鸡汤）；\n"
+            "3. 给出 `evidence_summary`（35~70 字概括原话中的真实案例/数字/机制依据）和 `core_points`（2~4 条核心干货要点）；\n"
+            "4. 标明对应直播原话行号区间 `line_ranges`（形如 `[[1235,1331],[2429,2454]]`），方便后续写稿和二创精准回溯原话。\n\n"
+            "严格输出纯 JSON：\n"
+            '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
+            f"真实直播观点素材：\n{json.dumps(raw_findings, ensure_ascii=False)}"
+        )
+        synthesized, meta2 = chat_json_provider(
+            [{"role": "user", "content": synth_prompt}],
+            provider=miner_provider,
+            model=miner_model,
+            max_tokens=12288,
+            timeout=150,
+            fallback_provider=fb_provider,
+            fallback_model=fb_model,
+        )
+        total_cost += float(meta2.get("est_cny") or 0.0)
+        actual_provider = str(meta2.get("provider") or miner_provider)
+        actual_model = str(meta2.get("model") or miner_model)
+
+    if not isinstance(synthesized, dict):
+        synthesized = {"topics": synthesized if isinstance(synthesized, list) else []}
 
     # Validate & enrich every mother topic with grounded verbatim excerpt preview
     clean_topics: list[dict[str, Any]] = []
@@ -172,11 +264,19 @@ def mine_topics_from_transcript(
     synthesized["source_transcript"] = str(transcript_path.resolve())
     synthesized["transcript_lines"] = total_lines
     synthesized["est_cost_cny"] = round(total_cost, 4)
+    synthesized["mined_by"] = {
+        "provider": actual_provider,
+        "model": actual_model,
+        "mode": mining_mode,
+    }
 
     (out_dir / "topics.json").write_text(json.dumps(synthesized, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Also emit human-readable Markdown checklist for quick review
-    md_lines = [f"# 自动提炼原始母料表（{transcript_path.name}）\n", f"> 共拆出 {len(clean_topics)} 个独立母料 · 预估 DeepSeek 费用：¥{total_cost:.4f}\n"]
+    md_lines = [
+        f"# 自动提炼原始母料表（{transcript_path.name}）\n",
+        f"> 模型：`{actual_provider}:{actual_model}`（`{mining_mode}`）· 共拆出 {len(clean_topics)} 个独立母料 · 预估费用：¥{total_cost:.4f}\n",
+    ]
     for t in clean_topics:
         md_lines.append(f"## {t['topic_id']}｜{t['title_line1']} / {t['title_line2']}")
         md_lines.append(f"- **开场钩子**：{t.get('hook','')}")
@@ -188,7 +288,7 @@ def mine_topics_from_transcript(
             md_lines.append(f"  {idx}. {cp}")
         md_lines.append("")
     (out_dir / "topics_review.md").write_text("\n".join(md_lines), encoding="utf-8")
-    print(f"[mine DONE] {len(clean_topics)} mother topics saved to {out_dir / 'topics.json'} (est ¥{total_cost:.4f})", flush=True)
+    print(f"[mine DONE] {len(clean_topics)} mother topics saved to {out_dir / 'topics.json'} via {actual_provider}:{actual_model} ({mining_mode}, est ¥{total_cost:.4f})", flush=True)
     return synthesized
 
 
