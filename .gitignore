@@ -27,6 +27,7 @@ dist/
 out/
 runs/
 livestreams/
+assets/
 work/
 rh_chunks/
 *.mp4

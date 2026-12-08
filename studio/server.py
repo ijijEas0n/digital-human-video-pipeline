@@ -40,7 +40,13 @@ from pipeline.v4.common import (
     update_state_atomic,
     utc_now_iso,
 )
-from pipeline.v4.job_orchestrator import StudioJobManager, load_livestream_pool
+from pipeline.v4.job_orchestrator import (
+    VARIANT_ANGLES,
+    StudioJobManager,
+    load_cached_derivative_angles,
+    load_livestream_pool,
+    save_cached_derivative_angles,
+)
 from pipeline.v4.rework_engine import (
     build_consolidated_rework_plan,
     compile_natural_language_rework,
@@ -53,7 +59,11 @@ from pipeline.v4.script_rewrite import (
     save_script_with_rev_guard,
     validate_editable_script,
 )
-from pipeline.v4.step_script_gen import _extract_transcript_excerpt, generate_script_three_stage
+from pipeline.v4.step_script_gen import (
+    _extract_transcript_excerpt,
+    generate_script_three_stage,
+    suggest_derivative_angles,
+)
 from pipeline.v4.studio_config import (
     get_export_dir,
     get_transcript_roots,
@@ -73,7 +83,7 @@ from pipeline.v4.version_store import (
 )
 
 RUNS_ROOT = pathlib.Path(os.environ.get("STUDIO_RUNS_ROOT", str(REPO_ROOT / "runs"))).resolve()
-THUMB_CACHE_DIR = pathlib.Path("/Users/eason/dsh_cache/pipeline/broll/.studio_thumbs")
+THUMB_CACHE_DIR = REPO_ROOT / "assets" / "broll" / ".studio_thumbs"
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
 
 JOB_MANAGER = StudioJobManager(RUNS_ROOT)
@@ -150,7 +160,11 @@ def _discover_run_dirs() -> list[pathlib.Path]:
     if p0_copy.is_dir() and p0_copy not in seen:
         found.append(p0_copy)
         seen.add(p0_copy)
-    found.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    def _dir_birth_ts(d: pathlib.Path) -> float:
+        st = d.stat()
+        return float(getattr(st, "st_birthtime", st.st_ctime))
+
+    found.sort(key=lambda d: (_dir_birth_ts(d), str(d)), reverse=True)
     return found
 
 
@@ -261,6 +275,15 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
     archived_reason = str(state.get("archived_reason") or "").strip() or None
     can_unarchive = bool(is_archived and archived_reason in ("user_archived", "mother_archived"))
 
+    created_at = str(topic.get("created_at") or state.get("created_at") or "").strip() or None
+    if not created_at:
+        try:
+            b_ts = getattr(run_dir.stat(), "st_birthtime", run_dir.stat().st_ctime)
+            from datetime import datetime, timezone
+            created_at = datetime.fromtimestamp(b_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except Exception:
+            created_at = None
+
     return {
         "run_id": run_id,
         "name": run_dir.name,
@@ -292,6 +315,7 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "title_line2": title_l2,
         "overall_status": "running" if active_job else state.get("overall_status", "pending"),
         "cost_total": float((state.get("cost_cny") or {}).get("total", 0.0)),
+        "created_at": created_at,
         "updated_at": state.get("updated_at"),
         "active_job": active_job,
         "error_info": state.get("error_info"),
@@ -511,10 +535,20 @@ def get_job_status(job_id: str) -> dict[str, Any]:
 
 def _collect_mother_usage(tpath: pathlib.Path) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """Scan existing runs for a livestream and group generated titles & opening angles by mother_topic_id."""
+    titles_by_mid, angles_by_mid, _branches, _max_var = _collect_mother_usage_full(tpath)
+    return titles_by_mid, angles_by_mid
+
+
+def _collect_mother_usage_full(
+    tpath: pathlib.Path,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[dict[str, Any]]], dict[str, int]]:
+    """Scan active (non-archived) runs for a livestream and return titles, angle strings, structured branches, and max variant_index."""
     live_name = tpath.parent.name
     tstr = str(tpath.resolve())
     titles_by_mid: dict[str, list[str]] = {}
     angles_by_mid: dict[str, list[str]] = {}
+    branches_by_mid: dict[str, list[dict[str, Any]]] = {}
+    max_var_by_mid: dict[str, int] = {}
     for d in _discover_run_dirs():
         st = read_state_readonly(d) or {}
         if st.get("is_archived") is True:
@@ -544,12 +578,31 @@ def _collect_mother_usage(tpath: pathlib.Path) -> tuple[dict[str, list[str]], di
         first_seg = ""
         segs = script.get("segments") or []
         if segs and isinstance(segs[0], dict):
-            first_seg = str(segs[0].get("text") or "")[:36]
+            first_seg = str(segs[0].get("text") or "")[:48]
+
+        try:
+            v_idx = int(src.get("variant_index") or topic.get("variant_index") or 1)
+        except Exception:
+            v_idx = 1
+        v_angle = str(src.get("variant_angle") or topic.get("variant_angle") or "").strip() or (
+            "主线直击" if v_idx == 1 else ""
+        )
 
         titles_by_mid.setdefault(mid, []).append(full_title)
-        angle_str = f"标题《{full_title}》" + (f"｜开场：{first_seg}" if first_seg else "")
+        angle_str = f"标题《{full_title}》" + (f"｜角度：{v_angle}" if v_angle else "") + (f"｜开场：{first_seg}" if first_seg else "")
         angles_by_mid.setdefault(mid, []).append(angle_str)
-    return titles_by_mid, angles_by_mid
+        branches_by_mid.setdefault(mid, []).append({
+            "run_id": _encode_run_id(d),
+            "variant_index": v_idx,
+            "variant_angle": v_angle,
+            "title": full_title,
+            "opening": first_seg,
+        })
+        max_var_by_mid[mid] = max(max_var_by_mid.get(mid, 0), v_idx)
+
+    for mid, blist in branches_by_mid.items():
+        blist.sort(key=lambda x: (int(x.get("variant_index") or 1), str(x.get("run_id") or "")))
+    return titles_by_mid, angles_by_mid, branches_by_mid, max_var_by_mid
 
 
 def _enrich_pool_with_usage(pool_doc: dict[str, Any], tpath: pathlib.Path) -> dict[str, Any]:
@@ -721,8 +774,15 @@ def analyze_livestream(req: AnalyzeLivestreamReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+class SelectedAngleReq(BaseModel):
+    name: str
+    description: str = ""
+    hook_preview: str = ""
+
+
 class CreateDerivativesReq(BaseModel):
-    count: int = 1
+    count: int | None = None
+    angles: list[SelectedAngleReq] | None = None
     custom_angle: str | None = None
     idempotency_key: str | None = None
 
@@ -802,9 +862,7 @@ def archive_mother_group(req: ArchiveMotherReq) -> dict[str, Any]:
     }
 
 
-@app.post("/api/video/runs/{run_id}/derivatives")
-def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, Any]:
-    """Generate 1..10 derivative scripts (二创 ~ 十创) from an existing run's grounded mother topic."""
+def _resolve_run_mother_context(run_id: str) -> dict[str, Any]:
     run_dir = _resolve_run_dir(run_id)
     state = read_state_readonly(run_dir) or {}
     topic = _read_json(run_dir / "topic.json") or {}
@@ -818,22 +876,10 @@ def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, 
     if not line_ranges:
         raise HTTPException(status_code=400, detail="该稿件缺少直播原话行号区间，拒绝无依据二创")
 
-    mother_id = str(src.get("mother_topic_id") or topic.get("mother_topic_id") or topic.get("topic_id") or run_dir.name).strip()
-    titles_by_mid, existing_angles_by_topic = _collect_mother_usage(tpath)
-    existing_count = len(titles_by_mid.get(mother_id, []))
-    max_total = 10
-    remaining = max(0, max_total - existing_count)
-    if remaining <= 0:
-        raise HTTPException(status_code=409, detail=f"该母题已累计创作 {existing_count} 篇，已达到十创上限")
+    mother_id = str(
+        src.get("mother_topic_id") or topic.get("mother_topic_id") or topic.get("topic_id") or run_dir.name
+    ).strip()
 
-    req_count = max(1, min(max_total, int(req.count)))
-    if req_count > remaining:
-        raise HTTPException(
-            status_code=400,
-            detail=f"该母题当前已有 {existing_count} 篇，最多还可追加 {remaining} 篇（单母题上限 10 创）",
-        )
-
-    # Prefer full mother-topic metadata from cached pool if present, falling back to topic.json
     mother_topic_data: dict[str, Any] | None = None
     pool = load_livestream_pool(tpath)
     if pool and isinstance(pool.get("topics"), list):
@@ -852,10 +898,223 @@ def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, 
             "line_ranges": line_ranges,
         }
 
+    mother_title = (
+        str(src.get("mother_title") or topic.get("mother_title") or "").strip()
+        or str(mother_topic_data.get("topic_name") or "").strip()
+        or f"{mother_topic_data.get('title_line1', '')} {mother_topic_data.get('title_line2', '')}".strip()
+        or run_dir.name
+    )
+    return {
+        "run_dir": run_dir,
+        "transcript_path": tpath,
+        "line_ranges": line_ranges,
+        "mother_id": mother_id,
+        "mother_title": mother_title,
+        "live_name": tpath.parent.name,
+        "mother_topic_data": mother_topic_data,
+    }
+
+
+def _mark_angle_usage(
+    raw_angles: list[dict[str, Any]],
+    existing_branches: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    used_map: dict[str, int] = {}
+    for b in existing_branches:
+        va = str(b.get("variant_angle") or "").strip()
+        if va:
+            used_map[va.lower()] = int(b.get("variant_index") or 1)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for a in raw_angles:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        used_ver = used_map.get(name.lower())
+        out.append({
+            "id": str(a.get("id") or f"ang_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}"),
+            "name": name,
+            "target_audience": str(a.get("target_audience") or "").strip(),
+            "hook_preview": str(a.get("hook_preview") or "").strip(),
+            "description": str(a.get("description") or "").strip(),
+            "source": str(a.get("source") or "ai"),
+            "used": used_ver is not None,
+            "used_by_variant": used_ver,
+        })
+    return out
+
+
+def _fallback_preset_angles(exclude_names: set[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for name, desc in VARIANT_ANGLES:
+        if name.lower() in exclude_names:
+            continue
+        out.append({
+            "id": f"preset_{hashlib.sha256(name.encode('utf-8')).hexdigest()[:8]}",
+            "name": name,
+            "target_audience": "通用备选角度",
+            "hook_preview": desc[:34] + ("…" if len(desc) > 34 else ""),
+            "description": desc,
+            "source": "fallback_preset",
+        })
+    return out
+
+
+@app.get("/api/video/runs/{run_id}/derivative-angles")
+def get_derivative_angles(
+    run_id: str,
+    refresh: bool = Query(default=False),
+    append: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Return grounded, selectable derivative angles tailored to this mother topic's verbatim quotes."""
+    ctx = _resolve_run_mother_context(run_id)
+    tpath: pathlib.Path = ctx["transcript_path"]
+    mother_id: str = ctx["mother_id"]
+    mother_title: str = ctx["mother_title"]
+    mother_topic_data: dict[str, Any] = ctx["mother_topic_data"]
+
+    _, _, branches_by_mid, _ = _collect_mother_usage_full(tpath)
+    existing_branches = branches_by_mid.get(mother_id, [])
+
+    cached_doc = load_cached_derivative_angles(tpath, mother_id)
+    cached_angles: list[dict[str, Any]] = list((cached_doc or {}).get("angles") or [])
+    marked_cached = _mark_angle_usage(cached_angles, existing_branches)
+    unused_cached = [a for a in marked_cached if not a["used"]]
+
+    need_generate = refresh or append or len(unused_cached) == 0
+    warning: str | None = None
+    used_cache = not need_generate
+    source_tag = str((cached_doc or {}).get("source") or "ai")
+
+    if need_generate:
+        valid_pairs = [
+            (int(p[0]), int(p[1]))
+            for p in ctx["line_ranges"]
+            if isinstance(p, (list, tuple)) and len(p) == 2
+        ]
+        evidence = _extract_transcript_excerpt(tpath, valid_pairs) if valid_pairs else ""
+        exclude_names = [a["name"] for a in marked_cached] if (append or refresh) else []
+        for b in existing_branches:
+            if b.get("variant_angle"):
+                exclude_names.append(str(b["variant_angle"]))
+
+        new_angles: list[dict[str, Any]] = []
+        if len(evidence.strip()) >= 20:
+            try:
+                res = suggest_derivative_angles(
+                    topic_title=mother_title,
+                    core_points=list(mother_topic_data.get("core_points") or []),
+                    audience=str(mother_topic_data.get("audience") or ""),
+                    evidence_quotes=evidence,
+                    existing_branches=existing_branches,
+                    exclude_angle_names=exclude_names,
+                    target_count=5 if append else 6,
+                )
+                new_angles = list(res.get("angles") or [])
+                source_tag = "ai"
+            except Exception as e:
+                warning = f"智能提炼角度暂时不可用，已提供通用备选角度（{e}）"
+                new_angles = []
+        else:
+            warning = "直播原话区间较短，已提供通用备选角度"
+
+        if not new_angles:
+            excl_set = {x.lower() for x in exclude_names}
+            new_angles = _fallback_preset_angles(excl_set)[:6]
+            source_tag = "fallback_preset"
+
+        if append and cached_angles:
+            merged_raw = cached_angles + new_angles
+        elif refresh:
+            # Keep already-used entries for reference and replace unused ones with freshly mined angles
+            used_raw = [a for a in marked_cached if a["used"]]
+            merged_raw = used_raw + new_angles
+        else:
+            merged_raw = new_angles
+
+        save_cached_derivative_angles(
+            tpath,
+            mother_id,
+            {
+                "mother_topic_id": mother_id,
+                "mother_title": mother_title,
+                "transcript_path": str(tpath),
+                "updated_at": utc_now_iso(),
+                "source": source_tag,
+                "angles": merged_raw,
+            },
+        )
+        marked_final = _mark_angle_usage(merged_raw, existing_branches)
+    else:
+        marked_final = marked_cached
+
+    available_angles = [a for a in marked_final if not a["used"]]
+    return {
+        "ok": True,
+        "mother_topic_id": mother_id,
+        "mother_title": mother_title,
+        "live_name": ctx["live_name"],
+        "existing_branches": existing_branches,
+        "angles": marked_final,
+        "available_count": len(available_angles),
+        "cached": used_cache,
+        "source": source_tag,
+        "warning": warning,
+    }
+
+
+@app.post("/api/video/runs/{run_id}/derivatives")
+def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, Any]:
+    """Generate derivative scripts from user-selected angles (or legacy count) grounded in the same mother topic."""
+    ctx = _resolve_run_mother_context(run_id)
+    tpath: pathlib.Path = ctx["transcript_path"]
+    mother_id: str = ctx["mother_id"]
+    mother_topic_data: dict[str, Any] = ctx["mother_topic_data"]
+
+    titles_by_mid, existing_angles_by_topic, _, max_var_by_mid = _collect_mother_usage_full(tpath)
+    existing_count = len(titles_by_mid.get(mother_id, []))
     custom_angle = (req.custom_angle or "").strip()
+
+    selected_angles_payload: list[dict[str, str]] = []
+    if req.angles is not None:
+        seen_names: set[str] = set()
+        for a in req.angles:
+            nm = (a.name or "").strip()
+            if not nm or nm.lower() in seen_names:
+                continue
+            seen_names.add(nm.lower())
+            selected_angles_payload.append({
+                "name": nm,
+                "description": (a.description or "").strip(),
+                "hook_preview": (a.hook_preview or "").strip(),
+            })
+        if not selected_angles_payload:
+            raise HTTPException(status_code=400, detail="请至少选择 1 个切入角度再生成文案")
+        if len(selected_angles_payload) > 12:
+            raise HTTPException(status_code=400, detail="单次最多同时勾选 12 个角度生成")
+        req_count = len(selected_angles_payload)
+        sig_angles = "|".join(x["name"] for x in selected_angles_payload)
+    else:
+        raw_cnt = int(req.count or 1)
+        if raw_cnt < 1 or raw_cnt > 12:
+            raise HTTPException(status_code=400, detail="单次生成篇数需在 1 – 12 篇之间")
+        req_count = raw_cnt
+        sig_angles = f"count:{req_count}"
+
     idem = req.idempotency_key or hashlib.sha256(
-        f"deriv:{run_id}:{mother_id}:{req_count}:{existing_count}:{custom_angle}".encode()
+        f"deriv:{run_id}:{mother_id}:{sig_angles}:{existing_count}:{custom_angle}".encode()
     ).hexdigest()[:16]
+
+    item_spec: dict[str, Any] = {
+        "topic": mother_topic_data,
+        "count": req_count,
+        "custom_angle": custom_angle,
+    }
+    if selected_angles_payload:
+        item_spec["selected_angles"] = selected_angles_payload
 
     try:
         job = JOB_MANAGER.submit_livestream_batch(
@@ -863,20 +1122,16 @@ def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, 
             num_topics=req_count,
             exclude_titles=[],
             idempotency_key=idem,
-            selected_items=[
-                {
-                    "topic": mother_topic_data,
-                    "count": req_count,
-                    "custom_angle": custom_angle,
-                }
-            ],
+            selected_items=[item_spec],
             existing_angles_by_topic=existing_angles_by_topic,
+            existing_max_variant_by_topic=max_var_by_mid,
         )
         return {
             "ok": True,
             "mother_topic_id": mother_id,
             "existing_count": existing_count,
             "creating_count": req_count,
+            "selected_angles": [x["name"] for x in selected_angles_payload],
             "job": job,
         }
     except ValueError as e:

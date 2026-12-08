@@ -3,12 +3,12 @@
   "display_name": "保研学姐（工科北航）",
   "voice_preset": "configs/voice_preset.json",
   "paths": {
-    "broll_dir": "/Users/eason/dsh_cache/pipeline/broll",
-    "broll_index": "/Users/eason/dsh_cache/pipeline/broll/index.json",
-    "broll_usage": "/Users/eason/dsh_cache/pipeline/broll/broll_usage.json",
+    "broll_dir": "/Users/eason/Documents/数字人口播探索/assets/broll",
+    "broll_index": "/Users/eason/Documents/数字人口播探索/assets/broll/index.json",
+    "broll_usage": "/Users/eason/Documents/数字人口播探索/assets/broll/broll_usage.json",
     "avatar_base_dir": "/Users/eason/Desktop/数字人底片_去字",
     "bgm_pool": [
-      "/Users/eason/dsh_cache/pipeline/render/bgm_soft.wav"
+      "/Users/eason/Documents/数字人口播探索/assets/render/bgm_soft.wav"
     ],
     "cta_avatar": "/Users/eason/Desktop/头像.jpg",
     "render_py": "pipeline/render/render.py",

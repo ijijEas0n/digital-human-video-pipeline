@@ -1,5 +1,7 @@
-import { ArrowRight, Check, Clapperboard, LayoutList, Loader2, Sparkles } from 'lucide-react'
+import { useState } from 'react'
+import { AlertCircle, ArrowRight, Check, Clapperboard, LayoutList, Loader2, RotateCcw, Sparkles } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
+import { api } from '../api'
 import type { RunSummary } from '../types'
 
 interface Props {
@@ -30,11 +32,14 @@ function resolveStepIndex(run?: RunSummary): { activeIdx: number; isDone: boolea
     return { activeIdx: 5, isDone: true, isFailed: false, label: '成片已制作完成并通过全片校验' }
   }
   if (run.review_status === 'failed') {
+    const errStage = run.error_info?.stage || ''
+    const failedIdx =
+      errStage === 'render' ? 4 : errStage === 'lipsync' ? 3 : errStage === 'broll' ? 2 : 1
     return {
-      activeIdx: 1,
+      activeIdx: failedIdx,
       isDone: false,
       isFailed: true,
-      label: run.error_info?.message_zh || '制作出现异常，可返回列表点击重试',
+      label: run.error_info?.message_zh || '制作出现异常，可点击下方重试继续',
     }
   }
   const stage = run.active_job?.stage || 'audio'
@@ -60,6 +65,20 @@ export function ProductionLaunchStage({
 }: Props) {
   const prefersReduced = useReducedMotion()
   const { activeIdx, isDone, isFailed, label } = resolveStepIndex(liveRun)
+  const [retrying, setRetrying] = useState(false)
+  const [retryErr, setRetryErr] = useState<string | null>(null)
+
+  const handleRetry = async () => {
+    setRetrying(true)
+    setRetryErr(null)
+    try {
+      await api.retryRun(runId)
+    } catch (e) {
+      setRetryErr(e instanceof Error ? e.message : '重试启动失败')
+    } finally {
+      setRetrying(false)
+    }
+  }
 
   return (
     <motion.div
@@ -107,14 +126,18 @@ export function ProductionLaunchStage({
                 : 'bg-[#161618] text-white'
           }`}
         >
-          <svg viewBox="0 0 40 40" className="size-10 fill-none stroke-current" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round">
-            <motion.path
-              d="M10.5 20.5 L17.2 27.2 L30 13.5"
-              initial={prefersReduced ? false : { pathLength: 0, opacity: 0 }}
-              animate={{ pathLength: 1, opacity: 1 }}
-              transition={{ duration: 0.55, delay: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            />
-          </svg>
+          {isFailed ? (
+            <AlertCircle className="size-10 stroke-[2.2]" />
+          ) : (
+            <svg viewBox="0 0 40 40" className="size-10 fill-none stroke-current" strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round">
+              <motion.path
+                d="M10.5 20.5 L17.2 27.2 L30 13.5"
+                initial={prefersReduced ? false : { pathLength: 0, opacity: 0 }}
+                animate={{ pathLength: 1, opacity: 1 }}
+                transition={{ duration: 0.55, delay: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              />
+            </svg>
+          )}
           {!isDone && !isFailed && (
             <span className="absolute -right-1.5 -bottom-1.5 flex size-7 items-center justify-center rounded-full border-2 border-white bg-[#161618] text-white shadow-sm">
               <Sparkles className="size-3.5" />
@@ -227,6 +250,16 @@ export function ProductionLaunchStage({
               查看刚生成的成片
               <ArrowRight className="size-4" />
             </button>
+          ) : isFailed ? (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={handleRetry}
+              className="flex h-11 cursor-pointer items-center gap-2 rounded-full bg-[#161618] px-6 text-[14px] font-medium text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
+            >
+              {retrying ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
+              {retrying ? '正在从断点重启…' : '从断点重试'}
+            </button>
           ) : nextRunId ? (
             <button
               type="button"
@@ -247,7 +280,7 @@ export function ProductionLaunchStage({
             type="button"
             onClick={onBackOverview}
             className={`flex h-11 cursor-pointer items-center gap-2 rounded-full px-5 text-[13.5px] font-medium transition active:scale-[0.98] ${
-              !isDone && !nextRunId
+              !isDone && !isFailed && !nextRunId
                 ? 'bg-[#161618] text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] hover:bg-[#2c2c30]'
                 : 'border border-black/[0.12] bg-white text-[#161618] hover:bg-[#f2f2f4]'
             }`}
@@ -256,6 +289,7 @@ export function ProductionLaunchStage({
             返回总览看全部进度
           </button>
         </motion.div>
+        {retryErr && <p className="mt-3 text-[12px] text-red-600">{retryErr}</p>}
       </motion.div>
     </motion.div>
   )

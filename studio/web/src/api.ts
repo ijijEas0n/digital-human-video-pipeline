@@ -6,6 +6,7 @@ import type {
   BatchJob,
   BrollCategory,
   BrollItem,
+  DerivativeAnglesResponse,
   DisclaimerSettings,
   LivestreamPool,
   LocateResult,
@@ -14,6 +15,7 @@ import type {
   RunDetail,
   RunSummary,
   ScriptDoc,
+  SelectedDerivativeAngle,
   SelectedMotherItem,
   StudioConfigOverview,
   SubtitleStyle,
@@ -239,17 +241,34 @@ export const api = {
       ),
     }),
 
-  createDerivatives: (runId: string, count: number, customAngle?: string) =>
+  getDerivativeAngles: (runId: string, opts?: { refresh?: boolean; append?: boolean }) => {
+    const qs = new URLSearchParams()
+    if (opts?.refresh) qs.set('refresh', 'true')
+    if (opts?.append) qs.set('append', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<DerivativeAnglesResponse>(
+      `/api/video/runs/${encodeURIComponent(runId)}/derivative-angles${suffix}`
+    )
+  },
+
+  createDerivatives: (
+    runId: string,
+    payload: { angles: SelectedDerivativeAngle[]; customAngle?: string }
+  ) =>
     req<{
       ok: boolean
       mother_topic_id: string
       existing_count: number
       creating_count: number
+      selected_angles: string[]
       job: BatchJob
     }>(`/api/video/runs/${encodeURIComponent(runId)}/derivatives`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ count, custom_angle: customAngle || null }),
+      body: JSON.stringify({
+        angles: payload.angles,
+        custom_angle: payload.customAngle || null,
+      }),
     }),
 
   archiveRun: (runId: string) =>

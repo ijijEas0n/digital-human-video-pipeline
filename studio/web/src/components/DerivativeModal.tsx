@@ -1,22 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
-import { CopyPlus, Loader2, Minus, Plus, Sparkles, X } from 'lucide-react'
+import { Check, CopyPlus, Loader2, Plus, RefreshCw, Sparkles, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
-
-const ANGLE_NAMES = [
-  '主线直击',
-  '痛点避坑',
-  '实操破局',
-  '双非逆袭',
-  '导师视角',
-  '低年级布局',
-  '大三急救',
-  '对比算账',
-  '案例复盘',
-  '破除误区',
-]
-
-const MAX_TOTAL_DERIVATIVES = 10
+import type { DerivativeAngleOption, ExistingBranchBrief } from '../types'
 
 interface Props {
   open: boolean
@@ -37,53 +23,147 @@ export function DerivativeModal({
   onClose,
   onSubmitted,
 }: Props) {
-  const safeExisting = Math.max(1, existingCount || 1)
-  const maxAddable = Math.max(0, MAX_TOTAL_DERIVATIVES - safeExisting)
-  const [count, setCount] = useState(1)
-  const [customAngle, setCustomAngle] = useState('')
+  const [loadingAngles, setLoadingAngles] = useState(false)
+  const [miningMore, setMiningMore] = useState(false)
+  const [angles, setAngles] = useState<DerivativeAngleOption[]>([])
+  const [customAngles, setCustomAngles] = useState<DerivativeAngleOption[]>([])
+  const [existingBranches, setExistingBranches] = useState<ExistingBranchBrief[]>([])
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
+  const [customInput, setCustomInput] = useState('')
+  const [warning, setWarning] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
-    setCount(maxAddable >= 1 ? 1 : 0)
-    setCustomAngle('')
+    if (!open || !runId) return
+    let cancelled = false
+    setLoadingAngles(true)
     setError(null)
-  }, [open, runId, maxAddable])
+    setWarning(null)
+    setAngles([])
+    setCustomAngles([])
+    setExistingBranches([])
+    setSelectedIds({})
+    setCustomInput('')
 
-  const upcomingAngles = useMemo(() => {
-    const out: { idx: number; name: string }[] = []
-    for (let i = 0; i < count; i++) {
-      const globalIdx = safeExisting + i // 0-based index into ANGLE_NAMES
-      out.push({
-        idx: globalIdx + 1,
-        name: ANGLE_NAMES[globalIdx % ANGLE_NAMES.length],
+    api
+      .getDerivativeAngles(runId)
+      .then((res) => {
+        if (cancelled) return
+        setAngles(res.angles || [])
+        setExistingBranches(res.existing_branches || [])
+        setWarning(res.warning || null)
+        // Auto-select the first available angle so single-click generation is effortless
+        const firstAvail = (res.angles || []).find((a) => !a.used)
+        if (firstAvail) {
+          setSelectedIds({ [firstAvail.id]: true })
+        }
       })
-    }
-    return out
-  }, [count, safeExisting])
+      .catch((e) => {
+        if (cancelled) return
+        setError(e instanceof Error ? e.message : '加载可选差异化角度失败')
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingAngles(false)
+      })
 
-  const quickPresets = useMemo(() => {
-    const base = [1, 2, 3, 5]
-    const list: { value: number; label: string }[] = []
-    for (const v of base) {
-      if (v <= maxAddable) {
-        list.push({ value: v, label: v === 1 ? '二创 (+1)' : `+${v} 篇` })
-      }
+    return () => {
+      cancelled = true
     }
-    if (maxAddable > 1 && !list.some((x) => x.value === maxAddable)) {
-      list.push({ value: maxAddable, label: `补满十创 (+${maxAddable})` })
+  }, [open, runId])
+
+  const allDisplayAngles = useMemo(() => {
+    const unusedFromServer = angles.filter((a) => !a.used)
+    const usedFromServer = angles.filter((a) => a.used)
+    return {
+      available: [...customAngles, ...unusedFromServer],
+      used: usedFromServer,
     }
-    return list
-  }, [maxAddable])
+  }, [angles, customAngles])
+
+  const selectedAngles = useMemo(
+    () => allDisplayAngles.available.filter((a) => selectedIds[a.id]),
+    [allDisplayAngles.available, selectedIds]
+  )
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  const handleToggleAll = () => {
+    const avail = allDisplayAngles.available
+    if (avail.length === 0) return
+    const allSelected = avail.every((a) => selectedIds[a.id])
+    if (allSelected) {
+      setSelectedIds({})
+    } else {
+      const next: Record<string, boolean> = {}
+      for (const a of avail) next[a.id] = true
+      setSelectedIds(next)
+    }
+  }
+
+  const handleMineMore = async () => {
+    if (!runId || miningMore || loadingAngles) return
+    setMiningMore(true)
+    setError(null)
+    try {
+      const res = await api.getDerivativeAngles(runId, { append: true })
+      setAngles(res.angles || [])
+      setExistingBranches(res.existing_branches || [])
+      setWarning(res.warning || null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '继续挖掘角度失败')
+    } finally {
+      setMiningMore(false)
+    }
+  }
+
+  const handleAddCustomAngle = () => {
+    const raw = customInput.trim()
+    if (!raw) return
+    const name = raw.length > 16 ? raw.slice(0, 16) : raw
+    const desc =
+      raw.length > 16
+        ? `严格围绕用户指定角度「${raw}」展开，锚定直播原话里的具体事实，更换全新标题与开场钩子。`
+        : `围绕「${raw}」这一指定角度切入并重组直播原话事实，更换全新标题与开场钩子，严禁与已有分档撞稿。`
+    const id = `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+    const newItem: DerivativeAngleOption = {
+      id,
+      name,
+      target_audience: '自定义角度',
+      hook_preview: raw.length > 16 ? raw : `围绕「${raw}」重新切入本篇直播原话`,
+      description: desc,
+      source: 'custom',
+      used: false,
+    }
+    setCustomAngles((prev) => [newItem, ...prev])
+    setSelectedIds((prev) => ({ ...prev, [id]: true }))
+    setCustomInput('')
+  }
+
+  const handleRemoveCustom = (id: string) => {
+    setCustomAngles((prev) => prev.filter((a) => a.id !== id))
+    setSelectedIds((prev) => {
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
 
   const handleSubmit = async () => {
-    if (count < 1 || count > maxAddable) return
+    if (selectedAngles.length === 0 || submitting) return
     setSubmitting(true)
     setError(null)
     try {
-      await api.createDerivatives(runId, count, customAngle.trim() || undefined)
-      onSubmitted(count)
+      await api.createDerivatives(runId, {
+        angles: selectedAngles.map((a) => ({
+          name: a.name,
+          description: a.description,
+          hook_preview: a.hook_preview,
+        })),
+      })
+      onSubmitted(selectedAngles.length)
       onClose()
     } catch (e) {
       setError(e instanceof Error ? e.message : '提交衍生创作失败')
@@ -91,6 +171,10 @@ export function DerivativeModal({
       setSubmitting(false)
     }
   }
+
+  const totalBranchCount = Math.max(existingCount || 1, existingBranches.length)
+  const availCount = allDisplayAngles.available.length
+  const allAvailSelected = availCount > 0 && selectedAngles.length === availCount
 
   return (
     <AnimatePresence>
@@ -108,12 +192,13 @@ export function DerivativeModal({
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.16 }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[490px] rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)]"
+            className="flex max-h-[88vh] w-full max-w-[580px] flex-col rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)]"
           >
-            <div className="flex items-center justify-between">
+            {/* Header */}
+            <div className="flex shrink-0 items-center justify-between">
               <div className="flex items-center gap-2">
                 <CopyPlus className="size-4 text-[#161618]" />
-                <h2 className="text-[16px] font-semibold text-[#141416]">基于该母题二创 / 多创</h2>
+                <h2 className="text-[16px] font-semibold text-[#141416]">选择衍生切入角度</h2>
               </div>
               <button
                 type="button"
@@ -124,149 +209,253 @@ export function DerivativeModal({
               </button>
             </div>
 
-            {/* Mother Topic Summary */}
-            <div className="mt-4 rounded-2xl border border-black/[0.06] bg-[#f8f8f9] px-4 py-3">
+            {/* Mother Topic Summary + Existing Written Branches */}
+            <div className="mt-4 shrink-0 rounded-2xl border border-black/[0.06] bg-[#f8f8f9] px-4 py-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-[13.5px] font-semibold text-[#141416]">{title}</span>
                 <span className="shrink-0 rounded-full bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#52525b] shadow-2xs">
-                  已有 {safeExisting} / {MAX_TOTAL_DERIVATIVES} 创
+                  已有 {totalBranchCount} 个分档
                 </span>
               </div>
               <p className="mt-1 text-[11.5px] text-[#71717a]">
-                来源：{liveName} · 锚定同一份直播原话，自动切换视角与开头钩子，绝不撞稿
+                来源：{liveName} · 基于同一份直播原话提炼可选角度，勾几个就生成几篇
               </p>
+
+              {existingBranches.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-black/[0.05] pt-2">
+                  <span className="text-[11px] text-[#8a8a92]">已有版本：</span>
+                  {existingBranches.map((b) => (
+                    <span
+                      key={b.run_id}
+                      title={b.title}
+                      className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-0.5 text-[11px] text-[#52525b] ring-1 ring-black/[0.06]"
+                    >
+                      <span className="font-mono text-[10px] font-semibold text-[#71717a]">v{b.variant_index}</span>
+                      <span>{b.variant_angle || '主线'}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
-            {maxAddable <= 0 ? (
-              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12.5px] text-amber-900">
-                该母题已累计创作 {safeExisting} 篇，已达到单母题十创上限。
-              </div>
-            ) : (
-              <div className="mt-5 space-y-4">
-                {/* Quick Pick + Numeric Stepper (up to 10 total) */}
-                <div>
-                  <div className="flex items-center justify-between">
-                    <label className="text-[12.5px] font-medium text-[#3f3f46]">本次新增创作篇数</label>
-                    <span className="text-[11.5px] text-[#71717a]">
-                      最高支持十创（当前最多可再加 {maxAddable} 篇）
-                    </span>
-                  </div>
-
-                  {/* Quick Pills */}
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {quickPresets.map((p) => {
-                      const active = count === p.value
-                      return (
-                        <button
-                          key={p.value}
-                          type="button"
-                          onClick={() => setCount(p.value)}
-                          className={`h-8 cursor-pointer rounded-full border px-3 text-[12px] font-medium transition ${
-                            active
-                              ? 'border-[#161618] bg-[#161618] text-white'
-                              : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25 hover:text-[#141416]'
-                          }`}
-                        >
-                          {p.label}
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  {/* Exact Number Stepper */}
-                  <div className="mt-3 flex items-center justify-between rounded-xl border border-black/[0.08] bg-[#fafafa] px-3.5 py-2.5">
-                    <span className="text-[12.5px] text-[#52525b]">自定义篇数（1 – {maxAddable} 篇）</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={count <= 1}
-                        onClick={() => setCount((c) => Math.max(1, c - 1))}
-                        aria-label="减少篇数"
-                        className="flex size-7 cursor-pointer items-center justify-center rounded-lg border border-black/[0.1] bg-white text-[#141416] hover:bg-[#f2f2f4] disabled:opacity-35"
-                      >
-                        <Minus className="size-3.5" />
-                      </button>
-                      <input
-                        type="number"
-                        min={1}
-                        max={maxAddable}
-                        value={count}
-                        onChange={(e) => {
-                          const v = parseInt(e.target.value, 10)
-                          if (Number.isNaN(v)) return
-                          setCount(Math.max(1, Math.min(maxAddable, v)))
-                        }}
-                        className="h-7 w-12 rounded-lg border border-black/[0.1] bg-white text-center font-mono text-[13px] font-semibold text-[#141416] outline-none focus:border-[#161618]"
-                      />
-                      <button
-                        type="button"
-                        disabled={count >= maxAddable}
-                        onClick={() => setCount((c) => Math.min(maxAddable, c + 1))}
-                        aria-label="增加篇数"
-                        className="flex size-7 cursor-pointer items-center justify-center rounded-lg border border-black/[0.1] bg-white text-[#141416] hover:bg-[#f2f2f4] disabled:opacity-35"
-                      >
-                        <Plus className="size-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Planned Angle Rotation Preview */}
-                <div>
-                  <div className="text-[11.5px] font-medium text-[#71717a]">
-                    即将生成的差异化切入角度（完成后累计 {safeExisting + count} 创）：
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {upcomingAngles.map((a) => (
-                      <span
-                        key={a.idx}
-                        className="inline-flex items-center gap-1 rounded-full bg-[#f2f2f4] px-2.5 py-1 text-[11px] font-medium text-[#3f3f46]"
-                      >
-                        <span className="font-mono text-[#71717a]">#{a.idx}</span>
-                        {a.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Optional Custom Angle */}
-                <div>
-                  <label className="mb-1 block text-[12px] font-medium text-[#52525b]">
-                    补充侧重方向（选填）
-                  </label>
-                  <input
-                    value={customAngle}
-                    onChange={(e) => setCustomAngle(e.target.value)}
-                    placeholder="如：更侧重双非机械同学痛点 / 开头更犀利一点（留空自动轮转角度）"
-                    className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[12.5px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
-                  />
-                </div>
-
-                {error && (
-                  <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
-                    {error}
-                  </div>
+            {/* Section Toolbar */}
+            <div className="mt-4 flex shrink-0 items-center justify-between gap-2">
+              <div className="text-[12.5px] font-medium text-[#3f3f46]">
+                还能选择的角度
+                {!loadingAngles && (
+                  <span className="ml-1.5 font-mono text-[11.5px] font-normal text-[#71717a]">
+                    ({availCount} 个)
+                  </span>
                 )}
               </div>
-            )}
+              <div className="flex items-center gap-2">
+                {!loadingAngles && availCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleToggleAll}
+                    className="cursor-pointer rounded-full px-2.5 py-1 text-[11.5px] font-medium text-[#52525b] hover:bg-[#f2f2f4] hover:text-[#141416]"
+                  >
+                    {allAvailSelected ? '清空已选' : '全选'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={loadingAngles || miningMore}
+                  onClick={handleMineMore}
+                  className="flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 py-1 text-[11.5px] font-medium text-[#161618] transition hover:border-black/25 hover:bg-[#f4f4f6] disabled:opacity-45"
+                >
+                  <RefreshCw className={`size-3 ${miningMore ? 'animate-spin' : ''}`} />
+                  {miningMore ? '正在挖掘…' : '再挖一批角度'}
+                </button>
+              </div>
+            </div>
 
-            <div className="mt-6 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={submitting || maxAddable <= 0 || count < 1}
-                onClick={handleSubmit}
-                className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
-              >
-                {submitting ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
-                {count === 1 ? '立即生成二创文案' : `批量生成 ${count} 篇衍生文案`}
-              </button>
+            {/* Scrollable Angles List */}
+            <div className="mt-2.5 min-h-[160px] flex-1 space-y-2 overflow-y-auto pr-1">
+              {loadingAngles ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-black/[0.1] bg-[#fafafa] px-4 py-10 text-center">
+                  <Loader2 className="size-5 animate-spin text-[#161618]" />
+                  <div className="mt-2.5 text-[13px] font-medium text-[#141416]">
+                    正在结合本篇直播原话提炼可选角度…
+                  </div>
+                  <p className="mt-1 text-[11.5px] text-[#71717a]">
+                    自动避开已有分档的标题与开头，提炼后会存盘缓存，下次打开秒出
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {warning && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800">
+                      {warning}
+                    </div>
+                  )}
+
+                  {allDisplayAngles.available.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-black/[0.1] bg-[#fafafa] px-4 py-8 text-center text-[12.5px] text-[#71717a]">
+                      当前备选角度都已写过，点击右上角「再挖一批角度」或在下方自己加一个角度。
+                    </div>
+                  ) : (
+                    allDisplayAngles.available.map((ang) => {
+                      const checked = Boolean(selectedIds[ang.id])
+                      return (
+                        <div
+                          key={ang.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => toggleSelect(ang.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              toggleSelect(ang.id)
+                            }
+                          }}
+                          className={`group flex cursor-pointer items-start gap-3 rounded-2xl border px-3.5 py-3 transition ${
+                            checked
+                              ? 'border-[#161618] bg-[#fafafa] ring-1 ring-[#161618]/10'
+                              : 'border-black/[0.08] bg-white hover:border-black/20 hover:bg-[#fcfcfd]'
+                          }`}
+                        >
+                          <div
+                            className={`mt-0.5 flex size-[18px] shrink-0 items-center justify-center rounded-[6px] border transition ${
+                              checked
+                                ? 'border-[#161618] bg-[#161618] text-white'
+                                : 'border-black/20 bg-white group-hover:border-black/40'
+                            }`}
+                          >
+                            {checked && <Check className="size-3 stroke-[2.8]" />}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[13.5px] font-semibold text-[#141416]">{ang.name}</span>
+                              {ang.target_audience && (
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                                    ang.source === 'custom'
+                                      ? 'bg-violet-50 text-violet-700'
+                                      : 'bg-[#f2f2f4] text-[#52525b]'
+                                  }`}
+                                >
+                                  {ang.target_audience}
+                                </span>
+                              )}
+                            </div>
+                            {ang.hook_preview && (
+                              <p className="mt-1 text-[12px] leading-relaxed text-[#52525b]">
+                                {ang.hook_preview}
+                              </p>
+                            )}
+                          </div>
+
+                          {ang.source === 'custom' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                handleRemoveCustom(ang.id)
+                              }}
+                              aria-label="移除自定义角度"
+                              className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-[#a1a1aa] hover:bg-black/[0.06] hover:text-[#141416]"
+                            >
+                              <X className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+
+                  {allDisplayAngles.used.length > 0 && (
+                    <div className="pt-2">
+                      <div className="mb-1.5 text-[11px] font-medium text-[#9c9ca5]">已生成过的角度</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {allDisplayAngles.used.map((ang) => (
+                          <span
+                            key={ang.id}
+                            className="inline-flex items-center gap-1 rounded-full border border-black/[0.06] bg-[#f8f8f9] px-2.5 py-1 text-[11px] text-[#8a8a92]"
+                          >
+                            <Check className="size-3 text-emerald-600" />
+                            <span>{ang.name}</span>
+                            {ang.used_by_variant && (
+                              <span className="font-mono text-[10px] text-[#a1a1aa]">v{ang.used_by_variant}</span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Quick Add Custom Angle */}
+            <div className="mt-3.5 shrink-0 border-t border-black/[0.06] pt-3.5">
+              <div className="flex items-center gap-2">
+                <input
+                  value={customInput}
+                  onChange={(e) => setCustomInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      handleAddCustomAngle()
+                    }
+                  }}
+                  placeholder="没有想要的？自己输入一个切入角度，回车直接加入勾选…"
+                  className="h-9 flex-1 rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[12.5px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={!customInput.trim()}
+                  onClick={handleAddCustomAngle}
+                  className="flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-black/[0.1] bg-white px-3 text-[12px] font-medium text-[#161618] hover:border-black/25 hover:bg-[#f4f4f6] disabled:opacity-40"
+                >
+                  <Plus className="size-3.5" />
+                  添加角度
+                </button>
+              </div>
+
+              {error && (
+                <div className="mt-2.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
+                  {error}
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="mt-4 flex shrink-0 items-center justify-between gap-3">
+              <div className="text-[12px] text-[#71717a]">
+                {selectedAngles.length > 0 ? (
+                  <>
+                    已选 <span className="font-mono font-semibold text-[#141416]">{selectedAngles.length}</span> 个角度 · 生成{' '}
+                    <span className="font-mono font-semibold text-[#141416]">{selectedAngles.length}</span> 篇衍生文案
+                  </>
+                ) : (
+                  '勾选想要的角度，勾几个生成几篇'
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || loadingAngles || selectedAngles.length === 0}
+                  onClick={handleSubmit}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                >
+                  {submitting ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
+                  {selectedAngles.length === 0
+                    ? '请先勾选角度'
+                    : selectedAngles.length === 1
+                      ? '生成该角度文案'
+                      : `生成选中的 ${selectedAngles.length} 篇文案`}
+                </button>
+              </div>
             </div>
           </motion.div>
         </motion.div>

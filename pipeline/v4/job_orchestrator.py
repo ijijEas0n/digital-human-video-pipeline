@@ -109,6 +109,38 @@ def save_livestream_pool(transcript_path: pathlib.Path, pool_data: dict[str, Any
     return p
 
 
+def get_angles_cache_path(transcript_path: pathlib.Path, mother_topic_id: str) -> pathlib.Path:
+    tpath = transcript_path.resolve()
+    key = f"{tpath}::{mother_topic_id.strip()}"
+    h = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", mother_topic_id.strip()).strip("_")[:20] or "mother"
+    return POOLS_DIR / "_angles" / f"{slug}_{h}.json"
+
+
+def load_cached_derivative_angles(transcript_path: pathlib.Path, mother_topic_id: str) -> dict[str, Any] | None:
+    p = get_angles_cache_path(transcript_path, mother_topic_id)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("angles"), list):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def save_cached_derivative_angles(
+    transcript_path: pathlib.Path,
+    mother_topic_id: str,
+    doc: dict[str, Any],
+) -> pathlib.Path:
+    p = get_angles_cache_path(transcript_path, mother_topic_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(p, doc)
+    return p
+
+
 def _validate_transcript_path(transcript_path: pathlib.Path) -> pathlib.Path:
     tpath = transcript_path.resolve()
     roots = [r.resolve() for r in get_transcript_roots()]
@@ -659,11 +691,12 @@ class StudioJobManager:
         idempotency_key: str,
         selected_items: list[dict[str, Any]] | None = None,
         existing_angles_by_topic: dict[str, list[str]] | None = None,
+        existing_max_variant_by_topic: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """Generate scripts into review queue either from user-picked mother topics (with 1x/2x/3x derivatives) or legacy one-shot mine+write."""
+        """Generate scripts into review queue from user-picked mother topics or chosen derivative angles."""
         tpath = _validate_transcript_path(transcript_path)
 
-        # Normalize user-picked mother topics & derivative counts (1..3 per mother topic)
+        # Normalize user-picked mother topics & explicitly chosen derivative angles (or legacy count fallback)
         expanded_plan: list[dict[str, Any]] | None = None
         if selected_items is not None:
             expanded_plan = []
@@ -671,25 +704,57 @@ class StudioJobManager:
                 if not isinstance(item, dict):
                     continue
                 topic_data = item.get("topic") if isinstance(item.get("topic"), dict) else item
-                cnt = max(1, min(10, int(item.get("count") or 1)))
                 custom_angle = str(item.get("custom_angle") or "").strip()
                 mother_id = str(topic_data.get("topic_id") or f"topic_{idx:02d}").strip()
                 prior_angles = list((existing_angles_by_topic or {}).get(mother_id) or [])
                 prior_count = len(prior_angles)
-                for v_i in range(cnt):
-                    global_var_idx = prior_count + v_i  # 0-based total variant index for this mother topic
-                    angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
-                    full_angle_desc = f"{angle_desc}（额外侧重：{custom_angle}）" if custom_angle else angle_desc
-                    expanded_plan.append({
-                        "topic": topic_data,
-                        "mother_topic_id": mother_id,
-                        "variant_index": global_var_idx + 1,
-                        "is_multi_variant": cnt > 1 or prior_count > 0,
-                        "angle_name": angle_name,
-                        "angle_desc": full_angle_desc,
-                    })
+                prior_max_var = int((existing_max_variant_by_topic or {}).get(mother_id) or prior_count)
+                base_variant = max(prior_count, prior_max_var)
+
+                raw_selected_angles = item.get("selected_angles")
+                if isinstance(raw_selected_angles, list) and len(raw_selected_angles) > 0:
+                    for v_i, ang in enumerate(raw_selected_angles[:12]):
+                        if not isinstance(ang, dict):
+                            continue
+                        angle_name = str(ang.get("name") or "").strip()
+                        if not angle_name:
+                            continue
+                        angle_desc = str(ang.get("description") or "").strip()
+                        hook_preview = str(ang.get("hook_preview") or "").strip()
+                        if not angle_desc:
+                            angle_desc = (
+                                f"严格围绕「{angle_name}」这一差异化切入视角重组直播原话，"
+                                "更换全新标题与前3秒钩子，严禁与已有分档撞稿。"
+                            )
+                        parts = [angle_desc]
+                        if hook_preview:
+                            parts.append(f"参考开场切口：{hook_preview}")
+                        if custom_angle:
+                            parts.append(f"额外侧重：{custom_angle}")
+                        expanded_plan.append({
+                            "topic": topic_data,
+                            "mother_topic_id": mother_id,
+                            "variant_index": base_variant + v_i + 1,
+                            "is_multi_variant": True,
+                            "angle_name": angle_name,
+                            "angle_desc": "；".join(parts),
+                        })
+                else:
+                    cnt = max(1, min(12, int(item.get("count") or 1)))
+                    for v_i in range(cnt):
+                        global_var_idx = base_variant + v_i  # 0-based total variant index for this mother topic
+                        angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
+                        full_angle_desc = f"{angle_desc}（额外侧重：{custom_angle}）" if custom_angle else angle_desc
+                        expanded_plan.append({
+                            "topic": topic_data,
+                            "mother_topic_id": mother_id,
+                            "variant_index": global_var_idx + 1,
+                            "is_multi_variant": cnt > 1 or prior_count > 0,
+                            "angle_name": angle_name,
+                            "angle_desc": full_angle_desc,
+                        })
             if not expanded_plan:
-                raise ValueError("请至少勾选 1 个原始母料再开始写稿")
+                raise ValueError("请至少勾选 1 个切入角度或原始母料再开始写稿")
             effective_total = len(expanded_plan)
         else:
             effective_total = max(1, min(10, int(num_topics)))
@@ -789,7 +854,11 @@ class StudioJobManager:
                         valid_pairs = [(int(p[0]), int(p[1])) for p in line_ranges if isinstance(p, (list, tuple)) and len(p) == 2]
                         evidence = _extract_transcript_excerpt(tpath, valid_pairs) if valid_pairs else ""
 
-                        mother_title = f"{t.get('title_line1', '')} {t.get('title_line2', '')}".strip()
+                        mother_title = (
+                            str(t.get("topic_name") or "").strip()
+                            or str(t.get("mother_title") or "").strip()
+                            or f"{t.get('title_line1', '')} {t.get('title_line2', '')}".strip()
+                        )
                         source_meta = {
                             "transcript_path": str(tpath),
                             "live_name": tpath.parent.name,

@@ -680,20 +680,104 @@ def test_mother_topic_pool_and_multi_derivatives(studio_client, tmp_path: pathli
     assert r_pool2.status_code == 200
     assert r_pool2.json()["pool"]["topics"][0]["generated_count"] == 2
 
-    # Test panel-level POST /api/video/runs/{run_id}/derivatives (up to 10 total cap!)
+    # Test angle-driven derivative workflow: suggest -> cache -> append -> pick explicit angles -> used status & archive release
     first_run_id = j["created_runs"][0]
-    # Exceeding 10 total (already 2 + requesting 9 = 11) must be rejected with 400
-    r_over = client.post(f"/api/video/runs/{first_run_id}/derivatives", json={"count": 9})
-    assert r_over.status_code == 400
+    suggest_calls: list[dict] = []
 
-    # Requesting 3 more (2 + 3 = 5 total) succeeds with distinct angles & custom_angle
+    def _fake_suggest(topic_title, core_points, audience, evidence_quotes, existing_branches=None, exclude_angle_names=None, target_count=6):
+        suggest_calls.append({"exclude": list(exclude_angle_names or []), "existing": len(existing_branches or [])})
+        if len(suggest_calls) == 1:
+            return {
+                "angles": [
+                    {
+                        "id": "ang_lab_trap",
+                        "name": "进组打杂避坑",
+                        "target_audience": "大二想进组同学",
+                        "hook_preview": "别一进课题组就给师兄师姐打下手，挂六作保研根本不认。",
+                        "description": "放大原话里挂六作无效的事实，拆解本科进组怎么谈一作归属。",
+                        "source": "ai",
+                    },
+                    {
+                        "id": "ang_first_author",
+                        "name": "一作论文硬门槛",
+                        "target_audience": "冲刺北航夏令营",
+                        "hook_preview": "北航机械夏令营只认第一作者SCI，论文署名排错全白干。",
+                        "description": "从夏令营初审筛选视角切入，对比一作与挂名论文的真实权重。",
+                        "source": "ai",
+                    },
+                ],
+                "provider": "mock",
+                "model": "mock",
+                "est_cost_cny": 0.0,
+            }
+        return {
+            "angles": [
+                {
+                    "id": "ang_mentor_view",
+                    "name": "导师选人标准",
+                    "target_audience": "准备套磁同学",
+                    "hook_preview": "导师招本科生干活不等于给一作，套磁前必须问清这三句。",
+                    "description": "站在导师课题推进的利益结构讲清楚为什么本科生容易沦为工具人。",
+                    "source": "ai",
+                }
+            ],
+            "provider": "mock",
+            "model": "mock",
+            "est_cost_cny": 0.0,
+        }
+
+    monkeypatch.setattr(srv, "suggest_derivative_angles", _fake_suggest)
+
+    # First fetch mines grounded angles and caches them
+    r_ang1 = client.get(f"/api/video/runs/{first_run_id}/derivative-angles")
+    assert r_ang1.status_code == 200
+    d_ang1 = r_ang1.json()
+    assert d_ang1["cached"] is False
+    assert len(d_ang1["existing_branches"]) == 2
+    assert [a["name"] for a in d_ang1["angles"]] == ["进组打杂避坑", "一作论文硬门槛"]
+    assert len(suggest_calls) == 1
+
+    # Second fetch hits disk cache cleanly without another LLM call
+    r_ang2 = client.get(f"/api/video/runs/{first_run_id}/derivative-angles")
+    assert r_ang2.status_code == 200
+    assert r_ang2.json()["cached"] is True
+    assert len(suggest_calls) == 1
+
+    # Append ("再挖一批角度") excludes already cached angles and appends new ones
+    r_ang_more = client.get(f"/api/video/runs/{first_run_id}/derivative-angles", params={"append": "true"})
+    assert r_ang_more.status_code == 200
+    assert len(suggest_calls) == 2
+    assert "进组打杂避坑" in suggest_calls[1]["exclude"]
+    assert [a["name"] for a in r_ang_more.json()["angles"]] == ["进组打杂避坑", "一作论文硬门槛", "导师选人标准"]
+
+    # Reject empty angle selection
+    assert client.post(f"/api/video/runs/{first_run_id}/derivatives", json={"angles": []}).status_code == 400
+
+    # Pick 2 recommended angles + 1 user custom angle -> generates 3 scripts with exact chosen angles
     r_deriv = client.post(
         f"/api/video/runs/{first_run_id}/derivatives",
-        json={"count": 3, "custom_angle": "侧重双非机械大二学生"},
+        json={
+            "angles": [
+                {
+                    "name": "进组打杂避坑",
+                    "hook_preview": "别一进课题组就给师兄师姐打下手，挂六作保研根本不认。",
+                    "description": "放大原话里挂六作无效的事实，拆解本科进组怎么谈一作归属。",
+                },
+                {
+                    "name": "导师选人标准",
+                    "description": "站在导师课题推进的利益结构讲清楚为什么本科生容易沦为工具人。",
+                },
+                {
+                    "name": "双非机械怎么破局",
+                    "description": "侧重双非机械大二学生如何避开打杂陷阱",
+                },
+            ]
+        },
     )
     assert r_deriv.status_code == 200
     assert r_deriv.json()["existing_count"] == 2
     assert r_deriv.json()["creating_count"] == 3
+    assert r_deriv.json()["selected_angles"] == ["进组打杂避坑", "导师选人标准", "双非机械怎么破局"]
     djid = r_deriv.json()["job"]["job_id"]
     for _ in range(50):
         dj = client.get(f"/api/video/jobs/{djid}").json()
@@ -703,10 +787,31 @@ def test_mother_topic_pool_and_multi_derivatives(studio_client, tmp_path: pathli
     assert dj["status"] == "done"
     assert len(dj["created_runs"]) == 3
     assert len(calls) == 5
-    assert "侧重双非机械大二学生" in (calls[-1]["variation_directive"] or "")
+    assert "进组打杂避坑" in (calls[2]["variation_directive"] or "")
+    assert "导师选人标准" in (calls[3]["variation_directive"] or "")
+    assert "侧重双非机械大二学生" in (calls[4]["variation_directive"] or "")
+
+    # Cached angle list now reflects used=True for the 2 chosen preset angles & leaves "一作论文硬门槛" available!
+    r_ang_after = client.get(f"/api/video/runs/{first_run_id}/derivative-angles")
+    assert r_ang_after.status_code == 200
+    ang_map = {a["name"]: a for a in r_ang_after.json()["angles"]}
+    assert ang_map["进组打杂避坑"]["used"] is True
+    assert ang_map["导师选人标准"]["used"] is True
+    assert ang_map["一作论文硬门槛"]["used"] is False
+    assert r_ang_after.json()["available_count"] == 1
+
     # Pool now reflects 5 total generated scripts for this mother topic
     r_pool3 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
     assert r_pool3.json()["pool"]["topics"][0]["generated_count"] == 5
+
+    # Archiving the "进组打杂避坑" branch immediately frees that angle back to selectable!
+    trap_run_id = dj["created_runs"][0]
+    r_arch_trap = client.post(f"/api/video/runs/{trap_run_id}/archive")
+    assert r_arch_trap.status_code == 200
+    r_ang_freed = client.get(f"/api/video/runs/{first_run_id}/derivative-angles")
+    ang_map_freed = {a["name"]: a for a in r_ang_freed.json()["angles"]}
+    assert ang_map_freed["进组打杂避坑"]["used"] is False
+    assert client.post(f"/api/video/runs/{trap_run_id}/unarchive").status_code == 200
 
     # Test single branch archive + unarchive + whole-mother archive
     r_arch1 = client.post(f"/api/video/runs/{first_run_id}/archive")

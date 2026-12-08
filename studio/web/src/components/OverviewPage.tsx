@@ -365,10 +365,37 @@ export function OverviewPage({
       }
     }
     const groups = Array.from(map.values())
+    const extractBatchStamp = (batch: string): string => {
+      const m = batch.match(/(\d{4}_\d{4})(?:_|$)/)
+      return m ? m[1] : ''
+    }
     for (const g of groups) {
       g.items.sort((a, b) => (a.variant_index || 1) - (b.variant_index || 1) || a.run_id.localeCompare(b.run_id))
       g.totalInMother = Math.max(g.totalInMother, g.items.length)
+      if (g.items[0]) g.anchorRun = g.items[0]
     }
+    // Stable deterministic order: newest batch first, then topic_01..topic_N ascending.
+    // Never depends on mutable file mtime / active_job updates, so cards never jump while jobs run.
+    groups.sort((a, b) => {
+      const stampA = extractBatchStamp(a.anchorRun.batch || '')
+      const stampB = extractBatchStamp(b.anchorRun.batch || '')
+      if (stampA !== stampB) return stampB.localeCompare(stampA)
+
+      const batchCmp = (b.anchorRun.batch || '').localeCompare(a.anchorRun.batch || '')
+      if (batchCmp !== 0) return batchCmp
+
+      const tidA = a.anchorRun.mother_topic_id || ''
+      const tidB = b.anchorRun.mother_topic_id || ''
+      if (tidA && tidB && tidA !== tidB) {
+        return tidA.localeCompare(tidB, undefined, { numeric: true })
+      }
+
+      const ca = a.anchorRun.created_at || ''
+      const cb = b.anchorRun.created_at || ''
+      if (ca !== cb) return cb.localeCompare(ca)
+
+      return a.key.localeCompare(b.key)
+    })
     return groups
   }, [filtered])
 
@@ -490,7 +517,7 @@ export function OverviewPage({
       await api.createLivestreamBatch(selectedTranscript, items.length, items)
       setCreateOpen(false)
       setTab('all')
-      flash(`已开始生成 ${items.length} 篇第一版文案，进面板看稿后可随时二创或批量十创`)
+      flash(`已开始生成 ${items.length} 篇第一版文案，进面板看稿后可随时挑选不同角度继续二创`)
       onRefresh()
     } catch (e) {
       flash(e instanceof Error ? e.message : '提交写稿失败')
@@ -840,7 +867,7 @@ export function OverviewPage({
                         · {group.liveName}
                       </span>
                       <span className="shrink-0 rounded-full bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#52525b] ring-1 ring-black/[0.06]">
-                        {group.items.length} 个分档{!group.isArchivedGroup ? ` / 10` : ''}
+                        {group.items.length} 个分档
                       </span>
                     </button>
 
@@ -1434,14 +1461,14 @@ export function OverviewPage({
                               </button>
                             </div>
                             <p className="mt-1 text-[12px] leading-relaxed text-[#166534]/80">
-                              母料已存盘复用，可直接进入审查母料并生成第一版文案；进面板看稿后可随时一键二创或批量十创。
+                              母料已存盘复用，可直接进入审查母料并生成第一版文案；进面板看稿后可随时挑选新角度继续二创。
                             </p>
                           </div>
                         ) : (
                           <div className="rounded-xl border border-black/[0.07] bg-[#f8f8f9] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
                             <p className="font-medium text-[#141416]">AI 先拆真实母料，审查后再生成第一版文案</p>
                             <p className="mt-1 text-[#71717a]">
-                              AI 会通读整场直播，按真实干货自动拆解独立母料（不硬凑条数、结果永久存盘）；先勾选生成第一版文案，进入面板后可随时对好母题一键二创或批量十创。
+                              AI 会通读整场直播，按真实干货自动拆解独立母料（不硬凑条数、结果永久存盘）；先勾选生成第一版文案，进入面板后可随时针对好母题挑选不同角度持续二创。
                             </p>
                           </div>
                         )}
@@ -1710,8 +1737,7 @@ export function OverviewPage({
                                   {String(idx + 1).padStart(2, '0')}
                                 </span>
                                 <span className="text-[13.5px] font-semibold text-[#141416]">
-                                  {t.title_line1}
-                                  {t.title_line2 ? ` · ${t.title_line2}` : ''}
+                                  {t.topic_name || `${t.title_line1}${t.title_line2 ? ` · ${t.title_line2}` : ''}`}
                                 </span>
                                 {t.audience && (
                                   <span className="rounded-full bg-[#efeff2] px-2 py-0.5 text-[10.5px] font-medium text-[#52525b]">
@@ -1798,7 +1824,7 @@ export function OverviewPage({
                   <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
                     <div className="text-[12.5px] text-[#52525b]">
                       已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 生成第一版文案
-                      <span className="ml-1.5 text-[11.5px] text-[#71717a]">（进面板后可随时二创至十创）</span>
+                      <span className="ml-1.5 text-[11.5px] text-[#71717a]">（进面板后可随时挑角度二创）</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <button

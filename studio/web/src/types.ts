@@ -89,6 +89,7 @@ export interface RunSummary {
   title_line2: string
   overall_status: string
   cost_total: number
+  created_at?: string | null
   updated_at: string | null
   active_job: ActiveJobInfo | null
   error_info: ErrorInfo | null
@@ -386,6 +387,7 @@ export interface TranscriptOption {
 
 export interface MotherTopic {
   topic_id: string
+  topic_name?: string
   title_line1: string
   title_line2: string
   hook: string
@@ -461,4 +463,42 @@ export interface LocateResult {
   is_avatar?: boolean
   is_lipsync_anchor?: boolean
   applicable_quick_actions?: string[]
+}
+
+export interface DerivativeAngleOption {
+  id: string
+  name: string
+  target_audience: string
+  hook_preview: string
+  description: string
+  source: 'ai' | 'fallback_preset' | 'custom' | string
+  used: boolean
+  used_by_variant?: number | null
+}
+
+export interface ExistingBranchBrief {
+  run_id: string
+  variant_index: number
+  variant_angle: string
+  title: string
+  opening: string
+}
+
+export interface DerivativeAnglesResponse {
+  ok: boolean
+  mother_topic_id: string
+  mother_title: string
+  live_name: string
+  existing_branches: ExistingBranchBrief[]
+  angles: DerivativeAngleOption[]
+  available_count: number
+  cached: boolean
+  source: string
+  warning?: string | null
+}
+
+export interface SelectedDerivativeAngle {
+  name: string
+  description?: string
+  hook_preview?: string
 }

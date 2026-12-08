@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -159,10 +160,14 @@ def _normalize_mother_topic(
         return None
     plain_preview = re.sub(r"^L\d+:\s*", "", excerpt, flags=re.MULTILINE).replace("\n---\n", " … ").replace("\n", " ").strip()
     line_count = sum(b - a + 1 for a, b in valid_pairs)
+    t1 = str(t.get("title_line1") or "").strip()
+    t2 = str(t.get("title_line2") or "").strip()
+    topic_name = str(t.get("topic_name") or "").strip() or (f"{t1}：{t2}" if t1 and t2 and len(t1) <= 8 else (t1 or t2))
     return {
         "topic_id": f"topic_{seq_idx:02d}",
-        "title_line1": str(t.get("title_line1") or "").strip(),
-        "title_line2": str(t.get("title_line2") or "").strip(),
+        "topic_name": topic_name,
+        "title_line1": t1,
+        "title_line2": t2,
         "hook": str(t.get("hook") or "").strip(),
         "evidence_summary": str(t.get("evidence_summary") or "").strip(),
         "core_points": [str(x).strip() for x in (t.get("core_points") or []) if str(x).strip()][:5],
@@ -233,10 +238,14 @@ def mine_topics_from_transcript(
             "每个原始母料必须满足：\n"
             "1. **绝不编造**：所有学校、学院、数字、案例、机制必须 100% 来自下方原话，严禁补充原话没有的事实；\n"
             "2. **精准边界与合并**：完整覆盖主播讨论该话题的所有起止行号区间 `line_ranges`（形如 `[[120,210],[1840,1890]]`），如果主播把一个完整案例分几段讲，请完整包进来，不要截半截；\n"
-            "3. **犀利参考标题**：给出两行竖屏封面参考标题（主标 ≤11 字，副标 ≤12 字，有反常识冲突与具体落点，禁止鸡汤和空泛套话）；\n"
+            "3. **说人话的母题名与封面标题（极重要）**：\n"
+            "   - `topic_name`：10~20 字的一句自然通顺的大白话，给工作台一眼看懂这个母题在讲什么（如「北航保研复试怎么考：机试、抽题与科研门槛」「工科研究生想提前实习，为什么不能等导师点头」）；\n"
+            "   - `title_line1`（主标 ≤11 字）和 `title_line2`（副标 ≤12 字）：两行合起来必须是**一句通顺、一口气读得明白的正常中文短句**（主标抛话题/悬念，副标接出反差或结论），每行只讲 1 个清晰意思。\n"
+            "   - **严禁电报体词串堆砌**（绝不允许把 3 个卖点无标点硬挤进一行，如 ❌「抽题考打机试严卡科研」、❌「出差涉密薪资天花板低」、❌「六级不卡但带笔试学院需防」），**严禁错别字**（如「考打」应为「拷打」），少用「底层逻辑/红黑榜/避坑指南/免死牌」等生硬套词；\n"
+            "   - ✅ 示范：`双非保研北航的路径` / `早就和你想的不一样`；`保研简历堆满大厂实习` / `导师怕你是来混文凭的`；`北航保研复试怎么刷人` / `机考不过连面试都进不去`。\n"
             "4. **高密度母料摘要**：给出 `evidence_summary`（35~70 字概括原话中的真实案例/数字/规则依据）和 `core_points`（2~4 条核心干货要点），并按爆款潜力与信息密度从高到低排序。\n\n"
             "严格输出纯 JSON（不要额外解释）：\n"
-            '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据/规则概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
+            '{"topics":[{"topic_id":"topic_01","topic_name":"一句通顺大白话母题名","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据/规则概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
             f"完整直播转写（共 {total_lines} 行）：\n{numbered_full}"
         )
         try:
@@ -345,11 +354,11 @@ def mine_topics_from_transcript(
             f"{count_rule}{excl_note}\n"
             "每个原始母料必须满足：\n"
             "1. 主题边界清晰独立，包含真实学校/数据/案例/规则等硬核依据（不硬套三件事模板）；\n"
-            "2. 给出两行竖屏参考标题（主标 ≤11 字，副标 ≤12 字，犀利具体，禁止鸡汤）；\n"
+            "2. 给出说人话的 `topic_name`（10~20 字自然通顺的母题名）及两行竖屏封面参考标题（主标 ≤11 字，副标 ≤12 字）：两行合起来必须是一句自然顺口的正常中文话，每行只讲 1 个清晰意思，**严禁电报体词串硬挤**（❌「抽题考打机试严卡科研」「出差涉密薪资天花板低」）、严禁错别字与 AI 套词；\n"
             "3. 给出 `evidence_summary`（35~70 字概括原话中的真实案例/数字/机制依据）和 `core_points`（2~4 条核心干货要点）；\n"
             "4. 标明对应直播原话行号区间 `line_ranges`（形如 `[[1235,1331],[2429,2454]]`），方便后续写稿和二创精准回溯原话。\n\n"
             "严格输出纯 JSON：\n"
-            '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
+            '{"topics":[{"topic_id":"topic_01","topic_name":"一句通顺大白话母题名","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
             f"真实直播观点素材：\n{json.dumps(raw_findings, ensure_ascii=False)}"
         )
         synthesized, meta2 = chat_json_provider(
@@ -422,10 +431,15 @@ def _check_script_quality(script: dict[str, Any], profile: dict[str, Any]) -> li
         if s.get("visual_type") != want:
             errs.append(f"{sid} visual_type should be '{want}', got '{s.get('visual_type')}'")
 
-    # Check AI clichés
+    # Check AI clichés in spoken text & title
+    tr = script.get("title_recommended") or {}
+    title_joined = f"{tr.get('line1', '')}{tr.get('line2', '')}"
     cliches = [w for w in AI_CLICHE_BANNED if w in full_text]
     if cliches:
         errs.append(f"Contains AI cliché words (must remove): {cliches}")
+    title_bad = [w for w in ("考打", "底层逻辑", "天花板低", "免死牌", "一文不值", "四部曲") if w in title_joined]
+    if title_bad:
+        errs.append(f"Title contains typo or stiff/AI cliché words (rewrite into natural plain Chinese): {title_bad}")
 
     # Enforce tight 70-82s target length (360-470 spoken chars)
     zh_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", full_text))
@@ -496,6 +510,7 @@ def generate_script_three_stage(
 3. **硬事实锚定、严禁编造**：把【直播原话】里真实的学校/学院名、具体数字、时间周期、分区、专业或真实案例原汁原味写进正文（至少 4 处具体事实锚点）；**严禁编造或顺手补充直播原话未提及的时间阶段、院校层级（如原话没说“九推”或“985”绝不能自己加）或数据**；严禁写出不看原话也能编的 AI 空心道理！
 4. **平静克制的正常高学历学姐口吻**：每句都是自然完整的正常中文句子，严禁电报碎句（如“转码的少，难。”），严禁伪口语口头禅（说白了/我跟你说/真的/挺现实/真想转），严禁公文套话（首先/其次/综上所述/底层逻辑/赋能）、违禁词（100%/保过/稳进/最牛）以及直播引流词（后台私信/私信我/保研辅导/加微信/打公屏/公屏上）。
 5. **格式硬规范**：精确 14 句 `seg_01..seg_14`；`seg_01,04,07,10,13,14` 为 `avatar`，其余 8 句为 `broll_full`（每句附 2–3 个中文画面标签 `broll_tags`）；全篇有效字数严格控制在 **375–435 字**，不要写 `<#...#>` 停顿标签；`seg_14` 自然引导点击左下角关注并预约直播（`guide_text="点击左下角关注"`）。
+6. **封面标题说人话铁律**：`title_recommended.line1`（8–11字）和 `line2`（8–12字）合起来必须是**一句通顺、一口气读得懂的正常中文短句**（主标抛话题/悬念，副标自然接出反差或结论，宁可只讲透 1 个点，绝不贪多）。**严禁电报体词串硬挤**（❌「抽题考打机试严卡科研」、❌「出差涉密薪资天花板低」）、严禁错别字（如「考打」应为「拷打」），严禁硬凑「四部曲/免死牌/底层逻辑」。✅ 好例子：`双非保研北航的路径` / `早就和你想的不一样`；`保研简历堆满大厂实习` / `导师怕你是来混文凭的`；`北航保研复试怎么刷人` / `机考不过连面试都进不去`。
 
 【标杆范文（感受其高信息密度、具体事实锚点与不废话的节奏，不必照抄三件事句式）】
 {ex_text}
@@ -599,6 +614,124 @@ def generate_script_three_stage(
     except Exception as e:
         set_step_status(out_run_dir, "script", "failed", error=str(e))
         raise
+
+
+def suggest_derivative_angles(
+    topic_title: str,
+    core_points: list[str],
+    audience: str,
+    evidence_quotes: str,
+    existing_branches: list[dict[str, Any]] | None = None,
+    exclude_angle_names: list[str] | None = None,
+    target_count: int = 6,
+) -> dict[str, Any]:
+    """Generate 4-6 grounded, non-overlapping derivative angles tailored to a specific mother topic's verbatim quotes."""
+    settings = load_studio_settings()
+    w_cfg = (settings.get("models") or {}).get("script_writer") or {}
+    use_provider = w_cfg.get("provider", "atlascloud")
+    use_model = w_cfg.get("model", "google/gemini-3.7-flash")
+    fb_provider = w_cfg.get("fallback_provider", "deepseek")
+    fb_model = w_cfg.get("fallback_model", "deepseek-flash")
+
+    existing_lines: list[str] = []
+    for b in existing_branches or []:
+        vi = b.get("variant_index") or 1
+        va = str(b.get("variant_angle") or ("主线直击" if vi == 1 else "")).strip()
+        bt = str(b.get("title") or "").strip()
+        bo = str(b.get("opening") or "").strip()
+        existing_lines.append(
+            f"- v{vi}（角度：{va or '主线'}）｜标题：《{bt}》" + (f"｜开头：{bo}" if bo else "")
+        )
+    existing_block = "\n".join(existing_lines) if existing_lines else "（暂无已生成分档）"
+
+    excl_clean = [str(x).strip() for x in (exclude_angle_names or []) if str(x).strip()]
+    excl_block = "、".join(excl_clean) if excl_clean else "（无）"
+
+    points_text = "；".join(str(p).strip() for p in (core_points or []) if str(p).strip()) or "（见下方原话）"
+    trimmed_quotes = evidence_quotes[:7000]
+
+    prompt = f"""你是工科保研/升学/求职短视频策划总监。现在创作者要把【同一个母题】基于【同一段直播原话】拆出多个差异化口播角度，请你给出还能继续拍的、彼此明显区分的候选切入角度，供创作者逐个勾选。
+
+【母题信息】
+- 母题标题：{topic_title}
+- 核心要点：{points_text}
+- 原始受众：{audience or '工科大学生/保研及求职群体'}
+
+【已有分档（严禁与这些标题/开头/角度重复）】
+{existing_block}
+
+【已推荐过、本次不要重复的角度名】
+{excl_block}
+
+【直播原话（唯一事实依据，严禁脱离原话硬套不相关的通用标签）】
+{trimmed_quotes}
+
+【策划硬要求】
+1. 必须 **100% 贴合上面这段直播原话真实讲到的内容**：原话讲的是复试机试就切复试机试的细分痛点，原话讲的是研究生实习就切实习决策/导师放人/转正逻辑——**绝不要机械硬套和本篇内容无关的标签**（比如原话讲研究生实习，绝不要给“大三急救”或“低年级保研布局”）。
+2. 给出 **{max(3, min(8, target_count))} 个** 真正有实质差异的角度（若原话素材本身只够支撑 3–5 个不注水的真角度，就给 3–5 个，宁缺毋滥，不要为了凑数硬编）。
+3. 每个角度之间必须在「受众细分 / 冲突切口 / 论证视角 / 情绪张力」上形成肉眼可见的差别，让创作者一眼看懂“拍这条和拍上一条有什么不同”。
+4. 每个角度包含 4 个字段：
+   - `name`：4–8 字精炼角度名（直白好懂，如「机试踩坑预警」「导师放人博弈」「双非简历硬门槛」）
+   - `target_audience`：4–8 字精准适用人群（如「准备北航复试同学」「研一想实习同学」）
+   - `hook_preview`：16–30 字开场切口预览，必须锚定直播原话里的具体事实或反常识点
+   - `description`：45–85 字给撰稿人的具体写稿指令，写清要放大原话里的哪部分事实、用什么反差展开、如何避免和已有版本撞稿
+
+严格输出纯 JSON（不要额外说明文字）：
+{{
+  "angles": [
+    {{
+      "name": "...",
+      "target_audience": "...",
+      "hook_preview": "...",
+      "description": "..."
+    }}
+  ]
+}}"""
+
+    raw, meta = chat_json_provider(
+        [{"role": "user", "content": prompt}],
+        provider=use_provider,
+        model=use_model,
+        max_tokens=4096,
+        timeout=60,
+        fallback_provider=fb_provider,
+        fallback_model=fb_model,
+    )
+
+    items = raw.get("angles") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    seen_names: set[str] = {x.lower() for x in excl_clean}
+    for b in existing_branches or []:
+        va = str(b.get("variant_angle") or "").strip()
+        if va:
+            seen_names.add(va.lower())
+
+    clean_angles: list[dict[str, Any]] = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()[:20]
+        if not name or name.lower() in seen_names:
+            continue
+        seen_names.add(name.lower())
+        desc = str(it.get("description") or "").strip()
+        hook = str(it.get("hook_preview") or "").strip()
+        aud = str(it.get("target_audience") or "").strip()[:18]
+        aid = "ang_" + hashlib.sha256(f"{topic_title}:{name}".encode("utf-8")).hexdigest()[:8]
+        clean_angles.append({
+            "id": aid,
+            "name": name,
+            "target_audience": aud,
+            "hook_preview": hook,
+            "description": desc or f"围绕「{name}」切入并展开直播原话事实，更换全新标题与开场钩子。",
+            "source": "ai",
+        })
+
+    return {
+        "angles": clean_angles,
+        "provider": str(meta.get("provider") or use_provider),
+        "model": str(meta.get("model") or use_model),
+        "est_cost_cny": round(float(meta.get("est_cny") or 0.0), 4),
+    }
 
 
 def main() -> None:
