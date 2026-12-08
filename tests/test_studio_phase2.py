@@ -564,3 +564,118 @@ def test_lipsync_resume_cost_accounting_and_render_lock(tmp_path: pathlib.Path):
     total = _submit_and_download_chunks("dummy_key", "dummy_app", 2, chunks, ledger_path=ledger_path)
     assert total == 0.172
     assert chunks[0]["taskId"] == "tid_prev_1"
+
+
+# 11. Mother-Topic Pool Persistence & 1x/2x/3x Multi-Derivative Generation
+def test_mother_topic_pool_and_multi_derivatives(studio_client, tmp_path: pathlib.Path, monkeypatch):
+    import time
+    import pipeline.v4.job_orchestrator as jo
+
+    client, srv, _runs_dir, _export_dir = studio_client
+
+    # Isolate transcript root and pool cache dir to tmp_path
+    live_root = tmp_path / "livestreams"
+    live_dir = live_root / "test_live_pool"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    tpath = live_dir / "normalized.txt"
+    tpath.write_text(
+        "\n".join(f"第{i}行：北航机械学院保研夏令营只认第一作者SCI论文，本科进课题组打杂排六作完全没用。" for i in range(1, 45)),
+        encoding="utf-8",
+    )
+    pools_dir = live_root / "_pools"
+    monkeypatch.setattr(jo, "POOLS_DIR", pools_dir)
+    monkeypatch.setattr(jo, "get_transcript_roots", lambda: [live_root])
+    monkeypatch.setattr(srv, "get_transcript_roots", lambda: [live_root])
+
+    # Before analysis: pool is absent
+    r0 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
+    assert r0.status_code == 200
+    assert r0.json()["has_pool"] is False
+
+    # Seed a cached mother-topic pool directly (simulating finished adaptive analysis)
+    mother_topic = {
+        "topic_id": "topic_01",
+        "title_line1": "进课题组就能发论文?",
+        "title_line2": "本科生打杂的真相",
+        "hook": "很多工科生以为进课题组就能发论文。",
+        "evidence_summary": "北航机械夏令营只认一作论文，挂六作无效。",
+        "core_points": ["本科生进组多打杂", "保研只认一作"],
+        "audience": "工科保研生",
+        "line_ranges": [[1, 20]],
+        "source_line_count": 20,
+        "evidence_preview": "北航机械学院保研夏令营只认第一作者SCI论文。",
+    }
+    jo.save_livestream_pool(
+        tpath,
+        {
+            "pool_id": "test_live_pool",
+            "live_name": "test_live_pool",
+            "transcript_path": str(tpath.resolve()),
+            "transcript_lines": 44,
+            "analyzed_at": "2026-12-08T05:00:00Z",
+            "est_cost_cny": 0.05,
+            "topics": [mother_topic],
+        },
+    )
+
+    # Non-forced analyze hits cache immediately without launching a job
+    r_an = client.post("/api/video/livestreams/analyze", json={"transcript": str(tpath), "force": False})
+    assert r_an.status_code == 200
+    assert r_an.json()["cached"] is True
+    assert len(r_an.json()["pool"]["topics"]) == 1
+
+    # Mock mine_topics (must NOT be called) and generate_script_three_stage (captures angle directives)
+    mine_called = {"n": 0}
+
+    def _forbid_mine(*_a, **_kw):
+        mine_called["n"] += 1
+        raise AssertionError("mine_topics_from_transcript must be skipped when selected_items is provided")
+
+    calls: list[dict] = []
+
+    def _fake_write(topic_brief, evidence_quotes, out_run_dir, profile, variation_directive=None, existing_angles=None, **_kw):
+        idx = len(calls) + 1
+        calls.append({
+            "variation_directive": variation_directive,
+            "existing_angles": list(existing_angles or []),
+            "out_run_dir": str(out_run_dir),
+        })
+        script = _make_valid_script()
+        script["title_recommended"] = {"id": f"opt_{idx}", "line1": f"测试标题第{idx}版", "line2": f"不同切入角度{idx}"}
+        (out_run_dir / "script.json").write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
+        return script
+
+    monkeypatch.setattr(jo, "mine_topics_from_transcript", _forbid_mine)
+    monkeypatch.setattr(jo, "generate_script_three_stage", _fake_write)
+
+    # Submit 1 mother topic with count=2 (1st + 2nd derivative)
+    r_batch = client.post(
+        "/api/video/livestreams/create-batch",
+        json={
+            "transcript": str(tpath),
+            "num_topics": 2,
+            "selected_items": [{"topic": mother_topic, "count": 2}],
+        },
+    )
+    assert r_batch.status_code == 200
+    jid = r_batch.json()["job"]["job_id"]
+
+    # Wait briefly for background worker thread
+    for _ in range(50):
+        j = client.get(f"/api/video/jobs/{jid}").json()
+        if j["status"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert j["status"] == "done"
+    assert len(j["created_runs"]) == 2
+    assert mine_called["n"] == 0
+    assert len(calls) == 2
+    assert calls[0]["variation_directive"] != calls[1]["variation_directive"]
+    assert calls[0]["existing_angles"] == []
+    assert len(calls[1]["existing_angles"]) == 1
+    assert "测试标题第1版" in calls[1]["existing_angles"][0]
+
+    # Pool usage count reflects 2 newly generated scripts in real time
+    r_pool2 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
+    assert r_pool2.status_code == 200
+    assert r_pool2.json()["pool"]["topics"][0]["generated_count"] == 2

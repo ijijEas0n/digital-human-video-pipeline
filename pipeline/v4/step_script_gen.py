@@ -65,28 +65,32 @@ def _extract_transcript_excerpt(transcript_path: pathlib.Path, line_ranges: list
 def mine_topics_from_transcript(
     transcript_path: pathlib.Path,
     out_dir: pathlib.Path,
-    num_topics: int = 8,
+    num_topics: int | None = None,
     chunk_lines: int = 550,
     exclude_titles: list[str] | None = None,
+    progress_cb: Any | None = None,
 ) -> dict[str, Any]:
-    """Two-step grounded topic mining: deepseek-flash scans chunks -> deepseek-v4-pro synthesizes ranked topic cards."""
+    """Two-step grounded mother-topic mining: deepseek-flash scans chunks -> synthesizes independent mother topics."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     total_lines = len(lines)
     total_cost = 0.0
     raw_findings = []
 
-    print(f"[mine] Scanning {transcript_path.name} ({total_lines} lines) in {chunk_lines}-line chunks...", flush=True)
-    for start_idx in range(0, total_lines, chunk_lines):
-        end_idx = min(total_lines, start_idx + chunk_lines)
+    chunk_ranges = [(s, min(total_lines, s + chunk_lines)) for s in range(0, total_lines, chunk_lines)]
+    total_chunks = max(1, len(chunk_ranges))
+    print(f"[mine] Scanning {transcript_path.name} ({total_lines} lines) in {total_chunks} chunks...", flush=True)
+    for chunk_idx, (start_idx, end_idx) in enumerate(chunk_ranges, start=1):
+        if callable(progress_cb):
+            progress_cb(chunk_idx - 1, total_chunks, f"AI 正在通读直播（第 {chunk_idx}/{total_chunks} 段）")
         block = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(start_idx + 1, end_idx + 1) if lines[i - 1].strip())
         if len(block) < 100:
             continue
         prompt = (
-            "你是教育/保研垂类短视频内容矿工。请从下面这段真实主播直播转写中，提取 **2到4个** 有反常识信息差、具体案例或痛点冲击力的干货观点。\n"
+            "你是教育/保研垂类短视频内容矿工。请从下面这段真实主播直播转写中，提取所有有反常识信息差、具体案例、真实数据或强烈痛点的独立干货观点（通常 1~5 个；若本段纯属闲聊/互动/口水，可返回空数组 []，绝不硬凑）。\n"
             "严格要求：\n"
             "1. 严禁编造任何原文没有的院校、数字或案例；\n"
-            "2. 保留原文里的具体数据、学院名、真实案例和行号区间；\n"
+            "2. 保留原文里的具体数据、学院名、真实案例和准确行号区间；\n"
             "3. 严格输出纯 JSON 对象：\n"
             '{"findings":[{"claim":"一句话核心反常识观点","evidence_facts":["带数字/校名的具体事实"],"line_start":100,"line_end":180,"audience":"受众"}]}\n\n'
             f"直播转写片段（L{start_idx+1}-L{end_idx}）：\n{block}"
@@ -98,36 +102,93 @@ def mine_topics_from_transcript(
             raw_findings.extend(chunk_items)
         print(f"  chunk L{start_idx+1}-L{end_idx}: {len(chunk_items) if isinstance(chunk_items, list) else 0} findings", flush=True)
 
-    excl_note = f"需避开已做过的选题：{exclude_titles}" if exclude_titles else ""
+    if callable(progress_cb):
+        progress_cb(total_chunks, total_chunks, "AI 正在合并去重并提炼独立原始母料…")
+
+    excl_note = f"\n需避开以下已做过的选题（若无全新增量请跳过）：{exclude_titles}" if exclude_titles else ""
+    if num_topics is None or int(num_topics) <= 0:
+        count_rule = (
+            "请根据素材里**真实存在的独立干货密度**自适应决定母料数量（不设固定条数，有几条就出几条，建议上限 15 条）：\n"
+            "- 同一个底层话题如果在不同时间点被反复提到，必须**合并成 1 个母料**并把所有对应行号区间合并进 `line_ranges`；\n"
+            "- 没有硬核事实/案例支撑的空泛口水直接丢弃，**严禁为了凑数把单薄观点硬拆成多条**，也不要遗漏有独立爆款潜力的硬核母料。"
+        )
+    else:
+        count_rule = (
+            f"请合并去重后，按爆款潜力与事实密度从高到低，筛选出最值得拍的 **至多 {int(num_topics)} 个独立原始母料**（宁缺毋滥，素材不足时不硬凑）。"
+        )
+
     synth_prompt = (
-        f"你是顶级保研短视频选题策划。请根据以下从直播原片挖出的真实观点素材，合并去重并筛选出最容易爆的 **{num_topics} 个独立短视频选题**。{excl_note}\n"
-        "每个选题必须：\n"
-        "1. 有明确反常识冲突，适合 75 秒内讲清“3件事/3个坑”；\n"
-        "2. 给出两行竖屏封面标题（主标 ≤11 字，副标 ≤12 字，犀利具体，禁止鸡汤）；\n"
-        "3. 标明对应直播原话行号区间 `line_ranges`（形如 `[[1235,1331],[2429,2454]]`），方便后续写稿精准回溯原话。\n\n"
+        f"你是顶级保研短视频选题策划。请把以下从直播原片挖出的真实观点素材，提炼成可供后续一创/二创/三创的「原始话题母料池」。\n"
+        f"{count_rule}{excl_note}\n"
+        "每个原始母料必须满足：\n"
+        "1. 主题边界清晰独立，包含真实学校/数据/案例/规则等硬核依据（不硬套三件事模板）；\n"
+        "2. 给出两行竖屏参考标题（主标 ≤11 字，副标 ≤12 字，犀利具体，禁止鸡汤）；\n"
+        "3. 给出 `evidence_summary`（30~60 字概括原话中的真实案例/数字/机制依据）和 `core_points`（2~4 条核心干货要点）；\n"
+        "4. 标明对应直播原话行号区间 `line_ranges`（形如 `[[1235,1331],[2429,2454]]`），方便后续写稿和二创精准回溯原话。\n\n"
         "严格输出纯 JSON：\n"
-        '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","core_points":["要点1","要点2","要点3"],"line_ranges":[[100,180]],"audience":"..."}]}\n\n'
+        '{"topics":[{"topic_id":"topic_01","title_line1":"...","title_line2":"...","hook":"3秒开场冲突句","evidence_summary":"原话关键案例/数据概括","core_points":["要点1","要点2"],"line_ranges":[[100,180]],"audience":"精准受众"}]}\n\n'
         f"真实直播观点素材：\n{json.dumps(raw_findings, ensure_ascii=False)}"
     )
     synthesized, meta2 = chat_json([{"role": "user", "content": synth_prompt}], model="deepseek-flash", max_tokens=12288)
     total_cost += meta2["est_cny"]
+
+    # Validate & enrich every mother topic with grounded verbatim excerpt preview
+    clean_topics: list[dict[str, Any]] = []
+    for raw_idx, t in enumerate(synthesized.get("topics") or [], start=1):
+        if not isinstance(t, dict):
+            continue
+        raw_ranges = t.get("line_ranges") or []
+        valid_pairs: list[tuple[int, int]] = []
+        for pair in raw_ranges:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                try:
+                    a, b = int(pair[0]), int(pair[1])
+                    if a > b:
+                        a, b = b, a
+                    a = max(1, min(total_lines, a))
+                    b = max(a, min(total_lines, b))
+                    valid_pairs.append((a, b))
+                except Exception:
+                    continue
+        excerpt = _extract_transcript_excerpt(transcript_path, valid_pairs) if valid_pairs else ""
+        if len(excerpt.strip()) < 30:
+            continue
+        plain_preview = re.sub(r"^L\d+:\s*", "", excerpt, flags=re.MULTILINE).replace("\n---\n", " … ").replace("\n", " ").strip()
+        line_count = sum(b - a + 1 for a, b in valid_pairs)
+        clean_topics.append({
+            "topic_id": f"topic_{len(clean_topics) + 1:02d}",
+            "title_line1": str(t.get("title_line1") or "").strip(),
+            "title_line2": str(t.get("title_line2") or "").strip(),
+            "hook": str(t.get("hook") or "").strip(),
+            "evidence_summary": str(t.get("evidence_summary") or "").strip(),
+            "core_points": [str(x).strip() for x in (t.get("core_points") or []) if str(x).strip()][:5],
+            "audience": str(t.get("audience") or "").strip(),
+            "line_ranges": [list(p) for p in valid_pairs],
+            "source_line_count": line_count,
+            "evidence_preview": plain_preview[:220] + ("…" if len(plain_preview) > 220 else ""),
+        })
+
+    synthesized["topics"] = clean_topics
     synthesized["source_transcript"] = str(transcript_path.resolve())
+    synthesized["transcript_lines"] = total_lines
     synthesized["est_cost_cny"] = round(total_cost, 4)
 
     (out_dir / "topics.json").write_text(json.dumps(synthesized, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Also emit human-readable Markdown checklist for quick review
-    md_lines = [f"# 自动提炼选题审核表（{transcript_path.name}）\n", f"> 预估 DeepSeek 费用：¥{total_cost:.4f}\n"]
-    for t in synthesized.get("topics") or []:
+    md_lines = [f"# 自动提炼原始母料表（{transcript_path.name}）\n", f"> 共拆出 {len(clean_topics)} 个独立母料 · 预估 DeepSeek 费用：¥{total_cost:.4f}\n"]
+    for t in clean_topics:
         md_lines.append(f"## {t['topic_id']}｜{t['title_line1']} / {t['title_line2']}")
         md_lines.append(f"- **开场钩子**：{t.get('hook','')}")
+        if t.get("evidence_summary"):
+            md_lines.append(f"- **事实依据**：{t.get('evidence_summary','')}")
         md_lines.append(f"- **受众**：{t.get('audience','')}")
-        md_lines.append(f"- **原话行号**：`{t.get('line_ranges', [])}`")
+        md_lines.append(f"- **原话行号**：`{t.get('line_ranges', [])}`（约 {t.get('source_line_count', 0)} 行）")
         for idx, cp in enumerate(t.get("core_points") or [], start=1):
             md_lines.append(f"  {idx}. {cp}")
         md_lines.append("")
     (out_dir / "topics_review.md").write_text("\n".join(md_lines), encoding="utf-8")
-    print(f"[mine DONE] {len(synthesized.get('topics', []))} topics saved to {out_dir / 'topics.json'} (est ¥{total_cost:.4f})", flush=True)
+    print(f"[mine DONE] {len(clean_topics)} mother topics saved to {out_dir / 'topics.json'} (est ¥{total_cost:.4f})", flush=True)
     return synthesized
 
 
@@ -169,6 +230,8 @@ def generate_script_three_stage(
     profile: dict[str, Any],
     model: str | None = None,
     provider: str | None = None,
+    variation_directive: str | None = None,
+    existing_angles: list[str] | None = None,
 ) -> dict[str, Any]:
     """Fact-Anchored Adaptive-Structure 4:6 Copywriting Engine (defaults to configured Atlas Gemini 3.7 Flash).
 
@@ -192,6 +255,18 @@ def generate_script_three_stage(
     ex_text = _format_examples_for_prompt(examples)
     total_cost = 0.0
 
+    variation_block = ""
+    if variation_directive or existing_angles:
+        lines_v = ["\n【多角度二创/三创硬约束（同一原始母料衍生，严禁撞稿）】"]
+        if variation_directive:
+            lines_v.append(f"- 本条指定切入角度：{variation_directive}")
+        if existing_angles:
+            lines_v.append("- 该母料已有以下版本，本条**必须更换全新的标题结构、开场 3 秒钩子与叙事切口**，严禁复述或照搬前作开头：")
+            for ea in existing_angles[-6:]:
+                lines_v.append(f"  · {ea}")
+        lines_v.append("- 事实仍 100% 锚定【直播原话】，只换受众视角/冲突切口/论证顺序，严禁编造原文没有的案例或数字。")
+        variation_block = "\n".join(lines_v) + "\n"
+
     try:
         prompt = f"""你是顶级工科保研短视频口播撰稿人。请严格参考【标杆范文】的说话口吻、克制感与高信息密度，基于【直播原话】写出一条 75 秒左右的 4:6 口播稿（精确 14 句，5 个自然段）。
 
@@ -210,7 +285,7 @@ def generate_script_three_stage(
 
 【本次选题】
 {topic_brief}
-
+{variation_block}
 【直播原话（唯一事实依据）】
 {evidence_quotes}
 

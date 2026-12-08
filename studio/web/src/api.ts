@@ -7,12 +7,14 @@ import type {
   BrollCategory,
   BrollItem,
   DisclaimerSettings,
+  LivestreamPool,
   LocateResult,
   ReworkItem,
   ReworkPlan,
   RunDetail,
   RunSummary,
   ScriptDoc,
+  SelectedMotherItem,
   StudioConfigOverview,
   SubtitleStyle,
   TranscriptOption,
@@ -202,11 +204,39 @@ export const api = {
     })
   },
 
-  createLivestreamBatch: (transcript: string, numTopics: number) =>
+  getLivestreamPool: (transcript: string) =>
+    req<{
+      ok: boolean
+      transcript: string
+      live_name: string
+      has_pool: boolean
+      pool: LivestreamPool | null
+      active_job: ActiveJobInfo | null
+    }>(`/api/video/livestreams/pool?transcript=${encodeURIComponent(transcript)}`),
+
+  analyzeLivestream: (transcript: string, force = false) =>
+    req<{ ok: boolean; cached: boolean; pool: LivestreamPool | null; job: ActiveJobInfo | null }>(
+      '/api/video/livestreams/analyze',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript, force }),
+      }
+    ),
+
+  createLivestreamBatch: (
+    transcript: string,
+    numTopics: number,
+    selectedItems?: SelectedMotherItem[]
+  ) =>
     req<{ ok: boolean; job: BatchJob }>('/api/video/livestreams/create-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ transcript, num_topics: numTopics }),
+      body: JSON.stringify(
+        selectedItems
+          ? { transcript, num_topics: numTopics, selected_items: selectedItems }
+          : { transcript, num_topics: numTopics }
+      ),
     }),
 
   listBroll: (kind = 'all', q = '', category = 'all') =>

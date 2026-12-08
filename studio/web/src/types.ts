@@ -364,6 +364,39 @@ export interface TranscriptOption {
   lines: number
   valid: boolean
   label: string
+  pool_topic_count?: number | null
+  analyzed_at?: string | null
+  analyzing?: boolean
+}
+
+export interface MotherTopic {
+  topic_id: string
+  title_line1: string
+  title_line2: string
+  hook: string
+  evidence_summary?: string
+  evidence_preview?: string
+  core_points: string[]
+  audience?: string
+  line_ranges: number[][]
+  source_line_count?: number
+  generated_count?: number
+  generated_titles?: string[]
+}
+
+export interface LivestreamPool {
+  pool_id: string
+  live_name: string
+  transcript_path: string
+  transcript_lines: number
+  analyzed_at: string
+  est_cost_cny: number
+  topics: MotherTopic[]
+}
+
+export interface SelectedMotherItem {
+  topic: MotherTopic
+  count: number
 }
 
 export interface AIRewriteSelectionResult {

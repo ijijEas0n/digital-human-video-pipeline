@@ -40,7 +40,7 @@ from pipeline.v4.common import (
     update_state_atomic,
     utc_now_iso,
 )
-from pipeline.v4.job_orchestrator import StudioJobManager
+from pipeline.v4.job_orchestrator import StudioJobManager, load_livestream_pool
 from pipeline.v4.rework_engine import (
     build_consolidated_rework_plan,
     compile_natural_language_rework,
@@ -467,6 +467,61 @@ def get_job_status(job_id: str) -> dict[str, Any]:
 # Livestream Transcripts & Batch Creation (唯一创作来源)
 # ---------------------------------------------------------------------------
 
+def _collect_mother_usage(tpath: pathlib.Path) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Scan existing runs for a livestream and group generated titles & opening angles by mother_topic_id."""
+    live_name = tpath.parent.name
+    tstr = str(tpath.resolve())
+    titles_by_mid: dict[str, list[str]] = {}
+    angles_by_mid: dict[str, list[str]] = {}
+    for d in _discover_run_dirs():
+        st = read_state_readonly(d) or {}
+        src = st.get("source") or {}
+        topic = _read_json(d / "topic.json") or {}
+        run_t = str(src.get("transcript_path") or topic.get("transcript") or "")
+        run_live = str(src.get("live_name") or "")
+        if run_t:
+            try:
+                same_live = str(pathlib.Path(run_t).resolve()) == tstr or run_live == live_name
+            except Exception:
+                same_live = run_live == live_name
+        else:
+            same_live = run_live == live_name
+        if not same_live:
+            continue
+
+        mid = str(src.get("mother_topic_id") or topic.get("mother_topic_id") or topic.get("topic_id") or "").strip()
+        if not mid:
+            continue
+        script = _read_json(d / "script.json") or {}
+        tr = script.get("title_recommended") or {}
+        t1 = str(tr.get("line1") or topic.get("title_line1") or "").strip()
+        t2 = str(tr.get("line2") or topic.get("title_line2") or "").strip()
+        full_title = f"{t1} {t2}".strip() or d.name
+        first_seg = ""
+        segs = script.get("segments") or []
+        if segs and isinstance(segs[0], dict):
+            first_seg = str(segs[0].get("text") or "")[:36]
+
+        titles_by_mid.setdefault(mid, []).append(full_title)
+        angle_str = f"标题《{full_title}》" + (f"｜开场：{first_seg}" if first_seg else "")
+        angles_by_mid.setdefault(mid, []).append(angle_str)
+    return titles_by_mid, angles_by_mid
+
+
+def _enrich_pool_with_usage(pool_doc: dict[str, Any], tpath: pathlib.Path) -> dict[str, Any]:
+    titles_by_mid, _ = _collect_mother_usage(tpath)
+    out = json.loads(json.dumps(pool_doc))
+    enriched_topics = []
+    for t in out.get("topics") or []:
+        tid = str(t.get("topic_id") or "")
+        gen_titles = titles_by_mid.get(tid, [])
+        t["generated_count"] = len(gen_titles)
+        t["generated_titles"] = gen_titles
+        enriched_topics.append(t)
+    out["topics"] = enriched_topics
+    return out
+
+
 @app.get("/api/video/transcripts")
 def list_transcripts() -> dict[str, Any]:
     files = []
@@ -481,12 +536,20 @@ def list_transcripts() -> dict[str, Any]:
             seen.add(rp)
             lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
             non_empty = sum(1 for ln in lines if ln.strip())
+            pool = load_livestream_pool(p)
+            active_analyze = JOB_MANAGER.get_active_analyze_job(p)
+            pool_count = len(pool.get("topics") or []) if pool else None
+            analyzed_at = pool.get("analyzed_at") if pool else None
+            status_suffix = f" · 已拆 {pool_count} 个母料" if pool_count is not None else " · 未分析"
             files.append({
                 "path": rp,
                 "live_name": p.parent.name,
                 "lines": len(lines),
                 "valid": non_empty >= 20,
-                "label": f"{p.parent.name}（{len(lines)} 行）",
+                "label": f"{p.parent.name}（{len(lines)} 行{status_suffix}）",
+                "pool_topic_count": pool_count,
+                "analyzed_at": analyzed_at,
+                "analyzing": active_analyze is not None,
             })
     files.sort(key=lambda x: x["lines"], reverse=True)
     return {
@@ -566,9 +629,58 @@ async def import_transcript(
     return {"ok": True, "transcript": item}
 
 
+class AnalyzeLivestreamReq(BaseModel):
+    transcript: str
+    force: bool = False
+    idempotency_key: str | None = None
+
+
+@app.get("/api/video/livestreams/pool")
+def get_livestream_pool(transcript: str = Query(...)) -> dict[str, Any]:
+    """Fetch cached mother-topic pool (with real-time generated counts) and any running analyze job."""
+    tpath = pathlib.Path(transcript).expanduser().resolve()
+    roots = [r.resolve() for r in get_transcript_roots()]
+    if not tpath.is_file() or not any(str(tpath).startswith(str(r)) for r in roots):
+        raise HTTPException(status_code=404, detail="所选直播文字稿不存在或不在允许目录中")
+    pool = load_livestream_pool(tpath)
+    enriched = _enrich_pool_with_usage(pool, tpath) if pool else None
+    active_job = JOB_MANAGER.get_active_analyze_job(tpath)
+    return {
+        "ok": True,
+        "transcript": str(tpath),
+        "live_name": tpath.parent.name,
+        "has_pool": enriched is not None,
+        "pool": enriched,
+        "active_job": active_job,
+    }
+
+
+@app.post("/api/video/livestreams/analyze")
+def analyze_livestream(req: AnalyzeLivestreamReq) -> dict[str, Any]:
+    """Analyze a livestream transcript adaptively into mother topics; returns cached pool unless force=True."""
+    tpath = pathlib.Path(req.transcript).expanduser().resolve()
+    if not req.force:
+        cached = load_livestream_pool(tpath)
+        if cached and cached.get("topics"):
+            return {
+                "ok": True,
+                "cached": True,
+                "pool": _enrich_pool_with_usage(cached, tpath),
+                "job": None,
+            }
+
+    idem = req.idempotency_key or hashlib.sha256(f"analyze:{tpath}:{req.force}".encode()).hexdigest()[:16]
+    try:
+        job = JOB_MANAGER.submit_livestream_analyze(tpath, idempotency_key=idem)
+        return {"ok": True, "cached": False, "pool": None, "job": job}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 class CreateLivestreamBatchReq(BaseModel):
     transcript: str
     num_topics: int = 5
+    selected_items: list[dict[str, Any]] | None = None
     idempotency_key: str | None = None
 
 
@@ -576,16 +688,36 @@ class CreateLivestreamBatchReq(BaseModel):
 def create_livestream_batch(req: CreateLivestreamBatchReq) -> dict[str, Any]:
     num = max(1, min(10, int(req.num_topics)))
     tpath = pathlib.Path(req.transcript).expanduser().resolve()
-    # Collect existing titles from the same livestream to prevent duplicate topics
+    # Collect existing titles & mother-topic angles from the same livestream to prevent duplicates / colliding variants
     exclude_titles: list[str] = []
     for d in _discover_run_dirs():
         s = _build_run_summary(d)
         if s.get("live_name") == tpath.parent.name and s.get("title_line1"):
             exclude_titles.append(f"{s['title_line1']} {s.get('title_line2', '')}".strip())
 
-    idem = req.idempotency_key or hashlib.sha256(f"batch:{tpath}:{num}:{len(exclude_titles)}".encode()).hexdigest()[:16]
+    _, existing_angles_by_topic = _collect_mother_usage(tpath)
+
+    if req.selected_items is not None:
+        sig = [
+            f"{(it.get('topic') or it).get('topic_id', '')}x{int(it.get('count') or 1)}"
+            for it in req.selected_items
+            if isinstance(it, dict)
+        ]
+        idem = req.idempotency_key or hashlib.sha256(
+            f"batch_sel:{tpath}:{','.join(sig)}:{len(exclude_titles)}".encode()
+        ).hexdigest()[:16]
+    else:
+        idem = req.idempotency_key or hashlib.sha256(f"batch:{tpath}:{num}:{len(exclude_titles)}".encode()).hexdigest()[:16]
+
     try:
-        job = JOB_MANAGER.submit_livestream_batch(tpath, num_topics=num, exclude_titles=exclude_titles, idempotency_key=idem)
+        job = JOB_MANAGER.submit_livestream_batch(
+            tpath,
+            num_topics=num,
+            exclude_titles=exclude_titles,
+            idempotency_key=idem,
+            selected_items=req.selected_items,
+            existing_angles_by_topic=existing_angles_by_topic,
+        )
         return {"ok": True, "job": job}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

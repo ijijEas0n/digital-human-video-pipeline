@@ -53,7 +53,7 @@
   "subtitle_style": {
     "font": "songti_bold",
     "font_size": 67,
-    "center_y": 1365
+    "center_y": 1178
   },
   "audio_mix": {
     "voice_gain_db": 0.0,

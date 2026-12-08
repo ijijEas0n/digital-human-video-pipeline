@@ -2,6 +2,7 @@
 """Persistent Job Queue, Crash/Restart Recovery, Livestream Batch Creation, and Auto-Produce Orchestrator."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pathlib
@@ -33,6 +34,61 @@ from .step_script_gen import (
 )
 from .studio_config import get_transcript_roots, load_studio_settings
 from .version_store import snapshot_current_to_version
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+POOLS_DIR = REPO_ROOT / "livestreams" / "_pools"
+
+VARIANT_ANGLES: list[tuple[str, str]] = [
+    (
+        "主线直击",
+        "以最具冲击力的反常识结论开场，直接拆清直播原话背后的高校/导师真实规则与核心判断标准。",
+    ),
+    (
+        "痛点避坑",
+        "从学生最容易踩的坑和沉没成本反面切入，用原话中的真实案例算清走弯路的代价，强警示感，严禁复用主线版的开场句式。",
+    ),
+    (
+        "实操破局",
+        "从具体受众（如双非、跨保或大一大二同学）的可执行破局顺序切入，强调时间节点与先后取舍，严禁复用前两版的标题和开头。",
+    ),
+]
+
+
+def get_pool_path(transcript_path: pathlib.Path) -> pathlib.Path:
+    tpath = transcript_path.resolve()
+    h = hashlib.sha256(str(tpath).encode("utf-8")).hexdigest()[:10]
+    slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", tpath.parent.name).strip("_")[:24] or "live"
+    return POOLS_DIR / f"{slug}_{h}.json"
+
+
+def load_livestream_pool(transcript_path: pathlib.Path) -> dict[str, Any] | None:
+    p = get_pool_path(transcript_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("topics"), list):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def save_livestream_pool(transcript_path: pathlib.Path, pool_data: dict[str, Any]) -> pathlib.Path:
+    POOLS_DIR.mkdir(parents=True, exist_ok=True)
+    p = get_pool_path(transcript_path)
+    atomic_write_json(p, pool_data)
+    return p
+
+
+def _validate_transcript_path(transcript_path: pathlib.Path) -> pathlib.Path:
+    tpath = transcript_path.resolve()
+    roots = [r.resolve() for r in get_transcript_roots()]
+    if not tpath.is_file() or not any(str(tpath).startswith(str(r)) for r in roots):
+        raise ValueError("所选直播文字稿不在允许的本地目录中或文件不存在")
+    if len(tpath.read_text(encoding="utf-8", errors="ignore").strip()) < 200:
+        raise ValueError("所选直播文字稿内容过短，无法提取有效原话依据")
+    return tpath
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -424,20 +480,162 @@ class StudioJobManager:
         th.start()
         return self.get_job(job_id) or {}
 
+    def get_active_analyze_job(self, transcript_path: pathlib.Path) -> dict[str, Any] | None:
+        tstr = str(transcript_path.resolve())
+        with self._lock:
+            for j in reversed(list(self._jobs.values())):
+                if (
+                    j.get("kind") == "livestream_analyze"
+                    and j.get("transcript_path") == tstr
+                    and j.get("status") in ("queued", "running")
+                ):
+                    return json.loads(json.dumps(j))
+        return None
+
+    def submit_livestream_analyze(
+        self,
+        transcript_path: pathlib.Path,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Analyze a livestream transcript adaptively into a persistent mother-topic pool (no script writing yet)."""
+        tpath = _validate_transcript_path(transcript_path)
+
+        with self._lock:
+            # Reuse in-flight analyze job for the same transcript
+            for j in self._jobs.values():
+                if (
+                    j.get("kind") == "livestream_analyze"
+                    and j.get("transcript_path") == str(tpath)
+                    and j.get("status") in ("queued", "running")
+                ):
+                    return json.loads(json.dumps(j))
+
+            job_id = f"analyze_{uuid.uuid4().hex[:8]}"
+            job = {
+                "job_id": job_id,
+                "kind": "livestream_analyze",
+                "live_name": tpath.parent.name,
+                "transcript_path": str(tpath),
+                "status": "queued",
+                "stage": "analyzing",
+                "progress_label": f"准备通读「{tpath.parent.name}」并拆解原始母料",
+                "pid": os.getpid(),
+                "idempotency_key": idempotency_key,
+                "started_at": utc_now_iso(),
+                "finished_at": None,
+                "topic_count": 0,
+                "est_cost_cny": 0.0,
+                "analyzed_at": None,
+                "error": None,
+                "logs": [],
+            }
+            self._jobs[job_id] = job
+            self._idempotency[idempotency_key] = job_id
+            self._persist_jobs_unlocked()
+
+        def _worker() -> None:
+            with self._sem:
+                try:
+                    self._update_job(
+                        job_id,
+                        status="running",
+                        stage="analyzing",
+                        progress_label=f"AI 正在通读「{tpath.parent.name}」拆解原始母料…",
+                    )
+
+                    def _on_progress(_done: int, _total: int, text: str) -> None:
+                        self._update_job(job_id, progress_label=text)
+
+                    tmp_out = POOLS_DIR / f"_work_{job_id}"
+                    mined = mine_topics_from_transcript(
+                        tpath,
+                        tmp_out,
+                        num_topics=None,
+                        progress_cb=_on_progress,
+                    )
+                    topics = mined.get("topics") or []
+                    if not topics:
+                        raise RuntimeError("本场直播未提取到具备足够事实依据的独立母料")
+
+                    analyzed_at = utc_now_iso()
+                    pool_doc = {
+                        "pool_id": get_pool_path(tpath).stem,
+                        "live_name": tpath.parent.name,
+                        "transcript_path": str(tpath),
+                        "transcript_lines": int(mined.get("transcript_lines") or 0),
+                        "analyzed_at": analyzed_at,
+                        "est_cost_cny": float(mined.get("est_cost_cny") or 0.0),
+                        "topics": topics,
+                    }
+                    save_livestream_pool(tpath, pool_doc)
+                    self._update_job(
+                        job_id,
+                        status="done",
+                        stage="done",
+                        topic_count=len(topics),
+                        est_cost_cny=pool_doc["est_cost_cny"],
+                        analyzed_at=analyzed_at,
+                        progress_label=f"分析完成：共拆出 {len(topics)} 个独立原始母料",
+                        finished_at=utc_now_iso(),
+                    )
+                except Exception as e:
+                    self._update_job(
+                        job_id,
+                        status="failed",
+                        error=str(e),
+                        progress_label=f"母料分析失败：{e}",
+                        finished_at=utc_now_iso(),
+                    )
+                finally:
+                    with self._lock:
+                        self._active_threads.pop(job_id, None)
+
+        th = threading.Thread(target=_worker, daemon=True)
+        with self._lock:
+            self._active_threads[job_id] = th
+        th.start()
+        return self.get_job(job_id) or {}
+
     def submit_livestream_batch(
         self,
         transcript_path: pathlib.Path,
         num_topics: int,
         exclude_titles: list[str],
         idempotency_key: str,
+        selected_items: list[dict[str, Any]] | None = None,
+        existing_angles_by_topic: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
-        """Mine topics from an existing livestream transcript and generate scripts one by one into review queue."""
-        tpath = transcript_path.resolve()
-        roots = [r.resolve() for r in get_transcript_roots()]
-        if not tpath.is_file() or not any(str(tpath).startswith(str(r)) for r in roots):
-            raise ValueError("所选直播文字稿不在允许的本地目录中或文件不存在")
-        if len(tpath.read_text(encoding="utf-8", errors="ignore").strip()) < 200:
-            raise ValueError("所选直播文字稿内容过短，无法提取有效原话依据")
+        """Generate scripts into review queue either from user-picked mother topics (with 1x/2x/3x derivatives) or legacy one-shot mine+write."""
+        tpath = _validate_transcript_path(transcript_path)
+
+        # Normalize user-picked mother topics & derivative counts (1..3 per mother topic)
+        expanded_plan: list[dict[str, Any]] | None = None
+        if selected_items is not None:
+            expanded_plan = []
+            for idx, item in enumerate(selected_items, start=1):
+                if not isinstance(item, dict):
+                    continue
+                topic_data = item.get("topic") if isinstance(item.get("topic"), dict) else item
+                cnt = max(1, min(3, int(item.get("count") or 1)))
+                mother_id = str(topic_data.get("topic_id") or f"topic_{idx:02d}").strip()
+                prior_angles = list((existing_angles_by_topic or {}).get(mother_id) or [])
+                prior_count = len(prior_angles)
+                for v_i in range(cnt):
+                    global_var_idx = prior_count + v_i  # 0-based total variant index for this mother topic
+                    angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
+                    expanded_plan.append({
+                        "topic": topic_data,
+                        "mother_topic_id": mother_id,
+                        "variant_index": global_var_idx + 1,
+                        "is_multi_variant": cnt > 1 or prior_count > 0,
+                        "angle_name": angle_name,
+                        "angle_desc": angle_desc,
+                    })
+            if not expanded_plan:
+                raise ValueError("请至少勾选 1 个原始母料再开始写稿")
+            effective_total = len(expanded_plan)
+        else:
+            effective_total = max(1, min(10, int(num_topics)))
 
         with self._lock:
             existing_jid = self._idempotency.get(idempotency_key)
@@ -455,10 +653,14 @@ class StudioJobManager:
                 "batch_id": batch_id,
                 "live_name": tpath.parent.name,
                 "transcript_path": str(tpath),
-                "num_topics": num_topics,
+                "num_topics": effective_total,
                 "status": "queued",
-                "stage": "mining",
-                "progress_label": "正在从直播中提炼选题",
+                "stage": "writing" if expanded_plan is not None else "mining",
+                "progress_label": (
+                    f"准备根据所选母料生成 {effective_total} 篇口播稿"
+                    if expanded_plan is not None
+                    else "正在从直播中提炼选题"
+                ),
                 "pid": os.getpid(),
                 "idempotency_key": idempotency_key,
                 "started_at": utc_now_iso(),
@@ -478,20 +680,48 @@ class StudioJobManager:
                 batch_dir = self.runs_root / batch_id
                 batch_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    self._update_job(job_id, status="running", stage="mining", progress_label=f"正在提炼「{tpath.parent.name}」的选题")
-                    mined = mine_topics_from_transcript(
-                        tpath,
-                        batch_dir / "_mined",
-                        num_topics=num_topics,
-                        exclude_titles=exclude_titles,
-                    )
-                    topics = mined.get("topics") or []
-                    if not topics:
-                        raise RuntimeError("未能从本场直播提取到有效选题")
+                    if expanded_plan is not None:
+                        work_items = expanded_plan
+                    else:
+                        self._update_job(job_id, status="running", stage="mining", progress_label=f"正在提炼「{tpath.parent.name}」的选题")
+                        mined = mine_topics_from_transcript(
+                            tpath,
+                            batch_dir / "_mined",
+                            num_topics=effective_total,
+                            exclude_titles=exclude_titles,
+                        )
+                        topics = mined.get("topics") or []
+                        if not topics:
+                            raise RuntimeError("未能从本场直播提取到有效选题")
+                        work_items = [
+                            {
+                                "topic": t,
+                                "mother_topic_id": str(t.get("topic_id") or f"topic_{i:02d}"),
+                                "variant_index": 1,
+                                "is_multi_variant": False,
+                                "angle_name": "主线直击",
+                                "angle_desc": "",
+                            }
+                            for i, t in enumerate(topics, start=1)
+                        ]
 
-                    total = len(topics)
-                    for idx, t in enumerate(topics, start=1):
-                        tid = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", str(t.get("topic_id") or f"topic_{idx:02d}"))[:28]
+                    # Track generated angles per mother_topic_id across this batch so 2nd/3rd derivatives never collide
+                    angles_tracker: dict[str, list[str]] = {
+                        k: list(v) for k, v in (existing_angles_by_topic or {}).items()
+                    }
+                    total = len(work_items)
+                    self._update_job(job_id, status="running", stage="writing", progress_label=f"正在生成第 1/{total} 篇口播稿")
+
+                    for idx, w in enumerate(work_items, start=1):
+                        t = w["topic"]
+                        mother_id = w["mother_topic_id"]
+                        var_idx = int(w["variant_index"])
+                        is_multi = bool(w["is_multi_variant"])
+                        angle_name = str(w.get("angle_name") or "")
+                        angle_desc = str(w.get("angle_desc") or "")
+
+                        base_slug = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff]+", "_", str(mother_id or f"topic_{idx:02d}"))[:24]
+                        tid = f"{base_slug}_c{var_idx}" if is_multi else base_slug
                         run_dir = batch_dir / tid
                         n = 2
                         while run_dir.exists():
@@ -499,18 +729,27 @@ class StudioJobManager:
                             n += 1
                         run_dir.mkdir(parents=True, exist_ok=True)
                         line_ranges = t.get("line_ranges") or []
-                        valid_pairs = [(int(p[0]), int(p[1])) for p in line_ranges if isinstance(p, list) and len(p) == 2]
+                        valid_pairs = [(int(p[0]), int(p[1])) for p in line_ranges if isinstance(p, (list, tuple)) and len(p) == 2]
                         evidence = _extract_transcript_excerpt(tpath, valid_pairs) if valid_pairs else ""
 
+                        mother_title = f"{t.get('title_line1', '')} {t.get('title_line2', '')}".strip()
                         source_meta = {
                             "transcript_path": str(tpath),
                             "live_name": tpath.parent.name,
                             "batch_id": batch_id,
                             "line_ranges": [list(p) for p in valid_pairs],
+                            "mother_topic_id": mother_id,
+                            "mother_title": mother_title,
+                            "variant_index": var_idx,
+                            "variant_angle": angle_name if is_multi else None,
                         }
                         brief = f"{t.get('title_line1', '')} / {t.get('title_line2', '')}\n钩子：{t.get('hook', '')}\n要点：{'；'.join(t.get('core_points') or [])}"
                         topic_obj = {
                             "topic_id": run_dir.name,
+                            "mother_topic_id": mother_id,
+                            "mother_title": mother_title,
+                            "variant_index": var_idx,
+                            "variant_angle": angle_name if is_multi else None,
                             "title_line1": t.get("title_line1", ""),
                             "title_line2": t.get("title_line2", ""),
                             "hook": t.get("hook", ""),
@@ -530,10 +769,11 @@ class StudioJobManager:
                             source=source_meta,
                             is_archived=False,
                         )
+                        angle_hint = f"（第 {var_idx} 创·{angle_name}）" if is_multi else ""
                         self._update_job(
                             job_id,
                             stage="writing",
-                            progress_label=f"正在生成第 {idx}/{total} 篇口播稿",
+                            progress_label=f"正在生成第 {idx}/{total} 篇口播稿{angle_hint}",
                         )
 
                         if len(evidence.strip()) < 30:
@@ -555,11 +795,20 @@ class StudioJobManager:
                             continue
 
                         try:
+                            prior_list = angles_tracker.setdefault(mother_id, [])
                             script = generate_script_three_stage(
                                 topic_brief=brief,
                                 evidence_quotes=evidence,
                                 out_run_dir=run_dir,
                                 profile=profile,
+                                variation_directive=(f"{angle_name}：{angle_desc}" if is_multi else None),
+                                existing_angles=(prior_list if prior_list else None),
+                            )
+                            # Record newly generated angle so subsequent derivatives of the same mother topic diverge cleanly
+                            gen_t = script.get("title_recommended") or {}
+                            first_seg = ((script.get("segments") or [{}])[0]).get("text", "")
+                            prior_list.append(
+                                f"标题《{gen_t.get('line1', '')} {gen_t.get('line2', '')}》｜开场：{first_seg[:36]}"
                             )
                             shash = compute_script_hash(script)
 

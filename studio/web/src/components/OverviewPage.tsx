@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   Archive,
+  ArrowLeft,
   Check,
+  ChevronDown,
   ChevronRight,
   Copy,
   FileText,
@@ -12,12 +14,21 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { api } from '../api'
-import type { BatchJob, ReviewStatus, RunSummary, TranscriptOption } from '../types'
+import type {
+  ActiveJobInfo,
+  BatchJob,
+  LivestreamPool,
+  MotherTopic,
+  ReviewStatus,
+  RunSummary,
+  TranscriptOption,
+} from '../types'
 
 type FilterTab = 'all' | 'script_pending' | 'producing' | 'video_pending' | 'approved' | 'failed' | 'archived'
 
@@ -101,9 +112,15 @@ export function OverviewPage({
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [createTab, setCreateTab] = useState<'select' | 'import'>('select')
+  const [modalStep, setModalStep] = useState<'pick_live' | 'analyzing' | 'pick_topics'>('pick_live')
   const [transcripts, setTranscripts] = useState<TranscriptOption[]>([])
   const [selectedTranscript, setSelectedTranscript] = useState('')
-  const [topicCount, setTopicCount] = useState(5)
+  const [currentPool, setCurrentPool] = useState<LivestreamPool | null>(null)
+  const [loadingPool, setLoadingPool] = useState(false)
+  const [analyzeJob, setAnalyzeJob] = useState<ActiveJobInfo | null>(null)
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null)
+  const [topicSelections, setTopicSelections] = useState<Record<string, { checked: boolean; count: number }>>({})
+  const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null)
   const [submittingBatch, setSubmittingBatch] = useState(false)
   const [importName, setImportName] = useState('')
   const [importText, setImportText] = useState('')
@@ -117,19 +134,108 @@ export function OverviewPage({
     setTimeout(() => setToast(null), 3200)
   }
 
+  const initSelectionsFromPool = (pool: LivestreamPool) => {
+    const hasUngenerated = pool.topics.some((t) => (t.generated_count ?? 0) === 0)
+    const next: Record<string, { checked: boolean; count: number }> = {}
+    for (const t of pool.topics) {
+      next[t.topic_id] = {
+        checked: hasUngenerated ? (t.generated_count ?? 0) === 0 : false,
+        count: 1,
+      }
+    }
+    setTopicSelections(next)
+    setExpandedEvidenceId(null)
+  }
+
+  const refreshTranscripts = async (preferPath?: string) => {
+    try {
+      const r = await api.listTranscripts()
+      const list = r.transcripts || []
+      setTranscripts(list)
+      if (preferPath) {
+        setSelectedTranscript(preferPath)
+      } else if (!selectedTranscript) {
+        const firstValid = list.find((t) => t.valid)
+        if (firstValid) setSelectedTranscript(firstValid.path)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   useEffect(() => {
     if (!createOpen) return
+    setModalStep('pick_live')
+    setAnalyzeError(null)
+    refreshTranscripts()
+  }, [createOpen])
+
+  // Load cached mother-topic pool whenever selected livestream changes
+  useEffect(() => {
+    if (!createOpen || !selectedTranscript) {
+      setCurrentPool(null)
+      return
+    }
+    let cancelled = false
+    setLoadingPool(true)
     api
-      .listTranscripts()
-      .then((r) => {
-        setTranscripts(r.transcripts || [])
-        const firstValid = (r.transcripts || []).find((t) => t.valid)
-        if (!selectedTranscript && firstValid) {
-          setSelectedTranscript(firstValid.path)
+      .getLivestreamPool(selectedTranscript)
+      .then((res) => {
+        if (cancelled) return
+        setCurrentPool(res.pool)
+        if (res.active_job && (res.active_job.status === 'queued' || res.active_job.status === 'running')) {
+          setAnalyzeJob(res.active_job)
+          setModalStep('analyzing')
         }
       })
-      .catch(() => {})
-  }, [createOpen])
+      .catch(() => {
+        if (!cancelled) setCurrentPool(null)
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPool(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [createOpen, selectedTranscript])
+
+  // Poll active analyze job until mother-topic pool is ready
+  useEffect(() => {
+    if (!createOpen || modalStep !== 'analyzing' || !analyzeJob?.job_id) return
+    if (analyzeJob.status === 'done' || analyzeJob.status === 'failed') return
+    let cancelled = false
+    const timer = window.setInterval(async () => {
+      try {
+        const j = await api.getJob(analyzeJob.job_id)
+        if (cancelled) return
+        setAnalyzeJob(j)
+        if (j.status === 'done') {
+          window.clearInterval(timer)
+          const res = await api.getLivestreamPool(selectedTranscript)
+          if (cancelled) return
+          if (res.pool) {
+            setCurrentPool(res.pool)
+            initSelectionsFromPool(res.pool)
+            setModalStep('pick_topics')
+            refreshTranscripts(selectedTranscript)
+          } else {
+            setAnalyzeError('分析完成但未能读取到母料池，请重试')
+          }
+        } else if (j.status === 'failed') {
+          window.clearInterval(timer)
+          setAnalyzeError(j.error || j.progress_label || '直播母料分析失败')
+        }
+      } catch (e) {
+        if (!cancelled) {
+          setAnalyzeError(e instanceof Error ? e.message : '轮询分析进度失败')
+        }
+      }
+    }, 1800)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [createOpen, modalStep, analyzeJob?.job_id, analyzeJob?.status, selectedTranscript])
 
   // Formal homepage counts NEVER include archived legacy runs
   const counts = useMemo(
@@ -191,20 +297,99 @@ export function OverviewPage({
     }
   }
 
-  const handleCreateBatch = async () => {
+  const selectedSummary = useMemo(() => {
+    const topics = currentPool?.topics || []
+    let motherCount = 0
+    let scriptCount = 0
+    let hasDerivatives = false
+    for (const t of topics) {
+      const sel = topicSelections[t.topic_id]
+      if (sel?.checked) {
+        motherCount += 1
+        const c = Math.max(1, Math.min(3, sel.count || 1))
+        scriptCount += c
+        if (c > 1) hasDerivatives = true
+      }
+    }
+    return { motherCount, scriptCount, hasDerivatives }
+  }, [currentPool, topicSelections])
+
+  const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
       flash('请先选择一场可用的直播文字稿')
       return
     }
+    setAnalyzeError(null)
+    try {
+      const res = await api.analyzeLivestream(selectedTranscript, force)
+      if (res.cached && res.pool) {
+        setCurrentPool(res.pool)
+        initSelectionsFromPool(res.pool)
+        setModalStep('pick_topics')
+        return
+      }
+      if (res.job) {
+        setAnalyzeJob(res.job)
+        setModalStep('analyzing')
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '启动直播分析失败')
+    }
+  }
+
+  const handleEnterCachedPool = () => {
+    if (!currentPool) return
+    initSelectionsFromPool(currentPool)
+    setModalStep('pick_topics')
+  }
+
+  const toggleTopicChecked = (topicId: string) => {
+    setTopicSelections((prev) => {
+      const cur = prev[topicId] || { checked: false, count: 1 }
+      return { ...prev, [topicId]: { ...cur, checked: !cur.checked } }
+    })
+  }
+
+  const setTopicDerivativeCount = (topicId: string, count: number) => {
+    setTopicSelections((prev) => ({
+      ...prev,
+      [topicId]: { checked: true, count },
+    }))
+  }
+
+  const selectAllTopics = (checked: boolean) => {
+    const topics = currentPool?.topics || []
+    setTopicSelections((prev) => {
+      const next: Record<string, { checked: boolean; count: number }> = {}
+      for (const t of topics) {
+        next[t.topic_id] = { checked, count: prev[t.topic_id]?.count || 1 }
+      }
+      return next
+    })
+  }
+
+  const handleCreateBatchFromPool = async () => {
+    if (!selectedTranscript || !currentPool) return
+    const items = currentPool.topics
+      .filter((t: MotherTopic) => topicSelections[t.topic_id]?.checked)
+      .map((t: MotherTopic) => ({
+        topic: t,
+        count: Math.max(1, Math.min(3, topicSelections[t.topic_id]?.count || 1)),
+      }))
+    if (items.length === 0) {
+      flash('请至少勾选 1 个原始母料')
+      return
+    }
+    const totalScripts = items.reduce((acc, it) => acc + it.count, 0)
     setSubmittingBatch(true)
     try {
-      await api.createLivestreamBatch(selectedTranscript, topicCount)
+      await api.createLivestreamBatch(selectedTranscript, totalScripts, items)
       setCreateOpen(false)
       setTab('all')
-      flash('已开始从直播提炼并批量写稿，完成后将逐条出现在待审文案中')
+      flash(`已开始生成 ${totalScripts} 篇口播稿（来自 ${items.length} 个母料），完成后将逐条出现在待审文案中`)
       onRefresh()
     } catch (e) {
-      flash(e instanceof Error ? e.message : '提交失败')
+      flash(e instanceof Error ? e.message : '提交写稿失败')
     } finally {
       setSubmittingBatch(false)
     }
@@ -230,7 +415,7 @@ export function OverviewPage({
       setImportText('')
       setImportFile(null)
       setCreateTab('select')
-      flash(`已添加直播「${added.live_name}」（${added.lines} 行），可直接开始提炼写稿`)
+      flash(`已添加直播「${added.live_name}」（${added.lines} 行），点下方按钮即可让 AI 拆解原始母料`)
     } catch (e) {
       flash(e instanceof Error ? e.message : '添加直播失败')
     } finally {
@@ -786,10 +971,30 @@ export function OverviewPage({
               exit={{ opacity: 0, scale: 0.96, y: 8 }}
               transition={{ duration: 0.18 }}
               onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-[460px] rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)]"
+              className={`w-full rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)] transition-[max-width] duration-200 ${
+                modalStep === 'pick_topics' ? 'max-w-[700px]' : 'max-w-[490px]'
+              }`}
             >
               <div className="flex items-center justify-between">
-                <h2 className="text-[16px] font-semibold text-[#141416]">从直播创作</h2>
+                <div className="flex items-center gap-2">
+                  {modalStep === 'pick_topics' && (
+                    <button
+                      type="button"
+                      onClick={() => setModalStep('pick_live')}
+                      className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-[#f2f2f4] px-2.5 text-[12px] font-medium text-[#52525b] hover:bg-[#e7e7eb] hover:text-[#141416]"
+                    >
+                      <ArrowLeft className="size-3.5" />
+                      换场次
+                    </button>
+                  )}
+                  <h2 className="text-[16px] font-semibold text-[#141416]">
+                    {modalStep === 'pick_topics'
+                      ? '挑选原始母料与衍生条数'
+                      : modalStep === 'analyzing'
+                        ? 'AI 正在拆解直播原始母料'
+                        : '从直播创作'}
+                  </h2>
+                </div>
                 <button
                   type="button"
                   onClick={() => setCreateOpen(false)}
@@ -799,166 +1004,453 @@ export function OverviewPage({
                 </button>
               </div>
 
-              {/* Dual Tab: Pick existing livestream OR Add a brand-new livestream */}
-              <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-[#f2f2f4] p-1">
-                <button
-                  type="button"
-                  onClick={() => setCreateTab('select')}
-                  className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
-                    createTab === 'select' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
-                  }`}
-                >
-                  选择已有直播 ({transcripts.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreateTab('import')}
-                  className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
-                    createTab === 'import' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
-                  }`}
-                >
-                  + 添加新直播
-                </button>
-              </div>
-
-              {createTab === 'select' ? (
+              {/* STEP 1: Pick or Import Livestream */}
+              {modalStep === 'pick_live' && (
                 <>
-                  <div className="mt-5 space-y-4">
-                    <div>
-                      <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择直播场次</label>
-                      {transcripts.length === 0 ? (
-                        <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
-                          暂无直播文稿，请切到「+ 添加新直播」上传或粘贴逐字稿
-                        </div>
-                      ) : (
-                        <select
-                          value={selectedTranscript}
-                          onChange={(e) => setSelectedTranscript(e.target.value)}
-                          className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
-                        >
-                          {transcripts.map((t) => (
-                            <option key={t.path} value={t.path} disabled={!t.valid}>
-                              {t.label}
-                              {!t.valid ? '（内容不足）' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-
-                    <div>
-                      <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">提炼并生成条数</label>
-                      <div className="grid grid-cols-3 gap-2">
-                        {[3, 5, 8].map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            onClick={() => setTopicCount(n)}
-                            className={`h-9 cursor-pointer rounded-xl border text-[13px] font-medium transition ${
-                              topicCount === n
-                                ? 'border-[#161618] bg-[#161618] text-white'
-                                : 'border-black/[0.09] bg-white text-[#52525b] hover:border-black/25'
-                            }`}
-                          >
-                            {n} 条
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-6 flex items-center justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setCreateOpen(false)}
-                      className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      disabled={submittingBatch || !selectedTranscript}
-                      onClick={handleCreateBatch}
-                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
-                    >
-                      {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
-                      开始提炼并写稿
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="mt-4 space-y-3.5">
-                    <div>
-                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">直播场次名称</label>
-                      <input
-                        value={importName}
-                        onChange={(e) => setImportName(e.target.value)}
-                        placeholder="如：12月保研专场_机械跨保"
-                        className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">
-                        上传直播逐字稿 / 字幕文件（支持 .txt / .srt / .md）
-                      </label>
-                      <label className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-black/[0.18] bg-[#f8f8f9] px-3.5 py-2.5 text-[12.5px] text-[#52525b] transition hover:border-[#161618] hover:bg-white">
-                        <span className="flex items-center gap-2 truncate">
-                          <Upload className="size-4 shrink-0 text-[#71717a]" />
-                          {importFile ? importFile.name : '点击选择本地文字稿或 SRT 字幕文件…'}
-                        </span>
-                        {importFile && (
-                          <span className="ml-2 shrink-0 font-mono text-[11px] text-[#71717a]">
-                            {(importFile.size / 1024).toFixed(1)} KB
-                          </span>
-                        )}
-                        <input
-                          type="file"
-                          accept=".txt,.srt,.md,.vtt,text/plain"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0] || null
-                            setImportFile(f)
-                            if (f && !importName.trim()) {
-                              setImportName(f.name.replace(/\.[^.]+$/, ''))
-                            }
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-[12px] font-medium text-[#52525b]">或直接粘贴直播逐字稿</label>
-                      <textarea
-                        rows={5}
-                        value={importText}
-                        onChange={(e) => setImportText(e.target.value)}
-                        placeholder="粘贴完整直播文字记录（自动清洗 SRT 时间戳与空行）…"
-                        className="w-full resize-none rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[12.5px] leading-relaxed text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="mt-5 flex items-center justify-end gap-2">
+                  <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-[#f2f2f4] p-1">
                     <button
                       type="button"
                       onClick={() => setCreateTab('select')}
-                      className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                      className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
+                        createTab === 'select' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
+                      }`}
                     >
-                      返回选择
+                      选择已有直播 ({transcripts.length})
                     </button>
                     <button
                       type="button"
-                      disabled={importingLive}
-                      onClick={handleImportTranscript}
-                      className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                      onClick={() => setCreateTab('import')}
+                      className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
+                        createTab === 'import' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
+                      }`}
                     >
-                      {importingLive && <Loader2 className="size-3.5 animate-spin" />}
-                      保存并选用该直播
+                      + 添加新直播
                     </button>
                   </div>
+
+                  {createTab === 'select' ? (
+                    <>
+                      <div className="mt-5 space-y-4">
+                        <div>
+                          <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择直播场次</label>
+                          {transcripts.length === 0 ? (
+                            <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
+                              暂无直播文稿，请切到「+ 添加新直播」上传或粘贴逐字稿
+                            </div>
+                          ) : (
+                            <select
+                              value={selectedTranscript}
+                              onChange={(e) => setSelectedTranscript(e.target.value)}
+                              className="h-10 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                            >
+                              {transcripts.map((t) => (
+                                <option key={t.path} value={t.path} disabled={!t.valid}>
+                                  {t.label}
+                                  {!t.valid ? '（内容不足）' : ''}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        {loadingPool ? (
+                          <div className="flex items-center gap-2 rounded-xl border border-black/[0.06] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
+                            <Loader2 className="size-3.5 animate-spin" />
+                            正在读取本场直播母料池状态…
+                          </div>
+                        ) : currentPool ? (
+                          <div className="rounded-xl border border-[#16a34a]/20 bg-[#f0fdf4]/70 px-4 py-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[13px] font-semibold text-[#166534]">
+                                已拆出 {currentPool.topics.length} 个独立原始母料
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleStartAnalyze(true)}
+                                className="flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium text-[#15803d] hover:bg-[#dcfce7]"
+                              >
+                                <RefreshCw className="size-3" />
+                                重新分析
+                              </button>
+                            </div>
+                            <p className="mt-1 text-[12px] leading-relaxed text-[#166534]/80">
+                              母料已存盘复用，可直接进入挑选要拍的母料，并指定单母料生成 1 创 / 2 创 / 3 创。
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="rounded-xl border border-black/[0.07] bg-[#f8f8f9] px-4 py-3 text-[12px] leading-relaxed text-[#52525b]">
+                            <p className="font-medium text-[#141416]">AI 先拆真实母料，再由你挑选生成条数</p>
+                            <p className="mt-1 text-[#71717a]">
+                              AI 会通读整场直播，按真实干货自动拆解所有独立母料（不硬凑条数、结果永久存盘）；拆完后你可以勾选母料，并对好母料选择 ×1 / ×2 / ×3 多角度衍生。
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-6 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCreateOpen(false)}
+                          className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                        >
+                          取消
+                        </button>
+                        {currentPool ? (
+                          <button
+                            type="button"
+                            onClick={handleEnterCachedPool}
+                            className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30]"
+                          >
+                            挑选母料（{currentPool.topics.length} 个）
+                            <ChevronRight className="size-3.5" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!selectedTranscript || loadingPool}
+                            onClick={() => handleStartAnalyze(false)}
+                            className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                          >
+                            <Sparkles className="size-3.5" />
+                            AI 分析原始母料
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="mt-4 space-y-3.5">
+                        <div>
+                          <label className="mb-1 block text-[12px] font-medium text-[#52525b]">直播场次名称</label>
+                          <input
+                            value={importName}
+                            onChange={(e) => setImportName(e.target.value)}
+                            placeholder="如：12月保研专场_机械跨保"
+                            className="h-9 w-full rounded-xl border border-black/[0.1] bg-[#f8f8f9] px-3 text-[13px] text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[12px] font-medium text-[#52525b]">
+                            上传直播逐字稿 / 字幕文件（支持 .txt / .srt / .md）
+                          </label>
+                          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-black/[0.18] bg-[#f8f8f9] px-3.5 py-2.5 text-[12.5px] text-[#52525b] transition hover:border-[#161618] hover:bg-white">
+                            <span className="flex items-center gap-2 truncate">
+                              <Upload className="size-4 shrink-0 text-[#71717a]" />
+                              {importFile ? importFile.name : '点击选择本地文字稿或 SRT 字幕文件…'}
+                            </span>
+                            {importFile && (
+                              <span className="ml-2 shrink-0 font-mono text-[11px] text-[#71717a]">
+                                {(importFile.size / 1024).toFixed(1)} KB
+                              </span>
+                            )}
+                            <input
+                              type="file"
+                              accept=".txt,.srt,.md,.vtt,text/plain"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0] || null
+                                setImportFile(f)
+                                if (f && !importName.trim()) {
+                                  setImportName(f.name.replace(/\.[^.]+$/, ''))
+                                }
+                              }}
+                            />
+                          </label>
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[12px] font-medium text-[#52525b]">或直接粘贴直播逐字稿</label>
+                          <textarea
+                            rows={5}
+                            value={importText}
+                            onChange={(e) => setImportText(e.target.value)}
+                            placeholder="粘贴完整直播文字记录（自动清洗 SRT 时间戳与空行）…"
+                            className="w-full resize-none rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[12.5px] leading-relaxed text-[#141416] outline-none focus:border-[#161618] focus:bg-white"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="mt-5 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCreateTab('select')}
+                          className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                        >
+                          返回选择
+                        </button>
+                        <button
+                          type="button"
+                          disabled={importingLive}
+                          onClick={handleImportTranscript}
+                          className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                        >
+                          {importingLive && <Loader2 className="size-3.5 animate-spin" />}
+                          保存并选用该直播
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </>
+              )}
+
+              {/* STEP 1.5: Analyzing Progress */}
+              {modalStep === 'analyzing' && (
+                <div className="mt-5">
+                  {analyzeError ? (
+                    <div className="rounded-2xl border border-[#dc2626]/20 bg-[#fef2f2] p-5">
+                      <div className="flex items-start gap-2.5 text-[#991b1b]">
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                        <div>
+                          <p className="text-[13.5px] font-semibold">直播母料分析未完成</p>
+                          <p className="mt-1 text-[12.5px] leading-relaxed text-[#b91c1c]">{analyzeError}</p>
+                        </div>
+                      </div>
+                      <div className="mt-4 flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnalyzeError(null)
+                            setModalStep('pick_live')
+                          }}
+                          className="h-8 cursor-pointer rounded-full px-3.5 text-[12.5px] font-medium text-[#52525b] hover:bg-white/80"
+                        >
+                          返回选择
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStartAnalyze(true)}
+                          className="h-8 cursor-pointer rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30]"
+                        >
+                          重试分析
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center rounded-2xl border border-black/[0.06] bg-[#f8f8f9] px-6 py-9 text-center">
+                      <div className="flex size-11 items-center justify-center rounded-2xl bg-[#161618] text-white shadow-sm">
+                        <Loader2 className="size-5 animate-spin" />
+                      </div>
+                      <p className="mt-4 text-[14px] font-semibold text-[#141416]">
+                        {analyzeJob?.progress_label || 'AI 正在通读整场直播并拆解原始母料…'}
+                      </p>
+                      <p className="mt-1.5 max-w-[360px] text-[12px] leading-relaxed text-[#71717a]">
+                        通常需要 20–60 秒（视直播长度而定）。分析出的原始母料将自动存盘，以后再次使用这场直播无需重复分析。
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* STEP 2: Mother-Topic Pool Selection + 1x / 2x / 3x Derivatives */}
+              {modalStep === 'pick_topics' && currentPool && (
+                <div className="mt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#f6f6f8] px-3.5 py-2.5 text-[12px]">
+                    <div className="flex items-center gap-2 text-[#52525b]">
+                      <span className="font-medium text-[#141416]">{currentPool.live_name}</span>
+                      <span>·</span>
+                      <span>共拆出 {currentPool.topics.length} 个独立原始母料</span>
+                      {currentPool.est_cost_cny > 0 && (
+                        <span className="hidden text-[#9a9aa2] sm:inline">
+                          （分析费 ¥{currentPool.est_cost_cny.toFixed(3)}）
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => selectAllTopics(true)}
+                        className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => selectAllTopics(false)}
+                        className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
+                      >
+                        清空
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStartAnalyze(true)}
+                        className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 font-medium text-[#71717a] hover:bg-white hover:text-[#141416]"
+                      >
+                        <RefreshCw className="size-3" />
+                        重新分析
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 max-h-[52vh] space-y-2.5 overflow-y-auto pr-1">
+                    {currentPool.topics.map((t, idx) => {
+                      const sel = topicSelections[t.topic_id] || { checked: false, count: 1 }
+                      const evOpen = expandedEvidenceId === t.topic_id
+                      const genCount = t.generated_count ?? 0
+                      return (
+                        <div
+                          key={t.topic_id}
+                          className={`rounded-2xl border p-3.5 transition ${
+                            sel.checked
+                              ? 'border-[#161618]/35 bg-[#fafafb] shadow-[0_2px_10px_-6px_rgba(0,0,0,0.12)]'
+                              : 'border-black/[0.08] bg-white hover:border-black/[0.16]'
+                          }`}
+                        >
+                          <div className="flex items-start gap-3">
+                            {/* Checkbox */}
+                            <button
+                              type="button"
+                              onClick={() => toggleTopicChecked(t.topic_id)}
+                              aria-label={`勾选母料 ${t.title_line1}`}
+                              className={`mt-0.5 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md border transition ${
+                                sel.checked
+                                  ? 'border-[#161618] bg-[#161618] text-white'
+                                  : 'border-black/20 bg-white hover:border-[#161618]'
+                              }`}
+                            >
+                              {sel.checked && <Check className="size-3.5 stroke-[2.5]" />}
+                            </button>
+
+                            {/* Topic Body */}
+                            <div
+                              className="min-w-0 flex-1 cursor-pointer"
+                              onClick={() => toggleTopicChecked(t.topic_id)}
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[11px] font-semibold text-[#9a9aa2]">
+                                  {String(idx + 1).padStart(2, '0')}
+                                </span>
+                                <span className="text-[13.5px] font-semibold text-[#141416]">
+                                  {t.title_line1}
+                                  {t.title_line2 ? ` · ${t.title_line2}` : ''}
+                                </span>
+                                {t.audience && (
+                                  <span className="rounded-full bg-[#efeff2] px-2 py-0.5 text-[10.5px] font-medium text-[#52525b]">
+                                    {t.audience}
+                                  </span>
+                                )}
+                                {genCount > 0 && (
+                                  <span
+                                    title={(t.generated_titles || []).join('\n')}
+                                    className="rounded-full bg-[#fef3c7] px-2 py-0.5 text-[10.5px] font-medium text-[#92400e]"
+                                  >
+                                    已产出 {genCount} 条
+                                  </span>
+                                )}
+                              </div>
+
+                              {(t.evidence_summary || t.hook) && (
+                                <p className="mt-1 text-[12px] leading-relaxed text-[#52525b]">
+                                  {t.evidence_summary || t.hook}
+                                </p>
+                              )}
+
+                              {t.core_points && t.core_points.length > 0 && (
+                                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-[#71717a]">
+                                  {t.core_points.slice(0, 3).map((pt, pi) => (
+                                    <span key={pi} className="inline-flex items-center gap-1">
+                                      <span className="size-1 rounded-full bg-[#a1a1aa]" />
+                                      {pt}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Derivative Count Selector: 1x / 2x / 3x */}
+                            <div className="flex shrink-0 flex-col items-end gap-1">
+                              <div
+                                className={`inline-flex rounded-lg border p-0.5 transition ${
+                                  sel.checked
+                                    ? 'border-black/[0.1] bg-[#f2f2f4]'
+                                    : 'border-black/[0.06] bg-[#f8f8f9] opacity-55'
+                                }`}
+                                title="同一原始母料可生成 1~3 条不同切入角度的口播稿（一创 / 二创 / 三创）"
+                              >
+                                {[1, 2, 3].map((n) => {
+                                  const active = sel.checked && sel.count === n
+                                  return (
+                                    <button
+                                      key={n}
+                                      type="button"
+                                      onClick={() => setTopicDerivativeCount(t.topic_id, n)}
+                                      className={`h-6 min-w-[30px] cursor-pointer rounded-md px-1.5 text-[11.5px] font-medium transition ${
+                                        active
+                                          ? 'bg-[#161618] text-white shadow-xs'
+                                          : 'text-[#52525b] hover:text-[#141416]'
+                                      }`}
+                                    >
+                                      ×{n}
+                                    </button>
+                                  )
+                                })}
+                              </div>
+                              <span className="text-[10.5px] text-[#9a9aa2]">
+                                {!sel.checked
+                                  ? '未选'
+                                  : sel.count === 1
+                                    ? '一创'
+                                    : sel.count === 2
+                                      ? '一+二创'
+                                      : '一/二/三创'}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Expandable verbatim transcript evidence */}
+                          {t.evidence_preview && (
+                            <div className="mt-2 pl-8">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedEvidenceId(evOpen ? null : t.topic_id)}
+                                className="flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[#71717a] hover:text-[#141416]"
+                              >
+                                <ChevronDown
+                                  className={`size-3 transition-transform ${evOpen ? 'rotate-180' : ''}`}
+                                />
+                                查看直播原话依据{t.source_line_count ? `（约 ${t.source_line_count} 行）` : ''}
+                              </button>
+                              {evOpen && (
+                                <div className="mt-1.5 rounded-xl bg-[#f3f3f5] px-3 py-2 text-[11.5px] leading-relaxed text-[#52525b]">
+                                  “{t.evidence_preview}”
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+
+                  {/* Sticky Modal Footer */}
+                  <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
+                    <div className="text-[12.5px] text-[#52525b]">
+                      已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 共生成{' '}
+                      <span className="font-semibold text-[#141416]">{selectedSummary.scriptCount}</span> 条口播稿
+                      {selectedSummary.hasDerivatives && (
+                        <span className="ml-1.5 text-[11.5px] text-[#71717a]">（自动区分角度防撞稿）</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCreateOpen(false)}
+                        className="h-9 cursor-pointer rounded-full px-4 text-[13px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submittingBatch || selectedSummary.scriptCount === 0}
+                        onClick={handleCreateBatchFromPool}
+                        className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
+                      >
+                        {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
+                        开始批量写稿（{selectedSummary.scriptCount} 条）
+                      </button>
+                    </div>
+                  </div>
+                </div>
               )}
             </motion.div>
           </motion.div>
