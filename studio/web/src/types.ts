@@ -22,9 +22,16 @@ export interface ActiveJobInfo {
   job_id: string
   kind?: string
   type?: string
+  live_name?: string
   status: 'queued' | 'running' | 'done' | 'failed' | 'needs_confirm'
   stage?: string
+  progress_pct?: number
   progress_label?: string
+  partial_topics?: MotherTopic[]
+  topic_count?: number
+  stream_chars?: number
+  elapsed_sec?: number
+  est_cost_cny?: number
   started_at?: string | null
   finished_at?: string | null
   error?: string | null

@@ -183,6 +183,98 @@ def atlas_chat_completion(
     raise RuntimeError(f"Atlas Cloud API call failed ({model}): {last_err}")
 
 
+def atlas_chat_completion_stream(
+    messages: list[dict[str, Any]],
+    model: str = "google/gemini-3.7-flash",
+    max_tokens: int = 12288,
+    temperature: float | None = 0.55,
+    timeout: int = 180,
+    on_chunk: Any | None = None,
+) -> dict[str, Any]:
+    """Stream Atlas Cloud Chat Completions over SSE so callers can incrementally parse outputs & report real progress."""
+    clear_proxy_env()
+    api_key = load_env_key(ATLAS_ENV, "ATLASCLOUD_API_KEY")
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    if temperature is not None:
+        body["temperature"] = temperature
+
+    req = urllib.request.Request(
+        ATLAS_API_URL,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "curl/8.7.1",
+        },
+        method="POST",
+    )
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    content_chars = 0
+    reasoning_chars = 0
+    usage: dict[str, Any] = {}
+
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                evt = json.loads(payload)
+            except Exception:
+                continue
+            if isinstance(evt.get("usage"), dict) and evt["usage"]:
+                usage = evt["usage"]
+            choices = evt.get("choices") or []
+            if not choices:
+                continue
+            delta = (choices[0] or {}).get("delta") or {}
+            c_delta = str(delta.get("content") or "")
+            r_delta = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+            if c_delta:
+                content_parts.append(c_delta)
+                content_chars += len(c_delta)
+            if r_delta:
+                reasoning_parts.append(r_delta)
+                reasoning_chars += len(r_delta)
+            if (c_delta or r_delta) and callable(on_chunk):
+                on_chunk(c_delta, r_delta, content_chars, reasoning_chars)
+
+    full_content = "".join(content_parts)
+    full_reasoning = "".join(reasoning_parts)
+    if not usage:
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        p_tok = int(prompt_chars / 2.2)
+        c_tok = int((len(full_content) + len(full_reasoning)) / 1.8)
+        usage = {"prompt_tokens": p_tok, "completion_tokens": c_tok, "estimated": True}
+    else:
+        p_tok = int(usage.get("prompt_tokens", 0))
+        c_tok = int(usage.get("completion_tokens", 0))
+
+    if "gemini-3.7-flash" in model or "gemini-3.8-flash" in model:
+        est_usd = (p_tok * 0.75 + c_tok * 3.75) / 1_000_000.0
+    else:
+        est_usd = (p_tok * 2.0 + c_tok * 10.0) / 1_000_000.0
+
+    return {
+        "content": full_content,
+        "reasoning": full_reasoning,
+        "usage": usage,
+        "est_cny": round(est_usd * 7.25, 5),
+        "model": model,
+        "provider": "atlascloud",
+    }
+
+
 def chat_json_provider(
     messages: list[dict[str, Any]],
     provider: str = "deepseek",

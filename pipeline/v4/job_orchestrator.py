@@ -518,7 +518,11 @@ class StudioJobManager:
                 "transcript_path": str(tpath),
                 "status": "queued",
                 "stage": "analyzing",
+                "progress_pct": 3,
                 "progress_label": f"准备通读「{tpath.parent.name}」并拆解原始母料",
+                "partial_topics": [],
+                "stream_chars": 0,
+                "elapsed_sec": 0.0,
                 "pid": os.getpid(),
                 "idempotency_key": idempotency_key,
                 "started_at": utc_now_iso(),
@@ -534,17 +538,34 @@ class StudioJobManager:
             self._persist_jobs_unlocked()
 
         def _worker() -> None:
+            t0 = time.monotonic()
             with self._sem:
                 try:
                     self._update_job(
                         job_id,
                         status="running",
                         stage="analyzing",
-                        progress_label=f"AI 正在通读「{tpath.parent.name}」拆解原始母料…",
+                        progress_pct=6,
+                        progress_label=f"正在准备「{tpath.parent.name}」全文数据…",
                     )
 
-                    def _on_progress(_done: int, _total: int, text: str) -> None:
-                        self._update_job(job_id, progress_label=text)
+                    def _on_progress(done: int, total: int, text: str) -> None:
+                        pct = int(max(5, min(96, round((done / max(1, total)) * 100))))
+                        with self._lock:
+                            j = self._jobs.get(job_id)
+                            if j:
+                                j["progress_pct"] = max(int(j.get("progress_pct") or 0), pct)
+                                j["progress_label"] = text
+                                j["elapsed_sec"] = round(time.monotonic() - t0, 1)
+
+                    def _on_partial_topic(_new_topic: dict[str, Any], all_topics: list[dict[str, Any]], stream_chars: int) -> None:
+                        with self._lock:
+                            j = self._jobs.get(job_id)
+                            if j:
+                                j["partial_topics"] = all_topics
+                                j["topic_count"] = len(all_topics)
+                                j["stream_chars"] = stream_chars
+                                j["elapsed_sec"] = round(time.monotonic() - t0, 1)
 
                     tmp_out = POOLS_DIR / f"_work_{job_id}"
                     mined = mine_topics_from_transcript(
@@ -552,6 +573,7 @@ class StudioJobManager:
                         tmp_out,
                         num_topics=None,
                         progress_cb=_on_progress,
+                        on_partial_topic=_on_partial_topic,
                     )
                     topics = mined.get("topics") or []
                     if not topics:
@@ -573,9 +595,12 @@ class StudioJobManager:
                         job_id,
                         status="done",
                         stage="done",
+                        progress_pct=100,
+                        partial_topics=topics,
                         topic_count=len(topics),
                         est_cost_cny=pool_doc["est_cost_cny"],
                         analyzed_at=analyzed_at,
+                        elapsed_sec=round(time.monotonic() - t0, 1),
                         progress_label=f"分析完成：共拆出 {len(topics)} 个独立原始母料",
                         finished_at=utc_now_iso(),
                     )
@@ -584,6 +609,7 @@ class StudioJobManager:
                         job_id,
                         status="failed",
                         error=str(e),
+                        elapsed_sec=round(time.monotonic() - t0, 1),
                         progress_label=f"母料分析失败：{e}",
                         finished_at=utc_now_iso(),
                     )

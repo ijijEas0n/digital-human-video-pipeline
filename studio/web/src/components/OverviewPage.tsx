@@ -119,6 +119,8 @@ export function OverviewPage({
   const [loadingPool, setLoadingPool] = useState(false)
   const [analyzeJob, setAnalyzeJob] = useState<ActiveJobInfo | null>(null)
   const [analyzeError, setAnalyzeError] = useState<string | null>(null)
+  const [liveTopics, setLiveTopics] = useState<MotherTopic[]>([])
+  const [analyzeElapsed, setAnalyzeElapsed] = useState(0)
   const [topicSelections, setTopicSelections] = useState<Record<string, { checked: boolean; count: number }>>({})
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null)
   const [submittingBatch, setSubmittingBatch] = useState(false)
@@ -134,17 +136,38 @@ export function OverviewPage({
     setTimeout(() => setToast(null), 3200)
   }
 
-  const initSelectionsFromPool = (pool: LivestreamPool) => {
+  const initSelectionsFromPool = (pool: LivestreamPool, preserveExisting = false) => {
     const hasUngenerated = pool.topics.some((t) => (t.generated_count ?? 0) === 0)
-    const next: Record<string, { checked: boolean; count: number }> = {}
-    for (const t of pool.topics) {
-      next[t.topic_id] = {
-        checked: hasUngenerated ? (t.generated_count ?? 0) === 0 : false,
-        count: 1,
+    setTopicSelections((prev) => {
+      const next: Record<string, { checked: boolean; count: number }> = {}
+      for (const t of pool.topics) {
+        if (preserveExisting && prev[t.topic_id]) {
+          next[t.topic_id] = prev[t.topic_id]
+        } else {
+          next[t.topic_id] = {
+            checked: hasUngenerated ? (t.generated_count ?? 0) === 0 : false,
+            count: 1,
+          }
+        }
       }
-    }
-    setTopicSelections(next)
-    setExpandedEvidenceId(null)
+      return next
+    })
+    if (!preserveExisting) setExpandedEvidenceId(null)
+  }
+
+  const mergeStreamedTopics = (topics: MotherTopic[]) => {
+    setLiveTopics(topics)
+    setTopicSelections((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const t of topics) {
+        if (!next[t.topic_id]) {
+          next[t.topic_id] = { checked: true, count: 1 }
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
   }
 
   const refreshTranscripts = async (preferPath?: string) => {
@@ -185,6 +208,7 @@ export function OverviewPage({
         setCurrentPool(res.pool)
         if (res.active_job && (res.active_job.status === 'queued' || res.active_job.status === 'running')) {
           setAnalyzeJob(res.active_job)
+          mergeStreamedTopics(res.active_job.partial_topics || [])
           setModalStep('analyzing')
         }
       })
@@ -199,29 +223,51 @@ export function OverviewPage({
     }
   }, [createOpen, selectedTranscript])
 
-  // Poll active analyze job until mother-topic pool is ready
+  // Live elapsed-second ticker while streaming analysis is running
   useEffect(() => {
-    if (!createOpen || modalStep !== 'analyzing' || !analyzeJob?.job_id) return
-    if (analyzeJob.status === 'done' || analyzeJob.status === 'failed') return
+    if (!createOpen || modalStep !== 'analyzing' || analyzeError) return
+    const startedMs = analyzeJob?.started_at ? Date.parse(analyzeJob.started_at) : Date.now()
+    const syncTick = () => {
+      const sec = Math.max(0, Math.floor((Date.now() - (Number.isFinite(startedMs) ? startedMs : Date.now())) / 1000))
+      setAnalyzeElapsed(sec)
+    }
+    syncTick()
+    const iv = window.setInterval(syncTick, 1000)
+    return () => window.clearInterval(iv)
+  }, [createOpen, modalStep, analyzeError, analyzeJob?.job_id, analyzeJob?.started_at])
+
+  // Poll active analyze job every 650ms for real progress bar + live streamed mother topics
+  // IMPORTANT: Do NOT include analyzeJob.status in deps, otherwise setAnalyzeJob(done) cancels the transition!
+  useEffect(() => {
+    const jid = analyzeJob?.job_id
+    if (!createOpen || modalStep !== 'analyzing' || !jid) return
     let cancelled = false
-    const timer = window.setInterval(async () => {
+    let finished = false
+
+    const pollOnce = async () => {
+      if (cancelled || finished) return
       try {
-        const j = await api.getJob(analyzeJob.job_id)
+        const j = await api.getJob(jid)
         if (cancelled) return
         setAnalyzeJob(j)
+        if (Array.isArray(j.partial_topics) && j.partial_topics.length > 0) {
+          mergeStreamedTopics(j.partial_topics)
+        }
         if (j.status === 'done') {
+          finished = true
           window.clearInterval(timer)
           const res = await api.getLivestreamPool(selectedTranscript)
           if (cancelled) return
           if (res.pool) {
             setCurrentPool(res.pool)
-            initSelectionsFromPool(res.pool)
+            initSelectionsFromPool(res.pool, true)
             setModalStep('pick_topics')
             refreshTranscripts(selectedTranscript)
           } else {
             setAnalyzeError('分析完成但未能读取到母料池，请重试')
           }
         } else if (j.status === 'failed') {
+          finished = true
           window.clearInterval(timer)
           setAnalyzeError(j.error || j.progress_label || '直播母料分析失败')
         }
@@ -230,12 +276,15 @@ export function OverviewPage({
           setAnalyzeError(e instanceof Error ? e.message : '轮询分析进度失败')
         }
       }
-    }, 1800)
+    }
+
+    pollOnce()
+    const timer = window.setInterval(pollOnce, 650)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [createOpen, modalStep, analyzeJob?.job_id, analyzeJob?.status, selectedTranscript])
+  }, [createOpen, modalStep, analyzeJob?.job_id, selectedTranscript])
 
   // Formal homepage counts NEVER include archived legacy runs
   const counts = useMemo(
@@ -297,12 +346,16 @@ export function OverviewPage({
     }
   }
 
+  const displayedTopics = useMemo(
+    () => (modalStep === 'analyzing' ? liveTopics : currentPool?.topics || []),
+    [modalStep, liveTopics, currentPool]
+  )
+
   const selectedSummary = useMemo(() => {
-    const topics = currentPool?.topics || []
     let motherCount = 0
     let scriptCount = 0
     let hasDerivatives = false
-    for (const t of topics) {
+    for (const t of displayedTopics) {
       const sel = topicSelections[t.topic_id]
       if (sel?.checked) {
         motherCount += 1
@@ -312,7 +365,7 @@ export function OverviewPage({
       }
     }
     return { motherCount, scriptCount, hasDerivatives }
-  }, [currentPool, topicSelections])
+  }, [displayedTopics, topicSelections])
 
   const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
@@ -324,11 +377,15 @@ export function OverviewPage({
       const res = await api.analyzeLivestream(selectedTranscript, force)
       if (res.cached && res.pool) {
         setCurrentPool(res.pool)
-        initSelectionsFromPool(res.pool)
+        initSelectionsFromPool(res.pool, false)
         setModalStep('pick_topics')
         return
       }
       if (res.job) {
+        setLiveTopics(res.job.partial_topics || [])
+        setTopicSelections({})
+        setExpandedEvidenceId(null)
+        setAnalyzeElapsed(0)
         setAnalyzeJob(res.job)
         setModalStep('analyzing')
       }
@@ -972,7 +1029,7 @@ export function OverviewPage({
               transition={{ duration: 0.18 }}
               onClick={(e) => e.stopPropagation()}
               className={`w-full rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)] transition-[max-width] duration-200 ${
-                modalStep === 'pick_topics' ? 'max-w-[700px]' : 'max-w-[490px]'
+                modalStep === 'pick_topics' || modalStep === 'analyzing' ? 'max-w-[700px]' : 'max-w-[490px]'
               }`}
             >
               <div className="flex items-center justify-between">
@@ -1194,102 +1251,131 @@ export function OverviewPage({
                 </>
               )}
 
-              {/* STEP 1.5: Analyzing Progress */}
-              {modalStep === 'analyzing' && (
-                <div className="mt-5">
-                  {analyzeError ? (
-                    <div className="rounded-2xl border border-[#dc2626]/20 bg-[#fef2f2] p-5">
-                      <div className="flex items-start gap-2.5 text-[#991b1b]">
-                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                        <div>
-                          <p className="text-[13.5px] font-semibold">直播母料分析未完成</p>
-                          <p className="mt-1 text-[12.5px] leading-relaxed text-[#b91c1c]">{analyzeError}</p>
+              {/* STEP 1.5 & STEP 2 UNIFIED: Live Streaming Progress + Mother-Topic Pool Selection */}
+              {(modalStep === 'analyzing' || (modalStep === 'pick_topics' && currentPool)) && (
+                <div className="mt-4">
+                  {/* Live Progress Bar Banner (while streaming) OR Completed Pool Header */}
+                  {modalStep === 'analyzing' ? (
+                    analyzeError ? (
+                      <div className="rounded-2xl border border-[#dc2626]/20 bg-[#fef2f2] p-4">
+                        <div className="flex items-start gap-2.5 text-[#991b1b]">
+                          <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                          <div>
+                            <p className="text-[13.5px] font-semibold">直播母料分析未完成</p>
+                            <p className="mt-1 text-[12.5px] leading-relaxed text-[#b91c1c]">{analyzeError}</p>
+                          </div>
+                        </div>
+                        <div className="mt-3 flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAnalyzeError(null)
+                              setModalStep('pick_live')
+                            }}
+                            className="h-8 cursor-pointer rounded-full px-3.5 text-[12.5px] font-medium text-[#52525b] hover:bg-white/80"
+                          >
+                            返回选择
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartAnalyze(true)}
+                            className="h-8 cursor-pointer rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30]"
+                          >
+                            重试分析
+                          </button>
                         </div>
                       </div>
-                      <div className="mt-4 flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAnalyzeError(null)
-                            setModalStep('pick_live')
-                          }}
-                          className="h-8 cursor-pointer rounded-full px-3.5 text-[12.5px] font-medium text-[#52525b] hover:bg-white/80"
-                        >
-                          返回选择
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleStartAnalyze(true)}
-                          className="h-8 cursor-pointer rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30]"
-                        >
-                          重试分析
-                        </button>
-                      </div>
-                    </div>
+                    ) : (
+                      (() => {
+                        const rawPct = analyzeJob?.progress_pct ?? 8
+                        // Gentle real-time floor while waiting for Gemini's first token so progress never feels frozen
+                        const visualPct = Math.min(96, Math.max(rawPct, Math.min(26, 8 + Math.floor(analyzeElapsed * 1.1))))
+                        const elapsedDisplay = Math.max(analyzeElapsed, Math.floor(analyzeJob?.elapsed_sec || 0))
+                        return (
+                          <div className="rounded-2xl border border-black/[0.07] bg-[#f6f6f8] px-4 py-3.5">
+                            <div className="flex items-center justify-between gap-3 text-[12.5px]">
+                              <div className="flex min-w-0 items-center gap-2 font-medium text-[#141416]">
+                                <Loader2 className="size-3.5 shrink-0 animate-spin text-[#161618]" />
+                                <span className="truncate">
+                                  {analyzeJob?.progress_label || 'Gemini 正在全文通读整场直播…'}
+                                </span>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-2.5 font-mono text-[11.5px] text-[#52525b]">
+                                <span>已耗时 {elapsedDisplay}s</span>
+                                <span className="font-semibold text-[#141416]">{visualPct}%</span>
+                              </div>
+                            </div>
+                            <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.08]">
+                              <div
+                                className="h-full rounded-full bg-[#161618] transition-all duration-300 ease-out"
+                                style={{ width: `${visualPct}%` }}
+                              />
+                            </div>
+                            <div className="mt-2 flex items-center justify-between text-[11px] text-[#71717a]">
+                              <span>
+                                {liveTopics.length > 0
+                                  ? `已实时摆出 ${liveTopics.length} 个母料，边出边看即可提前勾选`
+                                  : 'Gemini 正在通读整场直播，拆出第 1 个母料后会立刻显示在下方…'}
+                              </span>
+                              <span>自动存盘 · 下次秒开</span>
+                            </div>
+                          </div>
+                        )
+                      })()
+                    )
                   ) : (
-                    <div className="flex flex-col items-center rounded-2xl border border-black/[0.06] bg-[#f8f8f9] px-6 py-9 text-center">
-                      <div className="flex size-11 items-center justify-center rounded-2xl bg-[#161618] text-white shadow-sm">
-                        <Loader2 className="size-5 animate-spin" />
+                    currentPool && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#f6f6f8] px-3.5 py-2.5 text-[12px]">
+                        <div className="flex items-center gap-2 text-[#52525b]">
+                          <span className="font-medium text-[#141416]">{currentPool.live_name}</span>
+                          <span>·</span>
+                          <span>共拆出 {currentPool.topics.length} 个独立原始母料</span>
+                          {currentPool.est_cost_cny > 0 && (
+                            <span className="hidden text-[#9a9aa2] sm:inline">
+                              （分析费 ¥{currentPool.est_cost_cny.toFixed(3)}）
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => selectAllTopics(true)}
+                            className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
+                          >
+                            全选
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => selectAllTopics(false)}
+                            className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
+                          >
+                            清空
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartAnalyze(true)}
+                            className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 font-medium text-[#71717a] hover:bg-white hover:text-[#141416]"
+                          >
+                            <RefreshCw className="size-3" />
+                            重新分析
+                          </button>
+                        </div>
                       </div>
-                      <p className="mt-4 text-[14px] font-semibold text-[#141416]">
-                        {analyzeJob?.progress_label || 'AI 正在通读整场直播并拆解原始母料…'}
-                      </p>
-                      <p className="mt-1.5 max-w-[360px] text-[12px] leading-relaxed text-[#71717a]">
-                        通常需要 20–60 秒（视直播长度而定）。分析出的原始母料将自动存盘，以后再次使用这场直播无需重复分析。
-                      </p>
-                    </div>
+                    )
                   )}
-                </div>
-              )}
 
-              {/* STEP 2: Mother-Topic Pool Selection + 1x / 2x / 3x Derivatives */}
-              {modalStep === 'pick_topics' && currentPool && (
-                <div className="mt-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#f6f6f8] px-3.5 py-2.5 text-[12px]">
-                    <div className="flex items-center gap-2 text-[#52525b]">
-                      <span className="font-medium text-[#141416]">{currentPool.live_name}</span>
-                      <span>·</span>
-                      <span>共拆出 {currentPool.topics.length} 个独立原始母料</span>
-                      {currentPool.est_cost_cny > 0 && (
-                        <span className="hidden text-[#9a9aa2] sm:inline">
-                          （分析费 ¥{currentPool.est_cost_cny.toFixed(3)}）
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => selectAllTopics(true)}
-                        className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
-                      >
-                        全选
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => selectAllTopics(false)}
-                        className="cursor-pointer rounded-full px-2.5 py-0.5 font-medium text-[#52525b] hover:bg-white hover:text-[#141416]"
-                      >
-                        清空
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleStartAnalyze(true)}
-                        className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 font-medium text-[#71717a] hover:bg-white hover:text-[#141416]"
-                      >
-                        <RefreshCw className="size-3" />
-                        重新分析
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 max-h-[52vh] space-y-2.5 overflow-y-auto pr-1">
-                    {currentPool.topics.map((t, idx) => {
+                  {/* Live-Streamed / Completed Mother-Topic Cards */}
+                  <div className="mt-3 max-h-[50vh] space-y-2.5 overflow-y-auto pr-1">
+                    {displayedTopics.map((t, idx) => {
                       const sel = topicSelections[t.topic_id] || { checked: false, count: 1 }
                       const evOpen = expandedEvidenceId === t.topic_id
                       const genCount = t.generated_count ?? 0
                       return (
-                        <div
+                        <motion.div
                           key={t.topic_id}
+                          initial={{ opacity: 0, y: 8 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          transition={{ duration: 0.2 }}
                           className={`rounded-2xl border p-3.5 transition ${
                             sel.checked
                               ? 'border-[#161618]/35 bg-[#fafafb] shadow-[0_2px_10px_-6px_rgba(0,0,0,0.12)]'
@@ -1417,9 +1503,31 @@ export function OverviewPage({
                               )}
                             </div>
                           )}
-                        </div>
+                        </motion.div>
                       )
                     })}
+
+                    {/* Streaming Skeleton Placeholders while still analyzing */}
+                    {modalStep === 'analyzing' && !analyzeError && (
+                      <>
+                        {Array.from({ length: displayedTopics.length === 0 ? 2 : 1 }).map((_, si) => (
+                          <div
+                            key={`skel-${si}`}
+                            className="animate-pulse rounded-2xl border border-dashed border-black/[0.08] bg-[#fafafa] p-3.5"
+                          >
+                            <div className="flex items-start gap-3">
+                              <div className="mt-0.5 size-5 rounded-md bg-black/[0.07]" />
+                              <div className="flex-1 space-y-2">
+                                <div className="h-3.5 w-3/5 rounded bg-black/[0.08]" />
+                                <div className="h-3 w-11/12 rounded bg-black/[0.05]" />
+                                <div className="h-2.5 w-2/3 rounded bg-black/[0.04]" />
+                              </div>
+                              <div className="h-7 w-24 rounded-lg bg-black/[0.06]" />
+                            </div>
+                          </div>
+                        ))}
+                      </>
+                    )}
                   </div>
 
                   {/* Sticky Modal Footer */}
@@ -1441,12 +1549,14 @@ export function OverviewPage({
                       </button>
                       <button
                         type="button"
-                        disabled={submittingBatch || selectedSummary.scriptCount === 0}
+                        disabled={modalStep === 'analyzing' || submittingBatch || selectedSummary.scriptCount === 0}
                         onClick={handleCreateBatchFromPool}
                         className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[13px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-45"
                       >
-                        {submittingBatch && <Loader2 className="size-3.5 animate-spin" />}
-                        开始批量写稿（{selectedSummary.scriptCount} 条）
+                        {(modalStep === 'analyzing' || submittingBatch) && <Loader2 className="size-3.5 animate-spin" />}
+                        {modalStep === 'analyzing'
+                          ? `拆解中（已出 ${liveTopics.length} 个）`
+                          : `开始批量写稿（${selectedSummary.scriptCount} 条）`}
                       </button>
                     </div>
                   </div>

@@ -16,7 +16,12 @@ from .common import (
     set_step_status,
     validate_script_dict,
 )
-from .deepseek_client import chat_json, chat_json_provider
+from .deepseek_client import (
+    atlas_chat_completion_stream,
+    chat_json,
+    chat_json_provider,
+    extract_json_object,
+)
 from .studio_config import load_studio_settings
 
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
@@ -62,6 +67,112 @@ def _extract_transcript_excerpt(transcript_path: pathlib.Path, line_ranges: list
     return "\n\n---\n\n".join(chunks)
 
 
+class _IncrementalTopicsParser:
+    """Incrementally extracts completed topic dicts from a streaming JSON payload like {"topics":[{...},{...}]}."""
+
+    def __init__(self) -> None:
+        self.buf = ""
+        self._array_start: int | None = None
+        self._scan_pos = 0
+        self._in_str = False
+        self._escape = False
+        self._depth = 0
+        self._obj_start: int | None = None
+        self._array_done = False
+
+    def feed(self, delta: str) -> list[dict[str, Any]]:
+        if not delta:
+            return []
+        self.buf += delta
+        if self._array_done:
+            return []
+        out: list[dict[str, Any]] = []
+        if self._array_start is None:
+            m = re.search(r'"topics"\s*:\s*\[', self.buf)
+            if not m:
+                return []
+            self._array_start = m.end()
+            self._scan_pos = self._array_start
+
+        i = self._scan_pos
+        n = len(self.buf)
+        while i < n:
+            ch = self.buf[i]
+            if self._in_str:
+                if self._escape:
+                    self._escape = False
+                elif ch == "\\":
+                    self._escape = True
+                elif ch == '"':
+                    self._in_str = False
+            else:
+                if ch == '"':
+                    self._in_str = True
+                elif ch == "{":
+                    if self._depth == 0:
+                        self._obj_start = i
+                    self._depth += 1
+                elif ch == "}":
+                    if self._depth > 0:
+                        self._depth -= 1
+                        if self._depth == 0 and self._obj_start is not None:
+                            raw_obj = self.buf[self._obj_start : i + 1]
+                            self._obj_start = None
+                            try:
+                                parsed = json.loads(raw_obj)
+                                if isinstance(parsed, dict):
+                                    out.append(parsed)
+                            except Exception:
+                                pass
+                elif ch == "]" and self._depth == 0:
+                    self._array_done = True
+                    i += 1
+                    break
+            i += 1
+        self._scan_pos = i
+        return out
+
+
+def _normalize_mother_topic(
+    t: dict[str, Any],
+    transcript_path: pathlib.Path,
+    total_lines: int,
+    seq_idx: int,
+) -> dict[str, Any] | None:
+    if not isinstance(t, dict):
+        return None
+    raw_ranges = t.get("line_ranges") or []
+    valid_pairs: list[tuple[int, int]] = []
+    for pair in raw_ranges:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            try:
+                a, b = int(pair[0]), int(pair[1])
+                if a > b:
+                    a, b = b, a
+                a = max(1, min(total_lines, a))
+                b = max(a, min(total_lines, b))
+                valid_pairs.append((a, b))
+            except Exception:
+                continue
+    excerpt = _extract_transcript_excerpt(transcript_path, valid_pairs) if valid_pairs else ""
+    if len(excerpt.strip()) < 30:
+        return None
+    plain_preview = re.sub(r"^L\d+:\s*", "", excerpt, flags=re.MULTILINE).replace("\n---\n", " … ").replace("\n", " ").strip()
+    line_count = sum(b - a + 1 for a, b in valid_pairs)
+    return {
+        "topic_id": f"topic_{seq_idx:02d}",
+        "title_line1": str(t.get("title_line1") or "").strip(),
+        "title_line2": str(t.get("title_line2") or "").strip(),
+        "hook": str(t.get("hook") or "").strip(),
+        "evidence_summary": str(t.get("evidence_summary") or "").strip(),
+        "core_points": [str(x).strip() for x in (t.get("core_points") or []) if str(x).strip()][:5],
+        "audience": str(t.get("audience") or "").strip(),
+        "line_ranges": [list(p) for p in valid_pairs],
+        "source_line_count": line_count,
+        "evidence_preview": plain_preview[:220] + ("…" if len(plain_preview) > 220 else ""),
+    }
+
+
 def mine_topics_from_transcript(
     transcript_path: pathlib.Path,
     out_dir: pathlib.Path,
@@ -69,9 +180,10 @@ def mine_topics_from_transcript(
     chunk_lines: int = 550,
     exclude_titles: list[str] | None = None,
     progress_cb: Any | None = None,
+    on_partial_topic: Any | None = None,
 ) -> dict[str, Any]:
-    """Grounded mother-topic mining: prefers full-context single-pass Gemini 3.7 Flash (no hard 550-line chopping),
-    with automatic overlapped chunking for ultra-long streams or fallback to DeepSeek."""
+    """Grounded mother-topic mining: prefers streaming full-context single-pass Gemini 3.7 Flash
+    so each discovered mother topic appears live in the UI as soon as Gemini finishes writing it."""
     out_dir.mkdir(parents=True, exist_ok=True)
     lines = transcript_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     total_lines = len(lines)
@@ -105,14 +217,15 @@ def mine_topics_from_transcript(
     )
 
     synthesized: dict[str, Any] | None = None
+    streamed_clean_topics: list[dict[str, Any]] = []
     actual_provider = miner_provider
     actual_model = miner_model
     mining_mode = "full_context"
 
     if use_full_context:
         if callable(progress_cb):
-            progress_cb(0, 1, f"Gemini 正在全文通读整场直播（共 {total_lines} 行），直接拆解原始母料…")
-        print(f"[mine] Full-context single-pass via {miner_provider}:{miner_model} on {transcript_path.name} ({total_lines} lines, {len(numbered_full)} chars)...", flush=True)
+            progress_cb(8, 100, f"正在将整场直播（{total_lines} 行）送入 Gemini 通读…")
+        print(f"[mine] Full-context streaming via {miner_provider}:{miner_model} on {transcript_path.name} ({total_lines} lines, {len(numbered_full)} chars)...", flush=True)
         full_prompt = (
             "你是教育/保研垂类顶级短视频内容总监。下面是一场真实主播直播的**完整带行号转写**（从头到尾未截断）。\n"
             "请你从全局视角通读整场直播，把它拆解成一份高质量、可供后续一创/二创/三创的「原始话题母料池」。\n"
@@ -127,22 +240,52 @@ def mine_topics_from_transcript(
             f"完整直播转写（共 {total_lines} 行）：\n{numbered_full}"
         )
         try:
-            synthesized, meta_full = chat_json_provider(
+            parser = _IncrementalTopicsParser()
+            last_report_ts = 0.0
+
+            def _on_chunk(c_delta: str, r_delta: str, c_chars: int, r_chars: int) -> None:
+                nonlocal last_report_ts
+                new_objs = parser.feed(c_delta) if c_delta else []
+                for raw_obj in new_objs:
+                    clean_t = _normalize_mother_topic(raw_obj, transcript_path, total_lines, len(streamed_clean_topics) + 1)
+                    if clean_t is not None:
+                        streamed_clean_topics.append(clean_t)
+                        if callable(on_partial_topic):
+                            on_partial_topic(clean_t, list(streamed_clean_topics), c_chars)
+                now = time.monotonic()
+                if new_objs or (now - last_report_ts >= 0.35):
+                    last_report_ts = now
+                    if callable(progress_cb):
+                        if len(streamed_clean_topics) > 0:
+                            pct = min(94, 30 + len(streamed_clean_topics) * 7 + int(c_chars / 350))
+                            progress_cb(
+                                pct,
+                                100,
+                                f"已实时拆出 {len(streamed_clean_topics)} 个原始母料，继续分析中…",
+                            )
+                        elif c_chars > 0:
+                            pct = min(34, 24 + int(c_chars / 120))
+                            progress_cb(pct, 100, "Gemini 已读完全文，正在生成第 1 个原始母料…")
+                        elif r_chars > 0:
+                            pct = min(24, 12 + int(r_chars / 250))
+                            progress_cb(pct, 100, "Gemini 正在通读并梳理整场直播结构…")
+
+            meta_full = atlas_chat_completion_stream(
                 [{"role": "user", "content": full_prompt}],
-                provider=miner_provider,
                 model=miner_model,
                 max_tokens=12288,
                 timeout=180,
-                fallback_provider=None,
-                fallback_model=None,
+                on_chunk=_on_chunk,
             )
+            synthesized = extract_json_object(meta_full["content"])
             total_cost += float(meta_full.get("est_cny") or 0.0)
             actual_provider = str(meta_full.get("provider") or miner_provider)
             actual_model = str(meta_full.get("model") or miner_model)
-            mining_mode = "full_context"
+            mining_mode = "full_context_stream"
         except Exception as e:
             print(f"[mine] Full-context Gemini failed ({e}), falling back to overlapped chunked mode via {fb_provider}:{fb_model}", flush=True)
             synthesized = None
+            streamed_clean_topics = []
             miner_provider = fb_provider
             miner_model = fb_model
 
@@ -165,7 +308,8 @@ def mine_topics_from_transcript(
         print(f"[mine] Overlapped chunked scan via {miner_provider}:{miner_model} on {transcript_path.name} ({total_lines} lines in {total_chunks} chunks)...", flush=True)
         for chunk_idx, (start_idx, end_idx) in enumerate(chunk_ranges, start=1):
             if callable(progress_cb):
-                progress_cb(chunk_idx - 1, total_chunks, f"AI 正在通读直播（第 {chunk_idx}/{total_chunks} 段）…")
+                pct = int(10 + ((chunk_idx - 1) / total_chunks) * 70)
+                progress_cb(pct, 100, f"AI 正在通读直播（第 {chunk_idx}/{total_chunks} 段）…")
             block = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(start_idx + 1, end_idx + 1) if lines[i - 1].strip())
             if len(block) < 100:
                 continue
@@ -194,7 +338,7 @@ def mine_topics_from_transcript(
             print(f"  chunk L{start_idx+1}-L{end_idx}: {len(chunk_items) if isinstance(chunk_items, list) else 0} findings", flush=True)
 
         if callable(progress_cb):
-            progress_cb(total_chunks, total_chunks, "AI 正在合并去重并提炼独立原始母料…")
+            progress_cb(85, 100, "AI 正在合并去重并提炼独立原始母料…")
 
         synth_prompt = (
             f"你是顶级保研短视频选题策划。请把以下从直播原片挖出的真实观点素材，提炼成可供后续一创/二创/三创的「原始话题母料池」。\n"
@@ -226,39 +370,12 @@ def mine_topics_from_transcript(
 
     # Validate & enrich every mother topic with grounded verbatim excerpt preview
     clean_topics: list[dict[str, Any]] = []
-    for raw_idx, t in enumerate(synthesized.get("topics") or [], start=1):
-        if not isinstance(t, dict):
-            continue
-        raw_ranges = t.get("line_ranges") or []
-        valid_pairs: list[tuple[int, int]] = []
-        for pair in raw_ranges:
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                try:
-                    a, b = int(pair[0]), int(pair[1])
-                    if a > b:
-                        a, b = b, a
-                    a = max(1, min(total_lines, a))
-                    b = max(a, min(total_lines, b))
-                    valid_pairs.append((a, b))
-                except Exception:
-                    continue
-        excerpt = _extract_transcript_excerpt(transcript_path, valid_pairs) if valid_pairs else ""
-        if len(excerpt.strip()) < 30:
-            continue
-        plain_preview = re.sub(r"^L\d+:\s*", "", excerpt, flags=re.MULTILINE).replace("\n---\n", " … ").replace("\n", " ").strip()
-        line_count = sum(b - a + 1 for a, b in valid_pairs)
-        clean_topics.append({
-            "topic_id": f"topic_{len(clean_topics) + 1:02d}",
-            "title_line1": str(t.get("title_line1") or "").strip(),
-            "title_line2": str(t.get("title_line2") or "").strip(),
-            "hook": str(t.get("hook") or "").strip(),
-            "evidence_summary": str(t.get("evidence_summary") or "").strip(),
-            "core_points": [str(x).strip() for x in (t.get("core_points") or []) if str(x).strip()][:5],
-            "audience": str(t.get("audience") or "").strip(),
-            "line_ranges": [list(p) for p in valid_pairs],
-            "source_line_count": line_count,
-            "evidence_preview": plain_preview[:220] + ("…" if len(plain_preview) > 220 else ""),
-        })
+    for t in synthesized.get("topics") or []:
+        clean_t = _normalize_mother_topic(t, transcript_path, total_lines, len(clean_topics) + 1)
+        if clean_t is not None:
+            clean_topics.append(clean_t)
+    if not clean_topics and streamed_clean_topics:
+        clean_topics = streamed_clean_topics
 
     synthesized["topics"] = clean_topics
     synthesized["source_transcript"] = str(transcript_path.resolve())
