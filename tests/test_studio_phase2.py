@@ -707,3 +707,21 @@ def test_mother_topic_pool_and_multi_derivatives(studio_client, tmp_path: pathli
     # Pool now reflects 5 total generated scripts for this mother topic
     r_pool3 = client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)})
     assert r_pool3.json()["pool"]["topics"][0]["generated_count"] == 5
+
+    # Test single branch archive + unarchive + whole-mother archive
+    r_arch1 = client.post(f"/api/video/runs/{first_run_id}/archive")
+    assert r_arch1.status_code == 200
+    assert r_arch1.json()["archived"] is True
+    assert client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)}).json()["pool"]["topics"][0]["generated_count"] == 4
+
+    r_unarch = client.post(f"/api/video/runs/{first_run_id}/unarchive")
+    assert r_unarch.status_code == 200
+    assert r_unarch.json()["archived"] is False
+    assert client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)}).json()["pool"]["topics"][0]["generated_count"] == 5
+
+    # Archive whole mother group
+    all_ids = j["created_runs"] + dj["created_runs"]
+    r_m_arch = client.post("/api/video/mothers/archive", json={"run_ids": all_ids})
+    assert r_m_arch.status_code == 200
+    assert r_m_arch.json()["archived_count"] == 5
+    assert client.get("/api/video/livestreams/pool", params={"transcript": str(tpath)}).json()["pool"]["topics"][0]["generated_count"] == 0

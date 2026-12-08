@@ -252,6 +252,23 @@ export const api = {
       body: JSON.stringify({ count, custom_angle: customAngle || null }),
     }),
 
+  archiveRun: (runId: string) =>
+    req<{ ok: boolean; run_id: string; archived: boolean }>(`/api/video/runs/${encodeURIComponent(runId)}/archive`, {
+      method: 'POST',
+    }),
+
+  unarchiveRun: (runId: string) =>
+    req<{ ok: boolean; run_id: string; archived: boolean }>(`/api/video/runs/${encodeURIComponent(runId)}/unarchive`, {
+      method: 'POST',
+    }),
+
+  archiveMother: (runIds: string[]) =>
+    req<{ ok: boolean; archived_count: number; skipped_running: string[] }>('/api/video/mothers/archive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_ids: runIds }),
+    }),
+
   listBroll: (kind = 'all', q = '', category = 'all') =>
     req<{ total: number; categories: BrollCategory[]; items: BrollItem[] }>(
       `/api/video/broll?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&category=${encodeURIComponent(category)}`

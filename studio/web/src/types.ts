@@ -69,6 +69,8 @@ export interface RunSummary {
   has_source_transcript?: boolean
   mother_existing_count?: number
   is_archived: boolean
+  archived_reason?: string | null
+  can_unarchive?: boolean
   review_status: ReviewStatus
   script_rev: number
   approved_script_rev: number | null

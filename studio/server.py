@@ -258,6 +258,9 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
     line_ranges = src.get("line_ranges") or topic.get("line_ranges") or []
     has_source_transcript = bool(raw_tp and line_ranges and pathlib.Path(str(raw_tp)).expanduser().is_file())
 
+    archived_reason = str(state.get("archived_reason") or "").strip() or None
+    can_unarchive = bool(is_archived and archived_reason in ("user_archived", "mother_archived"))
+
     return {
         "run_id": run_id,
         "name": run_dir.name,
@@ -269,6 +272,8 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "variant_angle": variant_angle,
         "has_source_transcript": has_source_transcript,
         "is_archived": is_archived,
+        "archived_reason": archived_reason,
+        "can_unarchive": can_unarchive,
         "review_status": review_status,
         "script_rev": int(state.get("script_rev") or 1),
         "approved_script_rev": state.get("approved_script_rev"),
@@ -352,9 +357,11 @@ def update_default_disclaimer(req: DisclaimerReq) -> dict[str, Any]:
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
     all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
-    # Count how many scripts already exist per (live_name, mother_topic_id)
+    # Count active (non-archived) scripts per (live_name, mother_topic_id)
     mother_counts: dict[tuple[str, str], int] = {}
     for r in all_summaries:
+        if r["is_archived"]:
+            continue
         mid = r.get("mother_topic_id")
         if mid:
             key = (str(r.get("live_name") or ""), str(mid))
@@ -510,6 +517,8 @@ def _collect_mother_usage(tpath: pathlib.Path) -> tuple[dict[str, list[str]], di
     angles_by_mid: dict[str, list[str]] = {}
     for d in _discover_run_dirs():
         st = read_state_readonly(d) or {}
+        if st.get("is_archived") is True:
+            continue
         src = st.get("source") or {}
         topic = _read_json(d / "topic.json") or {}
         run_t = str(src.get("transcript_path") or topic.get("transcript") or "")
@@ -716,6 +725,81 @@ class CreateDerivativesReq(BaseModel):
     count: int = 1
     custom_angle: str | None = None
     idempotency_key: str | None = None
+
+
+@app.post("/api/video/runs/{run_id}/archive")
+def archive_run(run_id: str) -> dict[str, Any]:
+    """Soft-delete (archive) a single script/video branch out of the active workbench."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if state.get("review_status") in ("producing", "reworking"):
+        raise HTTPException(status_code=409, detail="该分档正在制作中，请等待完成后再归档")
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["is_archived"] = True
+        st["archived_reason"] = "user_archived"
+        st["archived_at"] = utc_now_iso()
+
+    update_state_atomic(run_dir, _mut)
+    return {"ok": True, "run_id": run_id, "archived": True, "summary": _build_run_summary(run_dir)}
+
+
+@app.post("/api/video/runs/{run_id}/unarchive")
+def unarchive_run(run_id: str) -> dict[str, Any]:
+    """Restore a user-archived branch back to the active workbench (legacy read-only archives stay protected)."""
+    run_dir = _resolve_run_dir(run_dir_id := run_id)
+    state = read_state_readonly(run_dir) or {}
+    if state.get("archived_reason") not in ("user_archived", "mother_archived"):
+        raise HTTPException(status_code=403, detail="早期只读历史样本不可直接恢复到活跃工作台")
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["is_archived"] = False
+        st["archived_reason"] = None
+        st["archived_at"] = None
+
+    update_state_atomic(run_dir, _mut)
+    return {"ok": True, "run_id": run_dir_id, "archived": False, "summary": _build_run_summary(run_dir)}
+
+
+class ArchiveMotherReq(BaseModel):
+    run_ids: list[str]
+
+
+@app.post("/api/video/mothers/archive")
+def archive_mother_group(req: ArchiveMotherReq) -> dict[str, Any]:
+    """Archive all non-running branches belonging to a mother topic group."""
+    if not req.run_ids:
+        raise HTTPException(status_code=400, detail="请指定要归档的母版分档列表")
+    archived_ids: list[str] = []
+    skipped_running: list[str] = []
+    for rid in req.run_ids:
+        try:
+            run_dir = _resolve_run_dir(rid)
+        except HTTPException:
+            continue
+        state = read_state_readonly(run_dir) or {}
+        if state.get("review_status") in ("producing", "reworking"):
+            skipped_running.append(rid)
+            continue
+        if state.get("is_archived") is True:
+            continue
+
+        def _mut(st: dict[str, Any]) -> None:
+            st["is_archived"] = True
+            st["archived_reason"] = "mother_archived"
+            st["archived_at"] = utc_now_iso()
+
+        update_state_atomic(run_dir, _mut)
+        archived_ids.append(rid)
+
+    if not archived_ids and skipped_running:
+        raise HTTPException(status_code=409, detail="该母版下所有分档均在制作中，暂不可归档")
+    return {
+        "ok": True,
+        "archived_ids": archived_ids,
+        "archived_count": len(archived_ids),
+        "skipped_running": skipped_running,
+    }
 
 
 @app.post("/api/video/runs/{run_id}/derivatives")
