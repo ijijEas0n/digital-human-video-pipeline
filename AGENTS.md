@@ -17,10 +17,10 @@
 
 ### 2. 必须先说明影响并获得客户明确确认的操作
 在执行以下任一操作前，**必须先用通俗中文向客户说明影响，等客户回复确认后再执行**：
-1. **GitHub 登录授权**（私有仓库需要客户用自己获授权的 GitHub 账号登录 `gh auth login` 或 SSH）；
-2. **外部付费 API 调用**（如启动配音/RunningHub 对口型生产、批量写稿、重新克隆音色）；
-3. **版本升级或版本回滚**（需先展示当前版本、目标版本及更新说明，确认无制作中任务后再执行）；
-4. **任何数据删除、覆盖、重置或清理操作**（包括覆盖同名素材、清空缓存、删除旧备份）。
+1. **外部付费 API 调用**（如启动配音/RunningHub 对口型生产、批量写稿、重新克隆音色）；
+2. **版本升级或版本回滚**（需先展示当前版本、目标版本及更新说明，确认无制作中任务后再执行）；
+3. **任何数据删除、覆盖、重置或清理操作**（包括覆盖同名素材、清空缓存、删除旧备份）；
+4. **若需使用额外账号登录授权**（正常公开 Release 安装与更新无需登录 GitHub）。
 
 ---
 
@@ -66,14 +66,14 @@
 
 ### 场景 1：「帮我安装/部署数字人口播工作台」（首次安装）
 
-1. **检查基础环境与 GitHub 私有仓库权限**
-   - 检查 `gh`、`brew`、`ffmpeg` 是否已安装；
-   - 若客户尚未登录 GitHub，先向客户说明：**本仓库为私有仓库，需要用你已获授权的 GitHub 账号登录一次（不会在任何文件里保存密码）**，征得同意后引导客户运行 `gh auth login`。
+1. **检查基础环境**
+   - 本仓库为 **GitHub 公开仓库**，客户无需注册或登录 GitHub 账号，也无需安装 `gh` CLI（仅需 macOS 自带的 `curl` 与 `python3`）。
+   - 检查 `brew`、`ffmpeg` 是否已安装（安装脚本会自动处理 FFmpeg 与独立 Python 虚拟环境）。
 2. **下载最新正式 Release 包（不直接跑 `main` 分支）**
    ```bash
    mkdir -p /tmp/dsh_install && cd /tmp/dsh_install
-   TAG="$(gh api repos/ijijEas0n/digital-human-video-pipeline/releases/latest --jq .tag_name)"
-   gh release download "$TAG" --repo ijijEas0n/digital-human-video-pipeline --pattern "digital-human-studio-${TAG}.tar.gz"
+   TAG="$(curl -fsSL https://api.github.com/repos/ijijEas0n/digital-human-video-pipeline/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+   curl -fL "https://github.com/ijijEas0n/digital-human-video-pipeline/releases/download/${TAG}/digital-human-studio-${TAG}.tar.gz" -o "digital-human-studio-${TAG}.tar.gz"
    tar -xzf "digital-human-studio-${TAG}.tar.gz"
    ```
 3. **执行独立安装脚本**（自动检测/安装 FFmpeg、建立独立 Python venv、安装依赖、预下载离线 Whisper small 模型、生成双击 `.command` 图标）

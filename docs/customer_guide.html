@@ -181,7 +181,7 @@
     <tr><th style="width:32%">你对 Agent 说的话</th><th>Agent 会为你自动完成的事</th></tr>
   </thead>
   <tbody>
-    <tr><td>「帮我部署数字人口播工作台」</td><td>引导登录授权 GitHub 账号 → 拉取正式 Release 包 → 自动装环境、离线模型与素材包 → 启动并自检</td></tr>
+    <tr><td>「帮我部署数字人口播工作台」</td><td>从公开 GitHub Releases 拉取正式包（免登录）→ 自动装环境、离线模型与素材包 → 启动并自检</td></tr>
     <tr><td>「启动 / 停止数字人口播工作台」</td><td>安全启停本地服务；若检测到正在出片会先提醒确认，绝不强行中断</td></tr>
     <tr><td>「检查有没有新版」</td><td>查询 GitHub Releases 最新版本与更新说明，只汇报不自动改环境</td></tr>
     <tr><td>「帮我更新工作台」</td><td>检查无制作任务 → 征得你确认 → 自动备份配置 → 无损升级 → 健康检查（异常自动回滚）</td></tr>
@@ -190,7 +190,7 @@
 </table>
 
 <div class="callout warn">
-  <strong>安全确认边界：</strong>按照 <code>AGENTS.md</code> 约定，凡涉及 <strong>GitHub 登录授权、付费 API 调用、数据删除/覆盖、版本升级或回滚</strong>，Agent 必须先向你说明影响并获得你明确回复后才会执行。
+  <strong>安全确认边界：</strong>按照 <code>AGENTS.md</code> 约定，凡涉及 <strong>付费 API 调用、音色克隆、数据删除/覆盖、版本升级或回滚</strong>，Agent 必须先向你说明影响并获得你明确回复后才会执行。
 </div>
 
 <h2>五、常见问题速查</h2>

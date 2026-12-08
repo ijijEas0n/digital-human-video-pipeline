@@ -1,25 +1,24 @@
 # 客户 AI Agent 首次接入提示词（直接复制发给你的 Agent）
 
-把下面整段文字直接发给你自己的 AI Agent（Claude Code / Antigravity / Codex / OpenClaw 等），把其中的素材包路径替换成你实际收到的路径（如果暂时没有素材包可删掉素材包那一行），你的 Agent 就会自动完成独立部署并带你配置好工作台：
+把下面整段文字直接发给你本机可用的 AI Agent（如 Claude Code / Antigravity / Codex / OpenClaw 等可操作终端的 Agent），它会自动从公开 GitHub Releases 拉取正式版（**无需登录 GitHub 账号**）、导入你收到的授权素材包、完成独立部署并带你跑通第一条视频测试：
 
 ---
 
 ```text
-请帮我在我这台 Mac 上独立部署「数字人口播工作台」V1.0。
+请帮我在我这台 Mac 上独立安装并长期维护「数字人口播工作台」。
 
-项目 GitHub 仓库（私有仓库，请先引导我用已获授权的 GitHub 账号登录，不要嵌入任何个人 Token）：
+GitHub 仓库（公开仓库，直接从 GitHub Releases 拉取最新正式版本即可，无需让我登录 GitHub 账号）：
 https://github.com/ijijEas0n/digital-human-video-pipeline
 
-如果我电脑上收到了授权素材包，路径在这里（没有的话请先用 --with-starter-broll 建启动空镜，并告诉我把数字人底片放到哪里）：
-~/Downloads/dsh-assets-pack-v1.0.tar.gz
+执行要求：
+1. 先阅读正式发布版本中的 AGENTS.md、docs/DEPLOYMENT.md 和 docs/CUSTOMER_AGENT_PROMPT.md，严格按照文档直接完成本机独立部署（默认安装到 ~/DigitalHumanStudio，程序与数据彻底分离）。
+2. 我已经收到授权素材包 dsh-assets-pack-v1.0.tar.gz（通常在 ~/Downloads 或桌面），请在本机查找并与我确认文件后，按照文档完成 SHA256 校验与素材导入。
+3. 我不懂编程，不要让我手动输入终端命令。你负责环境安装、离线模型预拉取、素材配置、服务启动、doctor 自检和桌面双击快捷入口创建；只有在需要我在网页「设置」填写 API Key 或授权付费操作时，再引导我完成。
+4. 关于 MiniMax 音色：如果我填写自己的 MiniMax API Key 后，自检或「测连通」提示默认音色不在我的账号下，请先向我说明并征得同意，然后运行 scripts/clone_minimax_voice.py 用已导入的授权数字人底片把音色克隆到我的 MiniMax 账号、自动写入配置并复测连通。
+5. 以后你也是这个工作台的长期维护助手，请记住仓库地址、安装位置和维护规则。当我要求启动、停止、检查更新、升级、回滚或排查故障时，直接按照 AGENTS.md 执行。
+6. 始终使用 GitHub Releases 正式发布版本，不跟随 main 开发分支。更新前检查无生产任务并自动备份，保护我的直播稿、素材、文案、成片、密钥和个人配置，严禁擅自删除或覆盖 data/ 目录。
 
-请严格遵守以下要求：
-1. 先阅读仓库根目录的 AGENTS.md 和 docs/DEPLOYMENT.md，完全按文档 SOP 执行。
-2. 安装最新的正式 GitHub Release（例如 v1.0.0），不要直接跟随 main 开发分支。
-3. 使用默认程序与数据分离目录 ~/DigitalHumanStudio（app/ 放程序与运行环境，data/ 放我的全部数据与密钥），并帮我在桌面创建双击快捷方式（--desktop-shortcuts）。
-4. 安装完成后运行 deploy/doctor.py 自检并启动工作台（http://127.0.0.1:8790），把还需要我手动在网页「设置」里填写的 API Key 和音色确认项用大白话列给我。
-5. 之后我跟你说「启动数字人口播工作台」「停止工作台」「检查有没有新版」「帮我更新工作台」「工作台打不开了」时，都直接按 AGENTS.md 里的步骤帮我处理。
-6. 凡是涉及 GitHub 登录授权、付费 API 调用、数据删除/覆盖、版本升级或回滚的操作，必须先告诉我影响并等我确认后再执行。
+现在请开始首次安装与自检；环境就绪并引导我配好 4 家 API Key 后，提醒我提供一段直播文字稿，在触发付费配音/对口型前先向我确认，带我完成第一条视频的制作测试。
 ```
 
 ---

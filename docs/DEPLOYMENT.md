@@ -8,29 +8,26 @@
 
 - **操作系统**：macOS（Apple Silicon M1/M2/M3/M4 推荐，Intel Mac 兼容）
 - **磁盘空间**：建议预留 ≥ 5 GB（Python 环境 + Whisper 模型 ~1.2 GB + 素材包 ~600 MB + 生产成片）
-- **基础工具**：`ffmpeg`（安装脚本可通过 Homebrew 自动安装）、GitHub CLI `gh`（用于授权拉取私有仓库 Release）
+- **基础工具**：`ffmpeg`（安装脚本可通过 Homebrew 自动安装）；仓库为公开仓库，直接通过 macOS 自带 `curl` / HTTPS 拉取 GitHub Releases，**无需登录 GitHub 账号或安装 `gh` CLI**。
 - **运行时无需 Node.js / Vite**：正式 Release 包内置生产构建前端 `studio/web/dist/`，单端口 `http://127.0.0.1:8790` 直接提供完整页面与 API。
 
 ---
 
 ## 2. 全新 Mac 一键安装步骤
 
-### 方式 A：通过已授权 GitHub 账号从 Release 安装（推荐）
+### 方式 A：直接从 GitHub Releases 一键安装（推荐，免登录）
 
 ```bash
-# 1. 登录获授权的 GitHub 账号（仅首次需要，脚本不内置任何 Token）
-gh auth login
-
-# 2. 下载最新正式 Release 包（不直接跟随 main 开发分支）
+# 1. 下载最新正式 Release 包（不直接跟随 main 开发分支，无需 GitHub 登录）
 mkdir -p /tmp/dsh_install && cd /tmp/dsh_install
-TAG="$(gh api repos/ijijEas0n/digital-human-video-pipeline/releases/latest --jq .tag_name)"
-gh release download "$TAG" --repo ijijEas0n/digital-human-video-pipeline --pattern "digital-human-studio-${TAG}.tar.gz"
+TAG="$(curl -fsSL https://api.github.com/repos/ijijEas0n/digital-human-video-pipeline/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+curl -fL "https://github.com/ijijEas0n/digital-human-video-pipeline/releases/download/${TAG}/digital-human-studio-${TAG}.tar.gz" -o "digital-human-studio-${TAG}.tar.gz"
 tar -xzf "digital-human-studio-${TAG}.tar.gz"
 
-# 3. 执行独立安装（含自动检测 FFmpeg、独立 Python venv、Whisper 离线模型、双击入口）
+# 2. 执行独立安装（含自动检测 FFmpeg、独立 Python venv、Whisper 离线模型、双击入口）
 bash "/tmp/dsh_install/digital-human-studio-${TAG}/deploy/install.sh" \
   --desktop-shortcuts \
-  --asset-pack "/路径/to/dsh-assets-pack.tar.gz"
+  --asset-pack "/路径/to/dsh-assets-pack-v1.0.tar.gz"
 ```
 
 > 如果暂时没有传递 `--asset-pack`，安装时可先传 `--with-starter-broll` 自动下载免费启动空镜和柔和 BGM，再把数字人底片放入 `~/DigitalHumanStudio/data/assets/avatar_bases/`。

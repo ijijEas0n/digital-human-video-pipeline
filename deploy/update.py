@@ -51,7 +51,36 @@ def _get_installed_version(dsh_home: pathlib.Path) -> str:
 
 
 def _fetch_latest_release(repo: str) -> dict[str, Any]:
-    """Query GitHub Releases using customer's own authenticated `gh` CLI (zero embedded tokens!)."""
+    """Query GitHub Releases directly via public HTTPS API, falling back to `gh` CLI if needed."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "DigitalHumanStudio-Updater/1.0"},
+    )
+    http_err = ""
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        return {
+            "tag_name": str(d.get("tag_name") or ""),
+            "name": str(d.get("name") or d.get("tag_name") or ""),
+            "body": str(d.get("body") or ""),
+            "published_at": str(d.get("published_at") or ""),
+            "html_url": str(d.get("html_url") or ""),
+            "assets": [
+                {
+                    "name": a.get("name"),
+                    "id": a.get("id"),
+                    "size": a.get("size"),
+                    "browser_download_url": a.get("browser_download_url"),
+                }
+                for a in (d.get("assets") or [])
+            ],
+            "source": "github_https",
+        }
+    except Exception as exc:
+        http_err = str(exc)
+
     if shutil.which("gh"):
         proc = subprocess.run(
             ["gh", "api", f"repos/{repo}/releases/latest"],
@@ -68,16 +97,19 @@ def _fetch_latest_release(repo: str) -> dict[str, Any]:
                 "published_at": str(d.get("published_at") or ""),
                 "html_url": str(d.get("html_url") or ""),
                 "assets": [
-                    {"name": a.get("name"), "id": a.get("id"), "size": a.get("size")}
+                    {
+                        "name": a.get("name"),
+                        "id": a.get("id"),
+                        "size": a.get("size"),
+                        "browser_download_url": a.get("browser_download_url"),
+                    }
                     for a in (d.get("assets") or [])
                 ],
                 "source": "gh_cli",
             }
         err = (proc.stderr or proc.stdout).strip()
-        raise RuntimeError(
-            f"无法通过 gh 读取 GitHub Release（仓库为私有，请确认已用授权账号执行 `gh auth login`）：{err}"
-        )
-    raise RuntimeError("未检测到 GitHub CLI (`gh`)。请安装并登录授权账号：brew install gh && gh auth login")
+        raise RuntimeError(f"无法读取 GitHub Release（HTTPS: {http_err}; gh: {err}）")
+    raise RuntimeError(f"无法读取 GitHub Release，请检查网络连接（{http_err}）")
 
 
 def _check_active_jobs(dsh_home: pathlib.Path, port: int) -> list[str]:
@@ -155,31 +187,45 @@ def _backup_customer_metadata(dsh_home: pathlib.Path, old_ver: str, new_ver: str
 
 
 def _download_release_bundle(repo: str, tag: str, dst_dir: pathlib.Path) -> pathlib.Path:
-    """Download prebuilt release tarball via authenticated gh CLI, falling back to source tarball."""
+    """Download prebuilt release tarball directly via HTTPS (no gh login required), falling back to gh CLI."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     bundle_name = f"digital-human-studio-{tag}.tar.gz"
-    proc = subprocess.run(
-        ["gh", "release", "download", tag, "--repo", repo, "--pattern", bundle_name, "--dir", str(dst_dir)],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
     bundle_path = dst_dir / bundle_name
-    if proc.returncode == 0 and bundle_path.is_file():
-        return bundle_path
 
-    # Fallback: download GitHub archive tarball via authenticated gh api
-    fallback_tar = dst_dir / f"source-{tag}.tar.gz"
-    with fallback_tar.open("wb") as out_f:
-        p2 = subprocess.run(
-            ["gh", "api", f"repos/{repo}/tarball/{tag}"],
-            stdout=out_f,
-            stderr=subprocess.PIPE,
+    # 1. Direct public HTTPS download (zero GitHub account / gh CLI required)
+    direct_url = f"https://github.com/{repo}/releases/download/{tag}/{bundle_name}"
+    try:
+        req = urllib.request.Request(direct_url, headers={"User-Agent": "DigitalHumanStudio-Updater/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, bundle_path.open("wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+        if bundle_path.is_file() and bundle_path.stat().st_size > 10_000:
+            return bundle_path
+    except Exception:
+        bundle_path.unlink(missing_ok=True)
+
+    # 2. Fallback: gh CLI if available
+    if shutil.which("gh"):
+        proc = subprocess.run(
+            ["gh", "release", "download", tag, "--repo", repo, "--pattern", bundle_name, "--dir", str(dst_dir)],
+            capture_output=True,
+            text=True,
             timeout=180,
         )
-    if p2.returncode != 0 or fallback_tar.stat().st_size < 10_000:
-        raise RuntimeError(f"下载 Release {tag} 失败: {p2.stderr.decode('utf-8', errors='ignore')}")
-    return fallback_tar
+        if proc.returncode == 0 and bundle_path.is_file():
+            return bundle_path
+
+    # 3. Last fallback: GitHub tag archive tarball via public HTTPS
+    fallback_tar = dst_dir / f"source-{tag}.tar.gz"
+    archive_url = f"https://api.github.com/repos/{repo}/tarball/{tag}"
+    try:
+        req = urllib.request.Request(archive_url, headers={"User-Agent": "DigitalHumanStudio-Updater/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, fallback_tar.open("wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+        if fallback_tar.is_file() and fallback_tar.stat().st_size > 10_000:
+            return fallback_tar
+    except Exception as exc:
+        raise RuntimeError(f"下载 Release {tag} 失败: {exc}") from exc
+    raise RuntimeError(f"下载 Release {tag} 失败：归档文件无效")
 
 
 def _extract_bundle_to_stage(bundle_path: pathlib.Path, stage_dir: pathlib.Path) -> pathlib.Path:
