@@ -11,6 +11,7 @@ import {
   Headphones,
   Loader2,
   MessageSquarePlus,
+  PenLine,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -2352,7 +2353,7 @@ export function VideoReviewPage({
                       key={seg.id}
                       onClick={() => tm && seekTo(segSeekTime(tm))}
                       className={`group flex cursor-pointer items-start justify-between gap-3 rounded-xl px-3 py-2.5 transition ${
-                        isActive ? 'bg-[#f2f2f4]' : 'hover:bg-[#f8f8f9]'
+                        isActive ? 'bg-[#f2f2f4] ring-1 ring-black/[0.06]' : 'hover:bg-[#f8f8f9]'
                       }`}
                     >
                       <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -2377,18 +2378,37 @@ export function VideoReviewPage({
                           <span className="rounded bg-[#efeff2] px-1.5 py-0.5 text-[10px] text-[#71717a]">出镜</span>
                         )}
                         {tm && !isApproved && !isWorking && (
-                          <button
+                          <motion.button
                             type="button"
+                            key={isActive ? `${seg.id}-active` : seg.id}
+                            initial={isActive && !prefersReduced ? { opacity: 0, scale: 0.9, x: 4 } : false}
+                            animate={{ opacity: 1, scale: 1, x: 0 }}
+                            whileHover={prefersReduced ? undefined : { scale: 1.05 }}
+                            whileTap={prefersReduced ? undefined : { scale: 0.96 }}
+                            transition={{ type: 'spring', stiffness: 520, damping: 28 }}
                             onClick={(e) => {
                               e.stopPropagation()
                               const targetSec = segSeekTime(tm)
                               seekTo(targetSec)
                               openComposerAt(targetSec)
                             }}
-                            className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] opacity-0 transition group-hover:opacity-100 hover:border-[#161618] hover:text-[#161618]"
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium transition ${
+                              isActive
+                                ? 'bg-[#161618] text-white shadow-[0_6px_16px_-4px_rgba(22,22,24,0.48)] ring-2 ring-amber-400/50 hover:bg-[#27272a]'
+                                : 'bg-[#161618] text-white opacity-0 translate-x-1 shadow-sm group-hover:translate-x-0 group-hover:opacity-100 hover:bg-[#27272a]'
+                            }`}
                           >
-                            改此处
-                          </button>
+                            {isActive && (
+                              <span className="relative flex size-2 shrink-0">
+                                {!prefersReduced && (
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-80" />
+                                )}
+                                <span className="relative inline-flex size-2 rounded-full bg-amber-400" />
+                              </span>
+                            )}
+                            <PenLine className="size-3 shrink-0" />
+                            <span>改此处</span>
+                          </motion.button>
                         )}
                       </div>
                     </div>
