@@ -525,3 +525,123 @@ def test_derivatives_api_supports_duration_tier_and_capacity(tmp_path: pathlib.P
     assert r_sub.status_code == 200
     assert r_sub.json()["duration_tier"] == "medium"
     assert captured["duration_tier"] == "medium"
+
+
+def test_suggest_selection_rewrite_options_ai_and_fallback():
+    from pipeline.v4.script_rewrite import suggest_selection_rewrite_options
+
+    script = {
+        "segments": [
+            {"id": "seg_01", "text": "双非想保研冲顶尖985，很多人觉得希望不大，但我一直建议重点看北航。", "visual_type": "avatar"},
+            {"id": "seg_02", "text": "第一个关键点，北航是各个学院完全分开、独立招生的。", "visual_type": "avatar"},
+            {"id": "seg_03", "text": "学校没有统一卡双非排名的系统，每个学院标准不同。", "visual_type": "broll_full"},
+        ]
+    }
+    quotes = {"excerpts": [{"line_start": 10, "line_end": 15, "text": "北航每个学院都是各招各的，没有全校统一卡双非的系统。"}]}
+    seg2_text = script["segments"][1]["text"]
+    span = "北航是各个学院完全分开、独立招生的。"
+    s_off = seg2_text.index(span)
+    e_off = s_off + len(span)
+
+    # 1) AI response filters generic clichés & returns 3 tailored options
+    def _fake_chat(msgs, model="deepseek-flash", max_tokens=512):
+        assert "[[北航是各个学院完全分开、独立招生的。]]" in msgs[0]["content"]
+        return (
+            {
+                "options": [
+                    {"label": "更口语", "instruction": "泛泛口语", "hint": "会被过滤"},
+                    {"label": "点出各招各的", "instruction": "用直播原话“各招各的”替代书面语，突出没有全校一刀切", "hint": "用原话表达更接地气"},
+                    {"label": "强调反差机会", "instruction": "强调与其他985统一卡门槛不同，突出双非机会", "hint": "对比其他985更容易抓人"},
+                    {"label": "拆短加强重音", "instruction": "把独立招生拆成短促强调句，出镜口播更有节奏", "hint": "出镜重点句适合加停顿"},
+                ]
+            },
+            {"est_cny": 0.0005},
+        )
+
+    res_ai = suggest_selection_rewrite_options(
+        script=script,
+        seg_id="seg_02",
+        start_offset=s_off,
+        end_offset=e_off,
+        expected_span=span,
+        source_quotes=quotes,
+        chat_fn=_fake_chat,
+    )
+    assert res_ai["ok"] is True
+    assert res_ai["source"] == "ai"
+    assert len(res_ai["options"]) == 3
+    labels = [o["label"] for o in res_ai["options"]]
+    assert "更口语" not in labels
+    assert labels == ["点出各招各的", "强调反差机会", "拆短加强重音"]
+
+    # 2) Graceful fallback to deterministic sentence-aware heuristics when LLM raises
+    def _boom(*args, **kwargs):
+        raise RuntimeError("network timeout")
+
+    res_fb = suggest_selection_rewrite_options(
+        script=script,
+        seg_id="seg_01",
+        start_offset=0,
+        end_offset=10,
+        expected_span=script["segments"][0]["text"][:10],
+        source_quotes=quotes,
+        chat_fn=_boom,
+    )
+    assert res_fb["ok"] is True
+    assert res_fb["source"] == "heuristic"
+    assert len(res_fb["options"]) == 3
+    assert any("反问" in o["label"] or "结论" in o["label"] for o in res_fb["options"])
+
+
+def test_suggest_selection_api_endpoint_with_unsaved_text(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    from fastapi.testclient import TestClient
+    import studio.server as srv
+
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "batch_x" / "topic_01"
+    run_dir.mkdir(parents=True)
+    atomic_write_json(run_dir / "state.json", {"review_status": "script_pending", "script_rev": 1})
+    atomic_write_json(run_dir / "topic.json", {"topic_id": "topic_01", "title_line1": "测试", "title_line2": "副标"})
+    atomic_write_json(
+        run_dir / "script.json",
+        {
+            "title_recommended": {"line1": "测试", "line2": "副标"},
+            "segments": [
+                {"id": "seg_01", "text": "旧的句子内容", "visual_type": "avatar"},
+            ],
+        },
+    )
+    monkeypatch.setattr(srv, "RUNS_ROOT", runs_root)
+    monkeypatch.setattr(
+        srv,
+        "suggest_selection_rewrite_options",
+        lambda **kwargs: {
+            "ok": True,
+            "seg_id": kwargs["seg_id"],
+            "span": kwargs["expected_span"],
+            "options": [
+                {"label": "补案例佐证", "instruction": "结合原话补细节", "hint": "更有真实感"},
+                {"label": "改反问钩子", "instruction": "开头改反问", "hint": "留住前3秒"},
+                {"label": "去冗余提速", "instruction": "删虚词提节奏", "hint": "口播更干脆"},
+            ],
+            "source": "ai",
+            "est_cost_cny": 0.0004,
+        },
+    )
+
+    client = TestClient(srv.app)
+    r = client.post(
+        "/api/video/runs/batch_x__topic_01/script/suggest-selection",
+        json={
+            "seg_id": "seg_01",
+            "start_offset": 0,
+            "end_offset": 6,
+            "expected_span": "刚改还没保存",
+            "current_seg_text": "刚改还没保存的新句子",
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["source"] == "ai"
+    assert len(body["options"]) == 3

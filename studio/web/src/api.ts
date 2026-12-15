@@ -22,8 +22,10 @@ import type {
   ScriptDoc,
   SelectedDerivativeAngle,
   SelectedMotherItem,
+  SelectionRewriteSuggestion,
   StudioConfigOverview,
   SubtitleStyle,
+  SuggestSelectionResponse,
   TranscriptOption,
   TranscriptPreview,
 } from './types'
@@ -82,6 +84,23 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+
+  suggestSelectionEdits: (
+    runId: string,
+    body: {
+      seg_id: string
+      start_offset: number
+      end_offset: number
+      expected_span: string
+      current_seg_text?: string
+      exclude_labels?: string[]
+    }
+  ) =>
+    req<SuggestSelectionResponse>(`/api/video/runs/${encodeURIComponent(runId)}/script/suggest-selection`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
 
   aiRewriteSelection: (
     runId: string,

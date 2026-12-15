@@ -561,6 +561,21 @@ export interface AIRewriteSelectionResult {
   est_cost_cny: number
 }
 
+export interface SelectionRewriteSuggestion {
+  label: string
+  instruction: string
+  hint?: string
+}
+
+export interface SuggestSelectionResponse {
+  ok: boolean
+  seg_id: string
+  span: string
+  options: SelectionRewriteSuggestion[]
+  source: 'ai' | 'heuristic' | string
+  est_cost_cny: number
+}
+
 export interface AIRewriteFullResult {
   ok: boolean
   candidate_id: string

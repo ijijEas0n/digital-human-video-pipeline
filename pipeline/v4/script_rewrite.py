@@ -74,6 +74,279 @@ def format_source_quotes_text(source_quotes: dict[str, Any] | None) -> str:
     return "\n\n".join(lines)
 
 
+def _heuristic_selection_suggestions(
+    seg_text: str,
+    actual_span: str,
+    seg_idx: int,
+    total_segs: int,
+    visual_type: str,
+    has_quotes: bool,
+    exclude_labels: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Fast deterministic sentence-aware fallback suggestions (0ms, no LLM needed)."""
+    excluded = exclude_labels or set()
+    pool: list[dict[str, str]] = []
+    span_len = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", actual_span))
+    has_num = bool(re.search(r"\d|[一二三四五六七八九十百千万两半]+[%％万千百个名所年天月]", actual_span))
+
+    if seg_idx == 0:
+        pool.extend([
+            {
+                "label": "改成反问开场",
+                "instruction": "把选中片段改成更有代入感的口语反问或直击痛点的开头，保留原事实不夸大",
+                "hint": "开篇第一句用反问更容易在前 3 秒留住刷到的人",
+            },
+            {
+                "label": "直接抛核心结论",
+                "instruction": "去掉铺垫，把选中片段改成开门见山的干脆判断，让观众一眼抓到重点",
+                "hint": "开头把核心观点前置，减少前戏流失",
+            },
+            {
+                "label": "拉近学姐口吻",
+                "instruction": "把选中片段改成像跟学弟学妹当面聊天一样自然克制的口语，不端着",
+                "hint": "去掉书面味，开头听起来更真实可信",
+            },
+        ])
+    elif seg_idx >= max(0, total_segs - 1):
+        pool.extend([
+            {
+                "label": "收尾更干脆自然",
+                "instruction": "把结尾选中片段收得更干净利落，不拖沓、不带推销腔",
+                "hint": "最后一句利落收口，观感更高级",
+            },
+            {
+                "label": "加强行动提醒",
+                "instruction": "在不违反平台规范的前提下，让结尾的提醒更具体有画面感、更想点关注或收藏",
+                "hint": "给观众一个明确的下一步动作理由",
+            },
+        ])
+
+    if visual_type == "info_card":
+        pool.append({
+            "label": "提炼信息卡短句",
+            "instruction": "把选中片段压缩成适合信息卡画面配合播报的短促清晰判断，重点一目了然",
+            "hint": "信息卡画面配短平快结论，听觉视觉更同步",
+        })
+    elif visual_type == "avatar" and seg_idx > 0:
+        pool.append({
+            "label": "突出出镜强调感",
+            "instruction": "这里是出镜口播重点句，把选中片段改得更有重音和停顿节奏，像面对面划重点",
+            "hint": "出镜画面适合更有重音停顿的口播表达",
+        })
+
+    if has_quotes:
+        pool.append({
+            "label": "补直播原话细节",
+            "instruction": "对照直播原话摘录，把选中片段换成更有原话真实质感或更具体依据的表述（严禁编造原话外事实）",
+            "hint": "把原话里真实的具体信息揉进这句话，更有说服力",
+        })
+
+    if has_num:
+        pool.append({
+            "label": "放大数字对比感",
+            "instruction": "保留准确数字不变，调整语序突出数字带来的反差或直观感受，更好听懂",
+            "hint": "带数字的句子强调对比，观众一下就能记住",
+        })
+
+    if span_len >= 18:
+        pool.append({
+            "label": "拆短句更好喘气",
+            "instruction": "把这段较长的选中内容拆成节奏明快的短分句，保留全部核心信息，口播不绕口",
+            "hint": "选段偏长，拆短后数字人配音断句会更顺",
+        })
+    else:
+        pool.append({
+            "label": "换更顺口的说法",
+            "instruction": "保持原意与字数相近，把选中片段换成日常口播更顺口、不书面化的自然表达",
+            "hint": "去掉书面词，念出来更像真人随口说",
+        })
+
+    pool.extend([
+        {
+            "label": "突出反差重点",
+            "instruction": "在严格忠于原事实的前提下，强化选中片段里和常规认知不同的反差点，让重点更抓耳",
+            "hint": "点出反差，比平铺直叙更容易让人听进去",
+        },
+        {
+            "label": "去冗余更利落",
+            "instruction": "删掉选中片段里多余的虚词和重复修饰，字字落在核心信息上",
+            "hint": "压紧信息密度，口播节奏更干脆",
+        },
+        {
+            "label": "说得更具体直白",
+            "instruction": "把选中片段里偏抽象的说法换成直白好懂的大白话，不增编新事实",
+            "hint": "把抽象概念落到直白表述，观众零门槛听懂",
+        },
+    ])
+
+    picked: list[dict[str, str]] = []
+    seen: set[str] = set(excluded)
+    for item in pool:
+        lbl = item["label"]
+        if lbl in seen:
+            continue
+        seen.add(lbl)
+        picked.append(item)
+        if len(picked) >= 3:
+            break
+    # If exclude_labels exhausted most items, allow fallback from pool ignoring excluded
+    if len(picked) < 3:
+        for item in pool:
+            if all(p["label"] != item["label"] for p in picked):
+                picked.append(item)
+                if len(picked) >= 3:
+                    break
+    return picked[:3]
+
+
+def suggest_selection_rewrite_options(
+    script: dict[str, Any],
+    seg_id: str,
+    start_offset: int,
+    end_offset: int,
+    expected_span: str = "",
+    source_quotes: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    current_seg_text: str | None = None,
+    exclude_labels: list[str] | None = None,
+    model: str = "deepseek-flash",
+    chat_fn: Any = chat_json,
+) -> dict[str, Any]:
+    """Generate 3 dynamic, sentence-specific optimization chips for a highlighted script span.
+
+    Gracefully falls back to deterministic context-aware heuristics if LLM fails.
+    """
+    segs = script.get("segments") or []
+    seg_idx = next((i for i, s in enumerate(segs) if s.get("id") == seg_id), None)
+    if seg_idx is None:
+        raise ValueError(f"找不到指定句子: {seg_id}")
+
+    seg_text = str(current_seg_text if current_seg_text is not None else (segs[seg_idx].get("text") or ""))
+    if not (0 <= start_offset < end_offset <= len(seg_text)):
+        raise ValueError(f"选中范围越界: [{start_offset}, {end_offset}] (句长 {len(seg_text)})")
+    actual_span = seg_text[start_offset:end_offset]
+    if expected_span and actual_span != expected_span:
+        # Try locating expected_span gracefully if minor unsaved drift occurred
+        found_at = seg_text.find(expected_span)
+        if found_at >= 0:
+            start_offset = found_at
+            end_offset = found_at + len(expected_span)
+            actual_span = expected_span
+        else:
+            raise ValueError("选中文字与当前句子内容不一致，请重新划选")
+
+    total_segs = len(segs)
+    visual_type = str(segs[seg_idx].get("visual_type") or "broll_full")
+    prev_text = str(segs[seg_idx - 1].get("text") or "") if seg_idx > 0 else "（开篇第一句）"
+    next_text = str(segs[seg_idx + 1].get("text") or "") if seg_idx + 1 < total_segs else "（结尾最后一句）"
+    prefix = seg_text[:start_offset]
+    suffix = seg_text[end_offset:]
+
+    quotes_raw = format_source_quotes_text(source_quotes)
+    has_quotes = bool((source_quotes or {}).get("excerpts"))
+    quotes_snippet = quotes_raw[:1400] + ("…" if len(quotes_raw) > 1400 else "")
+    excl_list = [str(x).strip() for x in (exclude_labels or []) if str(x).strip()]
+    excl_set = set(excl_list)
+
+    fallback_opts = _heuristic_selection_suggestions(
+        seg_text=seg_text,
+        actual_span=actual_span,
+        seg_idx=seg_idx,
+        total_segs=total_segs,
+        visual_type=visual_type,
+        has_quotes=has_quotes,
+        exclude_labels=excl_set,
+    )
+
+    role_label = (
+        "开篇第1句（抓注意力钩子）"
+        if seg_idx == 0
+        else ("结尾最后1句（收口与引导）" if seg_idx == total_segs - 1 else (
+            "出镜口播重点句" if visual_type == "avatar" else (
+                "信息卡结论句" if visual_type == "info_card" else "空镜展开句"
+            )
+        ))
+    )
+
+    excl_prompt = (
+        f"\n注意：请避开以下已经给过的方向，换 3 个全新角度：{'、'.join(excl_list)}"
+        if excl_list
+        else ""
+    )
+
+    prompt = (
+        "你是短视频口播审稿助手。创作者刚刚在口播稿中划中了 `[[...]]` 这一段文字，正打算优化它。\n"
+        "请你站在创作者视角，紧密结合**这句话的具体意思、它在整篇中的位置角色、前后文以及直播原话**，"
+        "预测他此时最可能想问/想改/想优化的 **3 个截然不同的具体方向**。\n\n"
+        "严格要求：\n"
+        "1. 3 个方向必须**量身定制给当前划中的这段具体内容**，一眼就能看出是针对这句话设计的；\n"
+        "2. 严禁使用放哪句都能套的万金油模板词（禁用“更口语”“更精简”“更有冲击力”“优化表达”“更流畅”）；\n"
+        "3. 每个方向包含：\n"
+        "   - `label`: 4–8 个中文字的短按钮文案，直白有力，让人一眼看懂点了会怎么改（例如“补原话对比”“点出不卡双非”“改成痛点反问”“拆成两句好读”）；\n"
+        "   - `instruction`: 20–45 字给 AI 改写引擎执行的具体修改指令（必须注明保持原事实、严禁编造直播原话外的新数字/院校/案例）；\n"
+        "   - `hint`: 10–22 字说明为什么这句话适合这样改（用于悬停解释）。\n"
+        "4. 3 个方向要拉开差异（比如：角度/信息依据 vs 表达节奏/口吻 vs 情绪张力/强调点）。\n"
+        "5. 严格输出纯 JSON，不要任何解释文字：\n"
+        '{"options":[{"label":"...","instruction":"...","hint":"..."},{"label":"...","instruction":"...","hint":"..."},{"label":"...","instruction":"...","hint":"..."}]}'
+        f"{excl_prompt}\n\n"
+        f"【句子位置与画面】第 {seg_idx + 1}/{total_segs} 句 · {role_label}\n"
+        f"【上一句】{prev_text}\n"
+        f"【当前句（划中部分在 [[...]] 内）】{prefix}[[{actual_span}]]{suffix}\n"
+        f"【下一句】{next_text}\n"
+        f"【直播原话参考】\n{quotes_snippet}"
+    )
+
+    generic_ban = {"更口语", "更精简", "更有冲击力", "优化表达", "更流畅", "更自然"}
+    try:
+        res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=512)
+        raw_opts = (res_json or {}).get("options") if isinstance(res_json, dict) else None
+        cleaned: list[dict[str, str]] = []
+        seen_labels: set[str] = set(excl_set)
+        if isinstance(raw_opts, list):
+            for item in raw_opts:
+                if not isinstance(item, dict):
+                    continue
+                lbl = re.sub(r"^[「『\"'【\[]+|[」』\"'】\]]+$", "", str(item.get("label") or "").strip())
+                instr = str(item.get("instruction") or "").strip()
+                hint = str(item.get("hint") or "").strip()
+                if not lbl or not instr or lbl in seen_labels or lbl in generic_ban:
+                    continue
+                if len(lbl) > 10:
+                    lbl = lbl[:10]
+                seen_labels.add(lbl)
+                cleaned.append({"label": lbl, "instruction": instr, "hint": hint or instr[:24]})
+                if len(cleaned) >= 3:
+                    break
+
+        if len(cleaned) >= 2:
+            # Top up to 3 if model only returned 2 valid items
+            for fb in fallback_opts:
+                if len(cleaned) >= 3:
+                    break
+                if fb["label"] not in seen_labels:
+                    cleaned.append(fb)
+                    seen_labels.add(fb["label"])
+            return {
+                "ok": True,
+                "seg_id": seg_id,
+                "span": actual_span,
+                "options": cleaned[:3],
+                "source": "ai",
+                "est_cost_cny": round(float((meta or {}).get("est_cny") or 0.0), 5),
+            }
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "seg_id": seg_id,
+        "span": actual_span,
+        "options": fallback_opts,
+        "source": "heuristic",
+        "est_cost_cny": 0.0,
+    }
+
+
 def rewrite_selection_candidate(
     script: dict[str, Any],
     base_script_rev: int,
@@ -251,11 +524,11 @@ def rewrite_full_script_candidate(
             "est_cost_cny": round(total_cost, 4),
         }
 
-    orig_by_id = {s["id"]: s.get("text", "") for s in (script.get("segments") or [])}
+    orig_by_id = {s["id"]: str(s.get("text") or "").strip() for s in (script.get("segments") or [])}
     changed_ids = [
         s["id"]
         for s in (candidate.get("segments") or [])
-        if orig_by_id.get(s["id"]) != s.get("text", "")
+        if orig_by_id.get(s["id"], "") != str(s.get("text") or "").strip()
     ]
     return {
         "ok": True,

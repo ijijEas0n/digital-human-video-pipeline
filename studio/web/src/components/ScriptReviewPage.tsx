@@ -11,6 +11,7 @@ import {
   GitCompare,
   Loader2,
   Lock,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Undo2,
@@ -24,6 +25,7 @@ import type {
   AIRewriteSelectionResult,
   RunDetail,
   ScriptDoc,
+  SelectionRewriteSuggestion,
 } from '../types'
 
 const LEGACY_PARA_GROUPS = [
@@ -125,6 +127,291 @@ function visualBadgeStyle(vt: string): { label: string; cls: string } {
   }
 }
 
+interface InlineDiffToken {
+  kind: 'eq' | 'del' | 'add'
+  text: string
+}
+
+function computeInlineTextDiff(oldText: string, newText: string): {
+  tokens: InlineDiffToken[]
+  unchangedRatio: number
+} {
+  const a = Array.from(oldText)
+  const b = Array.from(newText)
+  const n = a.length
+  const m = b.length
+  if (n === 0 && m === 0) return { tokens: [], unchangedRatio: 1 }
+  if (oldText === newText) return { tokens: [{ kind: 'eq', text: oldText }], unchangedRatio: 1 }
+
+  // Trim shared prefix & suffix first for speed and cleaner boundaries
+  let pre = 0
+  while (pre < n && pre < m && a[pre] === b[pre]) pre++
+  let suf = 0
+  while (suf < n - pre && suf < m - pre && a[n - 1 - suf] === b[m - 1 - suf]) suf++
+
+  const aMid = a.slice(pre, n - suf)
+  const bMid = b.slice(pre, m - suf)
+  const nm = aMid.length
+  const mm = bMid.length
+
+  const raw: InlineDiffToken[] = []
+  if (pre > 0) raw.push({ kind: 'eq', text: a.slice(0, pre).join('') })
+
+  if (nm === 0) {
+    if (mm > 0) raw.push({ kind: 'add', text: bMid.join('') })
+  } else if (mm === 0) {
+    raw.push({ kind: 'del', text: aMid.join('') })
+  } else {
+    // Exact LCS DP on middle slice
+    const dp: number[][] = Array.from({ length: nm + 1 }, () => new Array<number>(mm + 1).fill(0))
+    for (let i = nm - 1; i >= 0; i--) {
+      for (let j = mm - 1; j >= 0; j--) {
+        dp[i][j] = aMid[i] === bMid[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+      }
+    }
+    let i = 0
+    let j = 0
+    while (i < nm && j < mm) {
+      if (aMid[i] === bMid[j]) {
+        raw.push({ kind: 'eq', text: aMid[i] })
+        i++
+        j++
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        raw.push({ kind: 'del', text: aMid[i] })
+        i++
+      } else {
+        raw.push({ kind: 'add', text: bMid[j] })
+        j++
+      }
+    }
+    while (i < nm) {
+      raw.push({ kind: 'del', text: aMid[i++] })
+    }
+    while (j < mm) {
+      raw.push({ kind: 'add', text: bMid[j++] })
+    }
+  }
+
+  if (suf > 0) raw.push({ kind: 'eq', text: a.slice(n - suf).join('') })
+
+  // Merge adjacent runs of the same kind
+  const mergeRuns = (items: InlineDiffToken[]): InlineDiffToken[] => {
+    const out: InlineDiffToken[] = []
+    for (const item of items) {
+      if (!item.text) continue
+      const prev = out[out.length - 1]
+      if (prev && prev.kind === item.kind) {
+        prev.text += item.text
+      } else {
+        out.push({ ...item })
+      }
+    }
+    return out
+  }
+
+  let merged = mergeRuns(raw)
+
+  // Coalesce isolated 1-char equal islands sandwiched between changes on BOTH sides
+  // so Chinese clause rewrites read smoothly instead of breaking on random shared chars like "的/了/是"
+  const smoothed: InlineDiffToken[] = []
+  for (let idx = 0; idx < merged.length; idx++) {
+    const cur = merged[idx]
+    const prev = merged[idx - 1]
+    const next = merged[idx + 1]
+    if (
+      cur.kind === 'eq' &&
+      Array.from(cur.text).length === 1 &&
+      prev &&
+      next &&
+      prev.kind !== 'eq' &&
+      next.kind !== 'eq'
+    ) {
+      smoothed.push({ kind: 'del', text: cur.text })
+      smoothed.push({ kind: 'add', text: cur.text })
+    } else {
+      smoothed.push(cur)
+    }
+  }
+  merged = mergeRuns(smoothed)
+
+  // Reorder consecutive del/add pairs so del always precedes add cleanly
+  const ordered: InlineDiffToken[] = []
+  let k = 0
+  while (k < merged.length) {
+    if (merged[k].kind === 'eq') {
+      ordered.push(merged[k])
+      k++
+      continue
+    }
+    let delBuf = ''
+    let addBuf = ''
+    while (k < merged.length && merged[k].kind !== 'eq') {
+      if (merged[k].kind === 'del') delBuf += merged[k].text
+      else addBuf += merged[k].text
+      k++
+    }
+    if (delBuf) ordered.push({ kind: 'del', text: delBuf })
+    if (addBuf) ordered.push({ kind: 'add', text: addBuf })
+  }
+
+  const eqChars = ordered.reduce((acc, t) => (t.kind === 'eq' ? acc + Array.from(t.text).length : acc), 0)
+  const denom = Math.max(1, n, m)
+  return { tokens: ordered, unchangedRatio: eqChars / denom }
+}
+
+function InlineDiffText({
+  oldText,
+  newText,
+  inlineOnly = false,
+}: {
+  oldText: string
+  newText: string
+  inlineOnly?: boolean
+}) {
+  const { tokens, unchangedRatio } = useMemo(() => computeInlineTextDiff(oldText, newText), [oldText, newText])
+
+  // If almost the entire sentence was rewritten from scratch (<25% shared), 2 clean lines read better than interleaved confetti
+  if (!inlineOnly && unchangedRatio < 0.25) {
+    return (
+      <div className="space-y-1">
+        <div className="text-[#9c9ca5] line-through decoration-rose-400/70">{oldText}</div>
+        <div className="rounded-lg bg-emerald-50/90 px-2 py-1 font-medium text-[#161618]">{newText}</div>
+      </div>
+    )
+  }
+
+  return (
+    <span className="text-[#161618]">
+      {tokens.map((tok, i) => {
+        if (tok.kind === 'eq') {
+          return <span key={i}>{tok.text}</span>
+        }
+        if (tok.kind === 'del') {
+          return (
+            <span
+              key={i}
+              className="mx-[1px] rounded bg-rose-100/90 px-1 py-[1px] text-rose-700 line-through decoration-rose-400/85"
+            >
+              {tok.text}
+            </span>
+          )
+        }
+        return (
+          <span
+            key={i}
+            className="mx-[1px] rounded bg-emerald-100/95 px-1 py-[1px] font-medium text-emerald-900"
+          >
+            {tok.text}
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
+function buildLocalSelectionSuggestions(
+  segIndex: number,
+  segTotal: number,
+  visualType: string,
+  span: string
+): SelectionRewriteSuggestion[] {
+  const cleanLen = span.replace(/[^\u4e00-\u9fff0-9A-Za-z]/g, '').length
+  const hasNum = /\d|[一二三四五六七八九十百千万两半]+[%％万千百个名所年天月]/.test(span)
+  const opts: SelectionRewriteSuggestion[] = []
+
+  if (segIndex === 0) {
+    opts.push(
+      {
+        label: '改成反问开场',
+        instruction: '把选中片段改成更有代入感的口语反问或直击痛点的开头，保留原事实不夸大',
+        hint: '开篇第一句用反问更容易在前 3 秒留住观众',
+      },
+      {
+        label: '直接抛核心结论',
+        instruction: '去掉铺垫，把选中片段改成开门见山的干脆判断，让观众一眼抓到重点',
+        hint: '开头把结论前置，减少前戏流失',
+      },
+      {
+        label: '拉近学姐口吻',
+        instruction: '把选中片段改成像跟学弟学妹当面聊天一样自然克制的口语，不端着',
+        hint: '去掉书面味，听起来更真实可信',
+      }
+    )
+    return opts
+  }
+
+  if (segIndex >= Math.max(0, segTotal - 1)) {
+    opts.push(
+      {
+        label: '收尾更干脆自然',
+        instruction: '把结尾选中片段收得更干净利落，不拖沓、不带推销腔',
+        hint: '最后一句利落收口，观感更高级',
+      },
+      {
+        label: '加强行动提醒',
+        instruction: '在不违反平台规范的前提下，让结尾提醒更具体有画面感、更想点关注或收藏',
+        hint: '给观众一个明确的下一步理由',
+      },
+      {
+        label: '语气更克制稳重',
+        instruction: '把结尾语气调得更平和笃定，像有经验的过来人随口提醒',
+        hint: '避免推销感，保留信任感',
+      }
+    )
+    return opts
+  }
+
+  if (visualType === 'info_card') {
+    opts.push({
+      label: '提炼信息卡短句',
+      instruction: '把选中片段压缩成适合信息卡画面配合播报的短促清晰判断，重点一目了然',
+      hint: '信息卡画面配短平快结论，听觉视觉更同步',
+    })
+  } else if (visualType === 'avatar') {
+    opts.push({
+      label: '突出出镜强调感',
+      instruction: '这里是出镜口播重点句，把选中片段改得更有重音和停顿节奏，像面对面划重点',
+      hint: '出镜句适合更有重音和停顿感的口播表达',
+    })
+  }
+
+  if (hasNum) {
+    opts.push({
+      label: '放大数字对比感',
+      instruction: '保留准确数字不变，调整语序突出数字带来的反差或直观感受，更好听懂',
+      hint: '带数字的句子强调对比，观众一下就能记住',
+    })
+  }
+
+  if (cleanLen >= 18) {
+    opts.push({
+      label: '拆短句更好喘气',
+      instruction: '把这段较长的选中内容拆成节奏明快的短分句，保留全部核心信息，口播不绕口',
+      hint: '选段偏长，拆短后数字人配音断句会更顺',
+    })
+  }
+
+  opts.push(
+    {
+      label: '补直播原话细节',
+      instruction: '对照直播原话摘录，把选中片段换成更有原话真实质感或更具体依据的表述（严禁编造原话外事实）',
+      hint: '把原话里的具体信息揉进这句话，更有说服力',
+    },
+    {
+      label: '突出反差重点',
+      instruction: '在严格忠于原事实的前提下，强化选中片段里和常规认知不同的反差点，让重点更抓耳',
+      hint: '点出反差，比平铺直叙更容易让人听进去',
+    },
+    {
+      label: '去冗余更利落',
+      instruction: '删掉选中片段里多余的虚词和重复修饰，字字落在核心信息上',
+      hint: '压紧信息密度，口播节奏更干脆',
+    }
+  )
+
+  return opts.slice(0, 3)
+}
+
 function AutoTextarea({
   value,
   disabled,
@@ -201,6 +488,10 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
   } | null>(null)
   const [selLoading, setSelLoading] = useState(false)
   const [selCandidate, setSelCandidate] = useState<AIRewriteSelectionResult | null>(null)
+  const [selSuggestions, setSelSuggestions] = useState<SelectionRewriteSuggestion[]>([])
+  const [selSuggestLoading, setSelSuggestLoading] = useState(false)
+  const [selSuggestSource, setSelSuggestSource] = useState<'local' | 'ai' | 'heuristic'>('local')
+  const [hoveredSuggestion, setHoveredSuggestion] = useState<SelectionRewriteSuggestion | null>(null)
 
   const [approving, setApproving] = useState(false)
   const [rejecting, setRejecting] = useState(false)
@@ -214,6 +505,8 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
   const latestDraftRef = useRef<ScriptDoc | null>(null)
   const latestRevRef = useRef<number>(detail.script_rev || 1)
   const latestHashRef = useRef<string | null>(detail.script_hash || null)
+  const suggestCacheRef = useRef<Map<string, SelectionRewriteSuggestion[]>>(new Map())
+  const suggestReqSeqRef = useRef<number>(0)
 
   useEffect(() => {
     mountedRunRef.current = detail.run_id
@@ -233,6 +526,10 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
     setFullRejectedSegs({})
     setSelection(null)
     setSelCandidate(null)
+    setSelSuggestions([])
+    setSelSuggestLoading(false)
+    setHoveredSuggestion(null)
+    suggestReqSeqRef.current += 1
     setExpandedQuotes({})
     setCollapsedChapters({})
     setPauseAfterAudio(Boolean(detail.estimate?.exceeds_single_cap))
@@ -371,6 +668,102 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
     if (!draft) return 0
     return draft.segments.reduce((acc, s) => acc + s.text.replace(/[^\u4e00-\u9fff0-9A-Za-z]/g, '').length, 0)
   }, [draft])
+
+  const fetchSelectionSuggestions = useCallback(
+    async (
+      sel: { segIndex: number; segId: string; startOffset: number; endOffset: number; span: string },
+      opts?: { forceRefresh?: boolean; excludeLabels?: string[] }
+    ) => {
+      const curDraft = latestDraftRef.current
+      if (!curDraft) return
+      const seg = curDraft.segments[sel.segIndex]
+      if (!seg) return
+      const cacheKey = `${detail.run_id}::${sel.segId}::${sel.span}`
+
+      if (!opts?.forceRefresh) {
+        const cached = suggestCacheRef.current.get(cacheKey)
+        if (cached && cached.length > 0) {
+          setSelSuggestions(cached)
+          setSelSuggestSource('ai')
+          setSelSuggestLoading(false)
+          return
+        }
+      }
+
+      const seq = ++suggestReqSeqRef.current
+      if (!opts?.forceRefresh) {
+        setSelSuggestions(
+          buildLocalSelectionSuggestions(sel.segIndex, curDraft.segments.length, seg.visual_type, sel.span)
+        )
+        setSelSuggestSource('local')
+      }
+      setSelSuggestLoading(true)
+
+      try {
+        const res = await api.suggestSelectionEdits(detail.run_id, {
+          seg_id: sel.segId,
+          start_offset: sel.startOffset,
+          end_offset: sel.endOffset,
+          expected_span: sel.span,
+          current_seg_text: seg.text,
+          exclude_labels: opts?.excludeLabels,
+        })
+        if (suggestReqSeqRef.current !== seq || mountedRunRef.current !== detail.run_id) return
+        if (res.options && res.options.length > 0) {
+          setSelSuggestions(res.options)
+          setSelSuggestSource(res.source === 'ai' ? 'ai' : 'heuristic')
+          if (res.source === 'ai') {
+            suggestCacheRef.current.set(cacheKey, res.options)
+          }
+        }
+      } catch {
+        // Keep local sentence-aware suggestions silently
+      } finally {
+        if (suggestReqSeqRef.current === seq) {
+          setSelSuggestLoading(false)
+        }
+      }
+    },
+    [detail.run_id]
+  )
+
+  useEffect(() => {
+    setHoveredSuggestion(null)
+    if (!selection || isReadOnly) {
+      suggestReqSeqRef.current += 1
+      setSelSuggestLoading(false)
+      return
+    }
+    const curDraft = latestDraftRef.current
+    const seg = curDraft?.segments[selection.segIndex]
+    const cacheKey = `${detail.run_id}::${selection.segId}::${selection.span}`
+    const cached = suggestCacheRef.current.get(cacheKey)
+    if (cached && cached.length > 0) {
+      setSelSuggestions(cached)
+      setSelSuggestSource('ai')
+      setSelSuggestLoading(false)
+      return
+    }
+    if (curDraft && seg) {
+      setSelSuggestions(
+        buildLocalSelectionSuggestions(selection.segIndex, curDraft.segments.length, seg.visual_type, selection.span)
+      )
+      setSelSuggestSource('local')
+    }
+    setSelSuggestLoading(true)
+    const timer = window.setTimeout(() => {
+      void fetchSelectionSuggestions(selection)
+    }, 160)
+    return () => window.clearTimeout(timer)
+  }, [
+    detail.run_id,
+    isReadOnly,
+    selection?.segId,
+    selection?.startOffset,
+    selection?.endOffset,
+    selection?.span,
+    fetchSelectionSuggestions,
+  ])
 
   const handleTextSelect = (segIndex: number, e: React.SyntheticEvent<HTMLTextAreaElement>) => {
     if (isReadOnly || !draft) return
@@ -781,8 +1174,22 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
             <div className="mx-auto flex max-w-[1180px] flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-[#161618]">
                 <span className="rounded-full bg-[#161618] px-2.5 py-0.5 text-[11px] text-white">
-                  AI 候选稿 · 改了 {fullCandidate.changed_seg_ids.length} 句
+                  AI 候选稿 · 改了{' '}
+                  {draft
+                    ? draft.segments.filter((s, idx) => {
+                        const c = fullCandidate.candidate_script?.segments[idx]
+                        return Boolean(c && c.text.trim() !== s.text.trim() && !fullRejectedSegs[s.id])
+                      }).length
+                    : fullCandidate.changed_seg_ids.length}{' '}
+                  句
                 </span>
+                {fullViewMode === 'diff' && (
+                  <span className="hidden items-center gap-1.5 text-[11px] text-[#71717a] sm:inline-flex">
+                    <span className="rounded bg-rose-100/90 px-1.5 py-0.5 text-rose-700 line-through">删去</span>
+                    <span className="rounded bg-emerald-100/95 px-1.5 py-0.5 font-medium text-emerald-900">改为</span>
+                    <span>未改字样不变</span>
+                  </span>
+                )}
                 <span className="text-[#3f3f46]">
                   新标题：{fullCandidate.candidate_script.title_recommended.line1} /{' '}
                   {fullCandidate.candidate_script.title_recommended.line2}
@@ -879,57 +1286,127 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                   />
                 </div>
 
-                {/* Floating Exact-Offset Selection AI Bar */}
+                {/* Floating Exact-Offset Selection AI Bar (Dynamic Per-Sentence Contextual Chips) */}
                 <AnimatePresence>
                   {selection && !isReadOnly && (
                     <motion.div
                       initial={{ opacity: 0, y: 6 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 4 }}
-                      className="sticky top-2 z-20 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#161618] px-3.5 py-2 text-white shadow-[0_12px_28px_-10px_rgba(0,0,0,0.35)]"
+                      transition={prefersReduced ? { duration: 0.1 } : { type: 'spring', stiffness: 460, damping: 32 }}
+                      className="sticky top-2 z-20 mt-4 rounded-2xl bg-[#161618] px-3.5 py-2 text-white shadow-[0_12px_28px_-10px_rgba(0,0,0,0.35)]"
                     >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="max-w-[180px] truncate rounded bg-white/15 px-2 py-0.5 text-[11.5px]">
-                          「{selection.span}」
-                        </span>
-                        {['更口语', '更精简', '更有冲击力'].map((chip) => (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="max-w-[168px] truncate rounded bg-white/15 px-2 py-0.5 text-[11.5px]">
+                            「{selection.span}」
+                          </span>
+                          <span
+                            title={selSuggestLoading ? '正在结合本句与直播原话定制改法…' : selSuggestSource === 'ai' ? '已根据本句语境动态生成' : '句位智能推荐'}
+                            className="inline-flex items-center text-white/55"
+                          >
+                            <Sparkles className={`size-3 ${selSuggestLoading ? 'animate-pulse text-amber-300' : selSuggestSource === 'ai' ? 'text-amber-300/90' : 'text-white/45'}`} />
+                          </span>
+                          <AnimatePresence mode="wait">
+                            <motion.div
+                              key={`${selSuggestSource}:${selSuggestions.map((o) => o.label).join('|')}`}
+                              initial={prefersReduced ? false : { opacity: 0, y: 3 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={prefersReduced ? undefined : { opacity: 0, y: -3 }}
+                              transition={{ duration: 0.16 }}
+                              className="flex flex-wrap items-center gap-1.5"
+                            >
+                              {selSuggestions.map((opt, idx) => (
+                                <motion.button
+                                  key={opt.label}
+                                  type="button"
+                                  disabled={selLoading}
+                                  initial={prefersReduced ? false : { opacity: 0, scale: 0.96 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  transition={{ duration: 0.15, delay: idx * 0.03 }}
+                                  onMouseEnter={() => setHoveredSuggestion(opt)}
+                                  onMouseLeave={() => setHoveredSuggestion((cur) => (cur?.label === opt.label ? null : cur))}
+                                  onFocus={() => setHoveredSuggestion(opt)}
+                                  onBlur={() => setHoveredSuggestion((cur) => (cur?.label === opt.label ? null : cur))}
+                                  onClick={() => runSelectionAI(opt.instruction)}
+                                  title={opt.hint ? `${opt.hint}\n指令：${opt.instruction}` : opt.instruction}
+                                  className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11.5px] transition disabled:opacity-40 ${
+                                    selSuggestLoading
+                                      ? 'bg-white/10 text-white/75 hover:bg-white/20'
+                                      : 'bg-white/14 text-white hover:bg-white/24'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </motion.button>
+                              ))}
+                            </motion.div>
+                          </AnimatePresence>
                           <button
-                            key={chip}
+                            type="button"
+                            disabled={selLoading || selSuggestLoading}
+                            onClick={() =>
+                              void fetchSelectionSuggestions(selection, {
+                                forceRefresh: true,
+                                excludeLabels: selSuggestions.map((o) => o.label),
+                              })
+                            }
+                            title="针对这句话换 3 个新改法方向"
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-full text-white/55 transition hover:bg-white/12 hover:text-white disabled:opacity-35"
+                          >
+                            <RefreshCw className={`size-3 ${selSuggestLoading ? 'animate-spin' : ''}`} />
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            value={selection.customPrompt}
+                            onChange={(e) => setSelection({ ...selection, customPrompt: e.target.value })}
+                            onKeyDown={(e) => e.key === 'Enter' && selection.customPrompt.trim() && runSelectionAI(selection.customPrompt)}
+                            placeholder="自定义改法…"
+                            className="h-7 w-36 rounded-full bg-white/12 px-2.5 text-[11.5px] text-white placeholder:text-white/50 outline-none focus:bg-white/18"
+                          />
+                          <button
                             type="button"
                             disabled={selLoading}
-                            onClick={() => runSelectionAI(chip)}
-                            className="cursor-pointer rounded-full bg-white/12 px-2.5 py-0.5 text-[11.5px] hover:bg-white/22 disabled:opacity-40"
+                            onClick={() => runSelectionAI(selection.customPrompt.trim() || '更自然顺口')}
+                            className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-[11.5px] font-medium text-[#161618] disabled:opacity-50"
                           >
-                            {chip}
+                            {selLoading && <Loader2 className="size-3 animate-spin" />}
+                            改写
                           </button>
-                        ))}
+                          <button
+                            type="button"
+                            onClick={() => setSelection(null)}
+                            className="p-1 text-white/60 hover:text-white"
+                          >
+                            <X className="size-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          value={selection.customPrompt}
-                          onChange={(e) => setSelection({ ...selection, customPrompt: e.target.value })}
-                          onKeyDown={(e) => e.key === 'Enter' && selection.customPrompt.trim() && runSelectionAI(selection.customPrompt)}
-                          placeholder="自定义改法…"
-                          className="h-7 w-36 rounded-full bg-white/12 px-2.5 text-[11.5px] text-white placeholder:text-white/50 outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={selLoading}
-                          onClick={() => runSelectionAI(selection.customPrompt.trim() || '更自然顺口')}
-                          className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-white px-3 text-[11.5px] font-medium text-[#161618] disabled:opacity-50"
-                        >
-                          {selLoading && <Loader2 className="size-3 animate-spin" />}
-                          改写
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelection(null)}
-                          className="p-1 text-white/60 hover:text-white"
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      </div>
-    </motion.div>
+                      <AnimatePresence>
+                        {(hoveredSuggestion?.hint || selSuggestLoading) && (
+                          <motion.div
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={{ opacity: 0, height: 0 }}
+                            transition={{ duration: 0.14 }}
+                            className="overflow-hidden"
+                          >
+                            <div className="mt-1.5 flex items-center gap-1.5 border-t border-white/10 pt-1.5 text-[11px] text-white/70">
+                              {hoveredSuggestion?.hint ? (
+                                <>
+                                  <span className="shrink-0 rounded bg-white/12 px-1.5 py-0.5 text-[10px] text-amber-200">
+                                    {hoveredSuggestion.label}
+                                  </span>
+                                  <span className="truncate">{hoveredSuggestion.hint}</span>
+                                </>
+                              ) : (
+                                <span className="text-white/55">正在结合上下文与直播原话定制这句话的 3 个专属改法…</span>
+                              )}
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </motion.div>
                   )}
                 </AnimatePresence>
 
@@ -966,7 +1443,9 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                                   if (!seg) return null
                                   const candSeg = fullCandidate?.candidate_script?.segments[segIdx]
                                   const isRejected = Boolean(fullRejectedSegs[seg.id])
-                                  const hasFullChange = Boolean(candSeg && candSeg.text !== seg.text && !isRejected)
+                                  const hasFullChange = Boolean(
+                                    candSeg && candSeg.text.trim() !== seg.text.trim() && !isRejected
+                                  )
                                   const hasSelDiff = selCandidate?.seg_idx === segIdx
                                   const badge = visualBadgeStyle(seg.visual_type)
 
@@ -1004,12 +1483,11 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                                             </div>
                                             <p>
                                               {seg.text.slice(0, selCandidate.start_offset)}
-                                              <span className="rounded bg-red-100 px-1 text-red-700 line-through">
-                                                {selCandidate.original_span}
-                                              </span>{' '}
-                                              <span className="rounded bg-emerald-100 px-1 font-medium text-emerald-800">
-                                                {selCandidate.replacement_span}
-                                              </span>
+                                              <InlineDiffText
+                                                oldText={selCandidate.original_span}
+                                                newText={selCandidate.replacement_span}
+                                                inlineOnly
+                                              />
                                               {seg.text.slice(selCandidate.end_offset)}
                                             </p>
                                           </div>
@@ -1019,9 +1497,8 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                                               {candSeg.text}
                                             </div>
                                           ) : (
-                                            <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14.5px] leading-[1.75]">
-                                              <div className="text-[#9c9ca5] line-through">{seg.text}</div>
-                                              <div className="mt-1 font-medium text-[#161618]">{candSeg.text}</div>
+                                            <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3 py-2.5 text-[15px] leading-[1.8]">
+                                              <InlineDiffText oldText={seg.text} newText={candSeg.text} />
                                               <div className="mt-2 flex items-center gap-2">
                                                 <button
                                                   type="button"

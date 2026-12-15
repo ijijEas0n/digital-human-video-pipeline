@@ -84,6 +84,7 @@ from pipeline.v4.script_rewrite import (
     rewrite_full_script_candidate,
     rewrite_selection_candidate,
     save_script_with_rev_guard,
+    suggest_selection_rewrite_options,
     validate_editable_script,
 )
 from pipeline.v4.script_structure import (
@@ -1495,6 +1496,53 @@ def save_script(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+class SuggestSelectionReq(BaseModel):
+    seg_id: str
+    start_offset: int
+    end_offset: int
+    expected_span: str = ""
+    current_seg_text: str | None = None
+    exclude_labels: list[str] | None = None
+
+
+@app.post("/api/video/runs/{run_id}/script/suggest-selection")
+def suggest_selection_edits(run_id: str, req: SuggestSelectionReq) -> dict[str, Any]:
+    """Generate 3 dynamic, sentence-specific optimization chips for a highlighted script span."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    script = _read_json(run_dir / "script.json")
+    if not script:
+        raise HTTPException(status_code=404, detail="未找到口播稿件")
+    topic = _read_json(run_dir / "topic.json") or {}
+    quotes = _load_source_quotes(run_dir, topic, state)
+    profile = load_profile()
+
+    try:
+        res = suggest_selection_rewrite_options(
+            script=script,
+            seg_id=req.seg_id,
+            start_offset=req.start_offset,
+            end_offset=req.end_offset,
+            expected_span=req.expected_span,
+            source_quotes=quotes,
+            profile=profile,
+            current_seg_text=req.current_seg_text,
+            exclude_labels=req.exclude_labels,
+        )
+        cost = float(res.get("est_cost_cny") or 0.0)
+        if cost > 0 and not is_legacy_archived_state(state):
+            def _add_cost(st: dict[str, Any]) -> None:
+                c = st.setdefault("cost_cny", {})
+                c["deepseek_est"] = round(float(c.get("deepseek_est") or 0.0) + cost, 4)
+
+            update_state_atomic(run_dir, _add_cost)
+        return res
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"生成改写建议失败：{e}")
 
 
 class AIRewriteReq(BaseModel):
