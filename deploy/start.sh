@@ -6,12 +6,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-export DSH_HOME="${DSH_HOME:-$HOME/DigitalHumanStudio}"
-export DSH_DATA_DIR="${DSH_DATA_DIR:-$DSH_HOME/data}"
-export DSH_RUNTIME_DIR="${DSH_RUNTIME_DIR:-$DSH_HOME/app/runtime}"
-export DSH_PORT="${DSH_PORT:-8790}"
-export HF_HOME="${HF_HOME:-$DSH_RUNTIME_DIR/models/huggingface}"
-export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+# Unified PATH + DSH_* environment bootstrap
+# shellcheck source=_env.sh
+source "$SCRIPT_DIR/_env.sh"
+dsh_init_env "$APP_DIR"
 
 PY_BIN="$DSH_RUNTIME_DIR/venv/bin/python"
 if [ ! -x "$PY_BIN" ]; then

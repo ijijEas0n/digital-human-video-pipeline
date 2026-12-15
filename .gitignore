@@ -22,12 +22,16 @@ dist/
 .env.*
 *.pem
 *.key
+configs/.*_local.json
+.dsh_env_readiness_stamp.json
 
 # Media binaries & large generated outputs (kept locally in ~/dsh_cache or out/)
 out/
 runs/
 livestreams/
 assets/
+exports/
+音色试听/
 work/
 rh_chunks/
 *.mp4
@@ -35,6 +39,7 @@ rh_chunks/
 *.mkv
 *.avi
 *.wav
+!deploy/fixtures/selftest_zh.wav
 *.mp3
 *.m4a
 *.aac

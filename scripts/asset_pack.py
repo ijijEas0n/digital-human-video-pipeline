@@ -162,6 +162,10 @@ def import_pack(pack_tar: pathlib.Path, overwrite: bool = False) -> dict[str, An
             for member in tf.getmembers():
                 if member.name.startswith("/") or ".." in pathlib.Path(member.name).parts:
                     raise RuntimeError(f"不安全的归档路径: {member.name}")
+                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                    raise RuntimeError(f"拒绝解压特殊链接或设备成员: {member.name}")
+                if not (member.isfile() or member.isdir()):
+                    raise RuntimeError(f"不支持的归档成员类型: {member.name}")
             tf.extractall(tmp_dir)
 
         man_path = tmp_dir / "manifest.json"
