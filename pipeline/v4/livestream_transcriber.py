@@ -15,6 +15,7 @@ Design guarantees:
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -23,14 +24,15 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Any
 
-from .common import atomic_write_json, is_legacy_archived_state, read_state_readonly, utc_now_iso
+from .common import atomic_write_json, is_legacy_archived_state, load_profile, read_state_readonly, utc_now_iso
 from .job_orchestrator import get_pool_path
-from .runtime_paths import get_livestreams_root, get_runs_root
+from .runtime_paths import get_hf_cache_dir, get_livestreams_root, get_runs_root
 
 MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".m4a", ".mp3", ".wav", ".aac", ".flac", ".webm"}
 DEFAULT_INITIAL_PROMPT = "以下是保研、考研、科研论文、学科竞赛与高校规划的中文直播口播内容，请使用规范简体中文和标点。"
@@ -262,38 +264,89 @@ class LivestreamTranscribeManager:
             t = threading.Thread(target=self._worker_loop, daemon=True, name="livestream-transcriber")
             t.start()
 
-    def _get_whisper_model(self) -> Any:
-        with self._model_lock:
-            if self._whisper_model is not None:
-                return self._whisper_model
-            if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() not in ("1", "true", "yes"):
-                os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            os.environ.pop("ALL_PROXY", None)
-            os.environ.pop("all_proxy", None)
-            from faster_whisper import WhisperModel
+    def _run_whisper_subprocess(
+        self,
+        wav_path: pathlib.Path,
+        out_txt: pathlib.Path,
+        dur: float,
+        fp: str,
+    ) -> tuple[list[str], float]:
+        """Run faster-whisper inside the configured audio virtualenv (`venv_audio_python`) with live progress."""
+        try:
+            profile = load_profile()
+            whisper_py = str((profile.get("paths") or {}).get("venv_audio_python") or sys.executable)
+        except Exception:
+            whisper_py = sys.executable
+        if not pathlib.Path(whisper_py).is_file():
+            whisper_py = sys.executable
 
-            threads = min(6, max(2, (os.cpu_count() or 4) - 2))
-            try:
-                self._whisper_model = WhisperModel(
-                    "small",
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=threads,
-                    local_files_only=True,
-                )
-            except Exception:
-                if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
-                    os.environ["HF_HUB_OFFLINE"] = "0"
-                    self._whisper_model = WhisperModel(
-                        "small",
-                        device="cpu",
-                        compute_type="int8",
-                        cpu_threads=threads,
-                        local_files_only=False,
+        env = os.environ.copy()
+        hf_dir = get_hf_cache_dir()
+        if hf_dir is not None:
+            env["HF_HOME"] = str(hf_dir)
+        if env.get("WHISPER_ALLOW_DOWNLOAD", "").strip() not in ("1", "true", "yes"):
+            env.setdefault("HF_HUB_OFFLINE", "1")
+        env.pop("ALL_PROXY", None)
+        env.pop("all_proxy", None)
+
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        worker_script = pathlib.Path(__file__).resolve().parent / "whisper_transcribe_worker.py"
+        cmd = [
+            whisper_py,
+            "-u",
+            str(worker_script),
+            "--wav",
+            str(wav_path),
+            "--out",
+            str(out_txt),
+            "--duration",
+            f"{dur:.3f}",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            cwd=str(repo_root),
+        )
+        detected_dur = dur
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            ln = raw_line.strip()
+            if ln.startswith("PROGRESS:"):
+                try:
+                    info = json.loads(ln[len("PROGRESS:") :])
+                    d_val = float(info.get("duration") or detected_dur or 0.0)
+                    if d_val > 0:
+                        detected_dur = d_val
+                    seg_end = float(info.get("processed_sec") or 0.0)
+                    line_cnt = int(info.get("lines") or 0)
+                    pct = (
+                        5 + int(min(93.0, (seg_end / detected_dur) * 93.0))
+                        if detected_dur > 0
+                        else min(95, 10 + line_cnt // 20)
                     )
-                else:
-                    raise RuntimeError("未找到本地 faster-whisper small 模型，无法离线自动转录")
-            return self._whisper_model
+                    self._update_job(
+                        fp,
+                        duration_sec=round(detected_dur, 2),
+                        processed_sec=round(seg_end, 1),
+                        percent=max(5, min(98, pct)),
+                        lines=line_cnt,
+                    )
+                except Exception:
+                    pass
+        stderr_txt = proc.stderr.read() if proc.stderr else ""
+        ret = proc.wait()
+        if ret != 0:
+            err_lines = [x.strip() for x in stderr_txt.splitlines() if x.strip()]
+            msg = err_lines[-1] if err_lines else f"Whisper 子进程退出码 {ret}"
+            raise RuntimeError(msg[:260])
+        if not out_txt.is_file():
+            raise RuntimeError("离线转录未生成文字输出文件")
+        lines = [x.strip() for x in out_txt.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
+        return lines, detected_dur
 
     def discover_media(self) -> list[dict[str, Any]]:
         """Scan livestreams/ for media files and merge with cached meta & active transcription jobs."""
@@ -542,37 +595,8 @@ class LivestreamTranscribeManager:
                 self._update_job(fp, duration_sec=round(dur, 2))
 
             self._update_job(fp, percent=5)
-            model = self._get_whisper_model()
-            segments_gen, info = model.transcribe(
-                str(tmp_wav),
-                language="zh",
-                beam_size=2,
-                condition_on_previous_text=False,
-                vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 500},
-                initial_prompt=DEFAULT_INITIAL_PROMPT,
-            )
-            if dur <= 0 and getattr(info, "duration", None):
-                dur = float(info.duration)
-                self._update_job(fp, duration_sec=round(dur, 2))
-
-            lines: list[str] = []
-            last_update_ts = time.monotonic()
-            for seg in segments_gen:
-                seg_lines = _split_transcript_segment(getattr(seg, "text", "") or "")
-                if seg_lines:
-                    lines.extend(seg_lines)
-                now = time.monotonic()
-                if now - last_update_ts >= 0.8:
-                    last_update_ts = now
-                    seg_end = float(getattr(seg, "end", 0.0) or 0.0)
-                    pct = 5 + int(min(93.0, (seg_end / dur) * 93.0)) if dur > 0 else min(95, 10 + len(lines) // 20)
-                    self._update_job(
-                        fp,
-                        processed_sec=round(seg_end, 1),
-                        percent=max(5, min(98, pct)),
-                        lines=len(lines),
-                    )
+            tmp_out_txt = pathlib.Path(tmpdir) / "transcript.txt"
+            lines, dur = self._run_whisper_subprocess(tmp_wav, tmp_out_txt, dur, fp)
 
         if len(lines) < 5 and sum(len(x) for x in lines) < 100:
             self._update_job(
