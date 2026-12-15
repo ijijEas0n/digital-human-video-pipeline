@@ -33,6 +33,10 @@ from .script_structure import (
     normalize_duration_tier,
     resolve_script_structure,
 )
+from .runtime_paths import (
+    get_repo_script_examples_path,
+    get_script_examples_path,
+)
 from .studio_config import load_studio_settings
 
 EXAMPLES_PATH = REPO_ROOT / "configs/script_examples.json"
@@ -49,10 +53,26 @@ AI_CLICHE_BANNED = [
 
 
 def _load_gold_examples(limit: int = 2) -> list[dict[str, Any]]:
-    if not EXAMPLES_PATH.is_file():
-        return []
-    data = json.loads(EXAMPLES_PATH.read_text(encoding="utf-8"))
-    return (data.get("examples") or [])[:limit]
+    by_id: dict[str, dict[str, Any]] = {}
+    ordered: list[dict[str, Any]] = []
+    # Load customer-saved gold examples first (highest priority), then repo built-in defaults
+    for p in (get_script_examples_path(), get_repo_script_examples_path()):
+        if not p or not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for ex in (data.get("examples") or []):
+            if not isinstance(ex, dict):
+                continue
+            eid = str(ex.get("example_id") or "")
+            if eid and eid in by_id:
+                continue
+            if eid:
+                by_id[eid] = ex
+            ordered.append(ex)
+    return ordered[:limit]
 
 
 def _format_examples_for_prompt(examples: list[dict[str, Any]]) -> str:

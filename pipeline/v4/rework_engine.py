@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -269,13 +270,17 @@ VALID_TEXT_EDIT_SCOPES = ("subtitle_only", "subtitle_audio", "subtitle_audio_lip
 
 
 def _estimate_anchor_lipsync_cost_cny(profile: dict[str, Any], seg_dur_sec: float = 6.0) -> float:
-    prov = str(profile.get("lipsync_provider") or "runninghub").strip().lower()
+    prov = str(profile.get("lipsync_provider") or "wavespeed").strip().lower()
+    st_cfg = profile.get("structure") or {}
+    fps = float(st_cfg.get("fps", 25))
+    pad_frames = float(st_cfg.get("pad_frames", 8))
+    padded_sec = float(seg_dur_sec) + (2.0 * pad_frames / max(1.0, fps))
     if prov == "wavespeed":
         ws = profile.get("wavespeed") or {}
         pps = float(ws.get("price_per_sec_usd", 0.01))
         rate = float(ws.get("usd_to_cny", 7.25))
-        return round(max(3.0, float(seg_dur_sec)) * pps * rate, 2)
-    return 0.18
+        return round(max(3.0, math.ceil(padded_sec)) * pps * rate, 2)
+    return round(max(0.18, padded_sec * 0.032), 2)
 
 
 def _sub_indices_for_segment(
@@ -750,11 +755,40 @@ def validate_and_normalize_rework_item(
                     "status": "need_clarification",
                 }
             if new_text:
-                sub_overrides = [{"sub_idx": matched_sub_idx, "old_text": orig_text, "new_text": new_text}]
-                if not new_seg_text_param and orig_text and orig_text in target_seg_text:
-                    final_seg_text = target_seg_text.replace(orig_text, new_text, 1)
-                elif not new_seg_text_param:
-                    final_seg_text = new_text
+                sub_overrides = [{"sub_idx": matched_sub_idx, "seg_id": target_seg_id, "old_text": orig_text, "new_text": new_text}]
+                if not new_seg_text_param:
+                    if orig_text and orig_text in target_seg_text:
+                        final_seg_text = target_seg_text.replace(orig_text, new_text, 1)
+                    else:
+                        # Punctuation-insensitive span matching so multi-card segments are NEVER truncated!
+                        _PUNC = set(" ，。！？!?；;、：:,.…—-\"'「」『』（）()")
+                        norm_chars: list[str] = []
+                        orig_positions: list[int] = []
+                        for pos_i, ch in enumerate(target_seg_text):
+                            if ch not in _PUNC:
+                                norm_chars.append(ch)
+                                orig_positions.append(pos_i)
+                        norm_seg = "".join(norm_chars)
+                        norm_orig = "".join(ch for ch in (orig_text or "") if ch not in _PUNC)
+                        idx_norm = norm_seg.find(norm_orig) if norm_orig else -1
+                        raw_sc_peek = str(params.get("edit_scope") or "").strip()
+                        if idx_norm >= 0 and norm_orig:
+                            s_pos = orig_positions[idx_norm]
+                            e_pos = orig_positions[idx_norm + len(norm_orig) - 1] + 1
+                            final_seg_text = target_seg_text[:s_pos] + new_text + target_seg_text[e_pos:]
+                        elif raw_sc_peek in ("subtitle_audio", "subtitle_audio_lipsync") and len(_sub_indices_for_segment(target_seg_id, subs, seg_timings)) > 1:
+                            return {
+                                "id": item_id,
+                                "kind": "need_clarification",
+                                "time_sec": loc["time_sec"],
+                                "seg_id": target_seg_id,
+                                "label": "原句较长，请点选具体要改的词",
+                                "question": f"本句分为多条字幕，直接替换单屏文字会误删后半句，请在右侧点选具体字词（@引用）或填写完整新句子",
+                                "options": ["点选具体词修改"],
+                                "status": "need_clarification",
+                            }
+                        else:
+                            final_seg_text = target_seg_text or new_text
 
         raw_scope = params.get("edit_scope")
         edit_scope = str(raw_scope).strip() if raw_scope else None
@@ -786,6 +820,8 @@ def validate_and_normalize_rework_item(
         elif effective_scope == "subtitle_audio":
             est_cost = 0.03
             scope_desc = f"改文稿 + 仅重配第 {target_para_idx} 段声音并重对齐字幕（不重做口型）"
+            if is_lipsync_anchor:
+                warns.append("本句为主播正脸出镜，仅重配音不重做口型可能出现嘴型与新词轻微不同步，如变动较大建议改选「改字+重配音+改口型」")
         else:
             est_cost = 0.0
             scope_desc = "仅修正画面显示字幕（不重配音、不重做口型）"
@@ -894,7 +930,19 @@ def validate_and_normalize_rework_item(
         anchor_seg = para_anchors[0] if para_anchors else None
         warns = [clamp_warn] if clamp_warn else []
         tier_zh = {"slow": "偏慢", "normal": "标准", "fast": "偏快"}.get(tier_name, "标准")
-        est_c = round(0.03 + len(para_anchors) * 0.18, 2)
+        seg_timings_ra = (bundle.get("subtitles_aligned") or {}).get("seg_timings") or {}
+        anchor_ls_sum = sum(
+            _estimate_anchor_lipsync_cost_cny(
+                profile,
+                seg_dur_sec=max(
+                    3.0,
+                    float((seg_timings_ra.get(asid) or {}).get("end", 6.0))
+                    - float((seg_timings_ra.get(asid) or {}).get("start", 0.0)),
+                ),
+            )
+            for asid in para_anchors
+        )
+        est_c = round(0.03 + anchor_ls_sum, 2)
         scope_d = (
             f"仅重配第 {para_idx} 段并重做本段 {len(para_anchors)} 个露脸锚点（其余段锁位保留）"
             if para_anchors
@@ -936,6 +984,10 @@ def validate_and_normalize_rework_item(
                 ],
                 "status": "unsupported",
             }
+        seg_timings_pl = (bundle.get("subtitles_aligned") or {}).get("seg_timings") or {}
+        tm_pl = seg_timings_pl.get(target_seg) or {}
+        pl_dur = max(3.0, float(tm_pl.get("end", 6.0)) - float(tm_pl.get("start", 0.0)))
+        pl_cost = _estimate_anchor_lipsync_cost_cny(profile, seg_dur_sec=pl_dur)
         return {
             "id": item_id,
             "kind": "executable",
@@ -945,7 +997,7 @@ def validate_and_normalize_rework_item(
             "label": f"重做露脸口型（{loc['time_sec']:.0f}s）",
             "params": {"seg_id": target_seg},
             "scope_desc": "仅重做本段人物露脸口型（保留其他片段与配音）",
-            "est_cost_cny": 0.18,
+            "est_cost_cny": pl_cost,
             "warnings": [],
         }
 
@@ -1037,7 +1089,7 @@ def compile_natural_language_rework(
     effective_time = loc["time_sec"] if loc.get("valid") else time_sec
     title_obj = (bundle.get("script") or {}).get("title_recommended") or {}
     subs = (bundle.get("subtitles_aligned") or {}).get("subtitles") or []
-    # Dynamic window around current timestamp so 4-6 min videos (100+ subtitle lines) never truncate!
+    # Dynamic window around current timestamp + ALWAYS include any @locked_mentions segs so long videos (>200s) never drop mentions!
     if len(subs) <= 60:
         sub_slice = list(enumerate(subs))
     else:
@@ -1045,7 +1097,18 @@ def compile_natural_language_rework(
         lo = max(0, int(center_i) - 25)
         hi = min(len(subs), lo + 55)
         lo = max(0, hi - 55)
-        sub_slice = [(i, subs[i]) for i in range(lo, hi)]
+        keep_indices = set(range(lo, hi))
+        mention_sids = {
+            str(m.get("seg_id") or "").strip()
+            for m in (locked_mentions or [])
+            if isinstance(m, dict) and str(m.get("seg_id") or "").strip()
+        }
+        if mention_sids:
+            for si_idx, s_obj in enumerate(subs):
+                if str(s_obj.get("seg_id") or "").strip() in mention_sids:
+                    for pad_j in range(max(0, si_idx - 1), min(len(subs), si_idx + 2)):
+                        keep_indices.add(pad_j)
+        sub_slice = [(i, subs[i]) for i in sorted(keep_indices)]
     sub_preview = "\n".join(
         f"  [{i}] {s['start']:.1f}-{s['end']:.1f}s: {s['text']}"
         for i, s in sub_slice
@@ -1115,25 +1178,57 @@ def compile_natural_language_rework(
 
     validated = []
     mentions_list = [m for m in (locked_mentions or []) if isinstance(m, dict) and str(m.get("text") or "").strip()]
+    consumed_mention_idxs: set[int] = set()
+    seg_timings_cmp = (bundle.get("subtitles_aligned") or {}).get("seg_timings") or {}
     for it in raw_items:
-        if explicit_seg and not it.get("seg_id"):
-            it["seg_id"] = explicit_seg
-        if it.get("time_sec") is None and effective_time is not None:
-            it["time_sec"] = effective_time
+        it = copy.deepcopy(it) if isinstance(it, dict) else {}
+        matched_m = None
+        matched_m_idx: int | None = None
         if str(it.get("action") or "") == "edit_subtitle":
             p = dict(it.get("params") or {})
-            # Match pre-selected @mention (exact text + mandatory scope chosen at @-pick time)
-            matched_m = None
             ft = str(p.get("find_text") or "").strip()
-            if ft:
-                for m in mentions_list:
+            it_sid = str(it.get("seg_id") or p.get("seg_id") or "").strip()
+            it_time = it.get("time_sec")
+            if mentions_list:
+                # Score candidate mentions: exact seg_id > closest time_sec > unused order, preventing repeated words in long videos from hijacking earlier segs!
+                cands: list[tuple[int, int, float, int, dict[str, Any]]] = []
+                for m_i, m in enumerate(mentions_list):
                     mt = str(m.get("text") or "").strip()
-                    if mt == ft or mt in ft or ft in mt:
-                        matched_m = m
-                        break
+                    text_match = (not ft) or (mt == ft) or (mt in ft) or (ft in mt)
+                    if not text_match:
+                        continue
+                    m_sid = str(m.get("seg_id") or "").strip()
+                    exact_sid_pen = 0 if (it_sid and m_sid and it_sid == m_sid) else 1
+                    used_pen = 1 if m_i in consumed_mention_idxs else 0
+                    time_dist = 1e9
+                    if it_time is not None:
+                        try:
+                            t_it = float(it_time)
+                            tm_m = seg_timings_cmp.get(m_sid) if m_sid else None
+                            if isinstance(tm_m, dict):
+                                m_mid = 0.5 * (float(tm_m.get("start", 0.0)) + float(tm_m.get("end", 0.0)))
+                                time_dist = abs(t_it - m_mid)
+                            elif m.get("time_sec") is not None:
+                                time_dist = abs(t_it - float(m["time_sec"]))
+                        except (TypeError, ValueError):
+                            time_dist = 1e9
+                    exact_text_pen = 0 if (ft and mt == ft) else 1
+                    cands.append((exact_sid_pen, used_pen, time_dist, exact_text_pen, m))
+                if cands:
+                    cands.sort(key=lambda tup: (tup[0], tup[1], tup[2], tup[3]))
+                    matched_m = cands[0][4]
+                    matched_m_idx = mentions_list.index(matched_m)
+                    consumed_mention_idxs.add(matched_m_idx)
             if matched_m is None and len(mentions_list) == 1:
                 matched_m = mentions_list[0]
             if matched_m is not None:
+                # Honor the matched @mention's own seg_id so multi-@ cross-segment edits NEVER collide onto seg #1!
+                m_sid = str(matched_m.get("seg_id") or "").strip()
+                if m_sid:
+                    it["seg_id"] = m_sid
+                    tm_m = seg_timings_cmp.get(m_sid)
+                    if isinstance(tm_m, dict):
+                        it["time_sec"] = float(tm_m.get("start", 0.0)) + 0.05
                 if not ft:
                     p["find_text"] = str(matched_m.get("text") or "").strip()
                 if matched_m.get("edit_scope"):
@@ -1143,6 +1238,10 @@ def compile_natural_language_rework(
                 if not p.get("edit_scope"):
                     p["edit_scope"] = None
             it["params"] = p
+        if explicit_seg and not it.get("seg_id"):
+            it["seg_id"] = explicit_seg
+        if it.get("time_sec") is None and effective_time is not None:
+            it["time_sec"] = effective_time
         validated.append(validate_and_normalize_rework_item(it, bundle, profile, settings))
 
     return {
@@ -1247,13 +1346,36 @@ def build_consolidated_rework_plan(
                     else []
                 )
                 for ov in ovs:
-                    sub_by_idx[int(ov["sub_idx"])] = {
+                    sidx = int(ov["sub_idx"])
+                    prev_sub = sub_by_idx.get(sidx)
+                    merged_new_text = str(ov["new_text"])
+                    merged_label = str(x.get("label") or "")
+                    base_old_text = (prev_sub.get("params") or {}).get("old_text", ov["old_text"]) if prev_sub else ov["old_text"]
+                    seg_tag = str(ov.get("seg_id") or p.get("seg_id") or x.get("seg_id") or "")
+                    if prev_sub:
+                        prev_new = str((prev_sub.get("params") or {}).get("new_text") or "")
+                        ft_cur = str(p.get("find_text") or "")
+                        rt_cur = str(p.get("replace_text") or "")
+                        if ft_cur and ft_cur in prev_new:
+                            merged_new_text = prev_new.replace(ft_cur, rt_cur, 1)
+                        merged_label = f"{prev_sub.get('label', '')}；{merged_label}".strip("；")
+                    sub_by_idx[sidx] = {
                         **x,
+                        "label": merged_label,
                         "params": {
                             **p,
-                            "sub_idx": int(ov["sub_idx"]),
-                            "old_text": ov["old_text"],
-                            "new_text": ov["new_text"],
+                            "seg_id": seg_tag,
+                            "sub_idx": sidx,
+                            "old_text": base_old_text,
+                            "new_text": merged_new_text,
+                            "sub_overrides": [
+                                {
+                                    "sub_idx": sidx,
+                                    "seg_id": seg_tag,
+                                    "old_text": base_old_text,
+                                    "new_text": merged_new_text,
+                                }
+                            ],
                         },
                     }
             else:
@@ -1261,14 +1383,42 @@ def build_consolidated_rework_plan(
                 sid = str(p.get("seg_id") or x.get("seg_id") or "")
                 pidx = int(p.get("para_idx") or st_resolved["seg_to_para"].get(sid) or 1)
                 if sid:
-                    script_text_edits[sid] = {
-                        "seg_id": sid,
-                        "para_idx": pidx,
-                        "old_seg_text": str(p.get("old_seg_text") or ""),
-                        "new_seg_text": str(p.get("new_seg_text") or p.get("new_text") or ""),
-                        "edit_scope": scope,
-                        "item": x,
-                    }
+                    prev_ste = script_text_edits.get(sid)
+                    if prev_ste:
+                        # Chain multiple edits targeting the same sentence so earlier edits are NEVER silently overwritten!
+                        chained_text = str(prev_ste["new_seg_text"])
+                        ft_cur = str(p.get("find_text") or "")
+                        rt_cur = str(p.get("replace_text") or "")
+                        if ft_cur and ft_cur in chained_text:
+                            chained_text = chained_text.replace(ft_cur, rt_cur, 1)
+                        else:
+                            chained_text = str(p.get("new_seg_text") or p.get("new_text") or chained_text)
+                        merged_scope = (
+                            "subtitle_audio_lipsync"
+                            if "subtitle_audio_lipsync" in (prev_ste["edit_scope"], scope)
+                            else scope
+                        )
+                        merged_item = copy.deepcopy(prev_ste["item"])
+                        merged_item["label"] = f"{prev_ste['item'].get('label', '')}；{x.get('label', '')}".strip("；")
+                        merged_item["params"]["new_seg_text"] = chained_text
+                        merged_item["params"]["edit_scope"] = merged_scope
+                        script_text_edits[sid] = {
+                            "seg_id": sid,
+                            "para_idx": pidx,
+                            "old_seg_text": prev_ste["old_seg_text"],
+                            "new_seg_text": chained_text,
+                            "edit_scope": merged_scope,
+                            "item": merged_item,
+                        }
+                    else:
+                        script_text_edits[sid] = {
+                            "seg_id": sid,
+                            "para_idx": pidx,
+                            "old_seg_text": str(p.get("old_seg_text") or ""),
+                            "new_seg_text": str(p.get("new_seg_text") or p.get("new_text") or ""),
+                            "edit_scope": scope,
+                            "item": x,
+                        }
                 if pidx not in audio_by_para:
                     tiers = settings.get("speed_tiers") or {"normal": 1.09}
                     audio_by_para[pidx] = {
@@ -1357,10 +1507,23 @@ def build_consolidated_rework_plan(
             "est_cost_cny": 0.0,
         })
 
-    # Accurate merged cost estimate (no double counting of lipsync when audio + lipsync target same paragraph)
+    # Accurate merged cost estimate (no double counting; uses exact per-anchor durations and active provider rate)
     est_tts = round(len(audio_by_para) * 0.03, 3)
-    lipsync_unit = _estimate_anchor_lipsync_cost_cny(profile)
-    est_lipsync = round(len(merged_lipsync_list) * lipsync_unit, 3)
+    seg_timings_plan = (bundle.get("subtitles_aligned") or {}).get("seg_timings") or {}
+    est_lipsync = round(
+        sum(
+            _estimate_anchor_lipsync_cost_cny(
+                profile,
+                seg_dur_sec=max(
+                    3.0,
+                    float((seg_timings_plan.get(s) or {}).get("end", 6.0))
+                    - float((seg_timings_plan.get(s) or {}).get("start", 0.0)),
+                ),
+            )
+            for s in merged_lipsync_list
+        ),
+        3,
+    )
     est_total = round(est_tts + est_lipsync, 3)
     confirm_thr = float((settings.get("budgets") or {}).get("rework_confirm_threshold_cny", 1.0))
 
@@ -1554,6 +1717,11 @@ def _apply_delete_segments(
     kept_para_ids = {p["para_id"] for p in mat_paras}
     script["schema_version"] = "v5.0"
     script["duration_tier"] = st_before["duration_tier"]
+    prev_del = list(script.get("rework_deleted_segments") or [])
+    for sid_d in sorted(del_set):
+        if sid_d not in prev_del:
+            prev_del.append(sid_d)
+    script["rework_deleted_segments"] = prev_del
     script["segments"] = [s for s in (script.get("segments") or []) if str(s.get("id") or "") not in del_set]
     script["paragraphs"] = mat_paras
     if isinstance(script.get("chapters"), list):
@@ -1632,6 +1800,33 @@ def _apply_delete_segments(
         vmeta["paragraphs"] = new_vm_paras
         atomic_write_json(vmeta_path, vmeta)
 
+        # Synchronize tts_paras/{para_id}.wav from trimmed voice.wav so subsequent audio rerolls NEVER reuse stale pre-delete audio!
+        tts_dir = run_dir / "tts_paras"
+        if voice_path.is_file() and tts_dir.is_dir():
+            for vp_item in new_vm_paras:
+                pid_w = str(vp_item["para_id"])
+                p_s = float(vp_item["start"])
+                p_e = float(vp_item["end"])
+                if p_e <= p_s + 0.04:
+                    continue
+                dst_pw = tts_dir / f"{pid_w}.wav"
+                tmp_pw = tts_dir / f".{pid_w}.cut.wav"
+                proc_pw = subprocess.run(
+                    [
+                        "ffmpeg", "-nostdin", "-y", "-v", "error",
+                        "-i", str(voice_path),
+                        "-ss", f"{p_s:.4f}", "-to", f"{p_e:.4f}",
+                        "-c:a", "pcm_s16le", str(tmp_pw),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc_pw.returncode == 0 and tmp_pw.is_file() and tmp_pw.stat().st_size > 1000:
+                    os.replace(tmp_pw, dst_pw)
+                else:
+                    tmp_pw.unlink(missing_ok=True)
+
     # 5. Update broll_plan.json (shift all surviving visuals & details)
     if broll_path.is_file():
         bp = json.loads(broll_path.read_text(encoding="utf-8"))
@@ -1663,8 +1858,28 @@ def _apply_delete_segments(
             except Exception:
                 pass
 
-    # 6. Shift avatar_chunks_manifest.json at ¥0 (preserving exact nf per untouched anchor!)
+    # 6. Shift avatar_chunks_manifest.json at ¥0 while preserving exact lip-sync anchor alignment!
     voice_sha = hashlib.sha256(voice_path.read_bytes()).hexdigest()[:16] if voice_path.is_file() else ""
+    # Also keep whisper_words.json shifted in sync with trimmed voice.wav
+    words_path = run_dir / "whisper_words.json"
+    if words_path.is_file():
+        try:
+            wdoc = json.loads(words_path.read_text(encoding="utf-8"))
+            new_w_list = []
+            for seg_w in (wdoc.get("segments") or []):
+                for w in (seg_w.get("words") or []):
+                    mid_w = 0.5 * (float(w.get("start", 0.0)) + float(w.get("end", 0.0)))
+                    if _in_cut(mid_w):
+                        continue
+                    ws_n = round(_map_t(float(w.get("start", 0.0))), 3)
+                    we_n = round(min(new_total_dur, max(ws_n + 0.02, _map_t(float(w.get("end", 0.0))))), 3)
+                    new_w_list.append({**w, "start": ws_n, "end": we_n})
+            wdoc["duration"] = round(new_total_dur, 4)
+            wdoc["segments"] = [{"start": 0.0, "end": round(new_total_dur, 4), "text": "", "words": new_w_list}]
+            atomic_write_json(words_path, wdoc)
+        except Exception:
+            pass
+
     if manifest_path.is_file():
         man = json.loads(manifest_path.read_text(encoding="utf-8"))
         man_fps = int(man.get("fps") or fps)
@@ -1673,10 +1888,43 @@ def _apply_delete_segments(
             sid = str(ch.get("seg_id") or "")
             if sid in del_set:
                 continue
-            ns = round(_map_t(float(ch.get("start_sec", 0.0))), 3)
             nf = int(ch.get("nf") or max(1, round(float(ch.get("dur", 0.0)) * man_fps)))
-            f0 = int(round(ns * man_fps))
+            # Compute chunk start relative to the anchor segment's TRUE speech start so deleting the segment
+            # immediately preceding an anchor NEVER shifts lip-sync late by pad_frames (4–8 frames)!
+            old_ch_start = float(ch.get("start_sec", 0.0))
+            old_seg_tm = seg_timings.get(sid)
+            new_seg_tm = new_seg_timings.get(sid)
+            if isinstance(old_seg_tm, dict) and isinstance(new_seg_tm, dict):
+                old_pad_sec = max(0.0, float(old_seg_tm["start"]) - old_ch_start)
+                target_start = float(new_seg_tm["start"]) - old_pad_sec
+                if target_start < 0.0:
+                    # Anchor became the very first segment at t=0: trim leading pad frames from the chunk if possible
+                    trim_sec = -target_start
+                    src_p = pathlib.Path(str(ch.get("src_mp4") or ""))
+                    trim_frames = int(round(trim_sec * man_fps))
+                    if src_p.is_file() and 0 < trim_frames < nf - 2:
+                        tmp_trim = src_p.with_suffix(".trim.mp4")
+                        pr = subprocess.run(
+                            [
+                                "ffmpeg", "-nostdin", "-y", "-v", "error",
+                                "-ss", f"{trim_frames / float(man_fps):.4f}",
+                                "-i", str(src_p),
+                                "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p",
+                                str(tmp_trim),
+                            ],
+                            capture_output=True, text=True, check=False,
+                        )
+                        if pr.returncode == 0 and tmp_trim.is_file() and tmp_trim.stat().st_size > 5000:
+                            os.replace(tmp_trim, src_p)
+                            nf = max(2, nf - trim_frames)
+                        else:
+                            tmp_trim.unlink(missing_ok=True)
+                    target_start = 0.0
+                f0 = int(round(target_start * man_fps))
+            else:
+                f0 = int(round(_map_t(old_ch_start) * man_fps))
             f1 = f0 + nf
+            ns = round(f0 / man_fps, 3)
             ne = round(f1 / man_fps, 3)
             new_chunks.append({
                 **ch,
@@ -1782,6 +2030,7 @@ def execute_rework_plan(
         "broll_preview.jpg",
         "voice.wav",
         "voice_meta.json",
+        "whisper_words.json",
         "subtitles_aligned.json",
         "subtitle_overrides.json",
         "subtitle_style.json",
@@ -1810,6 +2059,9 @@ def execute_rework_plan(
             dst = run_dir / fn
             if bk.is_file():
                 shutil.copy2(bk, dst)
+            elif dst.is_file():
+                # File did not exist before rework (e.g. newly written disclaimer.json): remove residue cleanly!
+                dst.unlink(missing_ok=True)
         for dname in ("tts_paras", "avatar_chunks"):
             if (rollback_dir / dname).is_dir():
                 if (run_dir / dname).is_dir():
@@ -1952,35 +2204,104 @@ def execute_rework_plan(
                         "新配音超出原时间槽安全变速上限，需重算后续露脸口型以避免音画错位",
                         overflow_details=overflows,
                         affected_anchors=affected_anchors,
-                        est_extra_cost_cny=round(len(extra_anchors) * 0.18, 2),
+                        est_extra_cost_cny=round(len(extra_anchors) * _estimate_anchor_lipsync_cost_cny(profile), 2),
                     )
                 for s in affected_anchors:
                     if s not in patch_segs:
                         patch_segs.append(s)
 
+        # 3.5 Standalone full-film offline Whisper subtitle realignment (when user requested realign_subtitles without audio reroll)
+        if ms.get("realign_subtitles") and not audio_items:
+            _emit("realign", "正在重新运行离线 Whisper 全片字幕对齐")
+            from .runtime_paths import get_hf_cache_dir, strip_broken_socks_proxy_env
+
+            whisper_py = profile["paths"]["venv_audio_python"]
+            wh_script = pathlib.Path(__file__).resolve().parent / "whisper_align.py"
+            env_wh = strip_broken_socks_proxy_env()
+            hf_dir = get_hf_cache_dir()
+            if hf_dir is not None:
+                env_wh["HF_HOME"] = str(hf_dir)
+            env_wh.setdefault("HF_HUB_OFFLINE", "1")
+            env_wh.setdefault("CT2_VERBOSE", "0")
+            subprocess.run([whisper_py, "-u", str(wh_script), "--run-dir", str(run_dir)], check=True, env=env_wh)
+
         # 4. Display-only subtitle overrides (ONLY for subtitle_only items; applied AFTER whisper re-align!)
+        # Re-anchor sub_idx against latest subtitles_aligned.json so concurrent audio reroll NEVER shifts overrides onto wrong subtitles!
+        latest_subs_path = run_dir / "subtitles_aligned.json"
+        latest_subs = (
+            (json.loads(latest_subs_path.read_text(encoding="utf-8")).get("subtitles") or [])
+            if latest_subs_path.is_file()
+            else []
+        )
+
+        def _relocate_sub_idx(orig_idx: int, seg_id_hint: str, old_text_hint: str) -> int | None:
+            if not latest_subs:
+                return orig_idx
+            # Fast path: index still points to exact same card
+            if 0 <= orig_idx < len(latest_subs):
+                cur_c = latest_subs[orig_idx]
+                if (not seg_id_hint or str(cur_c.get("seg_id") or "") == seg_id_hint) and (
+                    not old_text_hint or str(cur_c.get("text") or "") == old_text_hint
+                ):
+                    return orig_idx
+            # Search within target seg_id first
+            if seg_id_hint:
+                for cand_i, cand_c in enumerate(latest_subs):
+                    if str(cand_c.get("seg_id") or "") == seg_id_hint and old_text_hint and str(cand_c.get("text") or "") == old_text_hint:
+                        return cand_i
+            # Fallback: exact old_text anywhere (preferring closest to orig_idx)
+            if old_text_hint:
+                matches = [cand_i for cand_i, cand_c in enumerate(latest_subs) if str(cand_c.get("text") or "") == old_text_hint]
+                if matches:
+                    matches.sort(key=lambda ci: abs(ci - orig_idx))
+                    return matches[0]
+            return None if (audio_items or ms.get("realign_subtitles")) else orig_idx
+
+        ov_path = run_dir / "subtitle_overrides.json"
         sub_items = [
             x
             for x in exec_items
             if x["action"] == "edit_subtitle"
             and ((x.get("params") or {}).get("edit_scope") in (None, "subtitle_only"))
         ]
+        # Also remap pre-existing subtitle_overrides.json whenever subtitles_aligned.json changed length
+        if ov_path.is_file() and (audio_items or ms.get("realign_subtitles")):
+            try:
+                old_ov_doc = json.loads(ov_path.read_text(encoding="utf-8"))
+                remapped_old: dict[int, dict[str, Any]] = {}
+                for it_ov in old_ov_doc.get("items") or []:
+                    new_i = _relocate_sub_idx(
+                        int(it_ov.get("sub_idx", -1)),
+                        str(it_ov.get("seg_id") or ""),
+                        str(it_ov.get("old_text") or ""),
+                    )
+                    if new_i is not None:
+                        remapped_old[new_i] = {**it_ov, "sub_idx": new_i}
+                old_ov_doc["items"] = [remapped_old[k] for k in sorted(remapped_old)]
+                atomic_write_json(ov_path, old_ov_doc)
+            except Exception:
+                pass
+
         if sub_items:
             _emit("subtitle", f"正在应用 {len(sub_items)} 处字幕修正")
-            ov_path = run_dir / "subtitle_overrides.json"
             ov_doc = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {"items": []}
             existing_by_idx = {int(i["sub_idx"]): i for i in ov_doc.get("items") or []}
             for si in sub_items:
                 p = si["params"]
                 ovs = p.get("sub_overrides") or (
-                    [{"sub_idx": int(p["sub_idx"]), "old_text": p["old_text"], "new_text": p["new_text"]}]
+                    [{"sub_idx": int(p["sub_idx"]), "seg_id": p.get("seg_id") or si.get("seg_id"), "old_text": p["old_text"], "new_text": p["new_text"]}]
                     if p.get("sub_idx") is not None
                     else []
                 )
                 for ov in ovs:
-                    idx = int(ov["sub_idx"])
-                    existing_by_idx[idx] = {
-                        "sub_idx": idx,
+                    orig_i = int(ov["sub_idx"])
+                    seg_hint = str(ov.get("seg_id") or p.get("seg_id") or si.get("seg_id") or "")
+                    reloc_i = _relocate_sub_idx(orig_i, seg_hint, str(ov.get("old_text") or ""))
+                    if reloc_i is None:
+                        continue
+                    existing_by_idx[reloc_i] = {
+                        "sub_idx": reloc_i,
+                        "seg_id": seg_hint or (str(latest_subs[reloc_i].get("seg_id") or "") if 0 <= reloc_i < len(latest_subs) else ""),
                         "old_text": ov["old_text"],
                         "new_text": ov["new_text"],
                         "updated_at": utc_now_iso(),

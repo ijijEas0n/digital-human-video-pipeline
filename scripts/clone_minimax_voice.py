@@ -14,14 +14,23 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import httpx
+
 from pipeline.v4.common import atomic_write_json, clear_proxy_env
-from pipeline.v4.runtime_paths import get_voice_override_path, require_provider_key
+from pipeline.v4.runtime_paths import (
+    ensure_standard_runtime_env,
+    get_voice_override_path,
+    require_provider_key,
+    resolve_tool_bin,
+    sanitize_secret_text,
+)
 
 
 def _extract_audio_clip(src: pathlib.Path, out_wav: pathlib.Path, start_sec: float = 2.0, dur_sec: float = 25.0) -> None:
+    ffmpeg_bin = resolve_tool_bin("ffmpeg") or "ffmpeg"
     subprocess.run(
         [
-            "ffmpeg", "-nostdin", "-y", "-v", "error",
+            ffmpeg_bin, "-nostdin", "-y", "-v", "error",
             "-ss", f"{start_sec:.2f}", "-t", f"{dur_sec:.2f}",
             "-i", str(src), "-vn", "-ac", "1", "-ar", "44100",
             "-c:a", "pcm_s16le", str(out_wav),
@@ -43,6 +52,7 @@ def main() -> None:
     if not src.is_file():
         raise SystemExit(f"找不到音频/底片文件: {src}")
 
+    ensure_standard_runtime_env()
     clear_proxy_env()
     api_key = require_provider_key("minimax")
 
@@ -52,21 +62,23 @@ def main() -> None:
         _extract_audio_clip(src, wav_path, start_sec=args.start_sec, dur_sec=args.dur_sec)
 
         print("[2/3] 上传参考音频到你自己的 MiniMax 账号...", flush=True)
-        up_raw = subprocess.check_output(
-            [
-                "curl", "-sS", "-X", "POST",
-                "https://api.minimaxi.com/v1/files/upload",
-                "-H", f"Authorization: Bearer {api_key}",
-                "-F", "purpose=voice_clone",
-                "-F", f"file=@{wav_path}",
-            ],
-            text=True,
-            timeout=90,
-        )
-        up_res = json.loads(up_raw)
+        try:
+            with wav_path.open("rb") as f_in:
+                resp_up = httpx.post(
+                    "https://api.minimaxi.com/v1/files/upload",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data={"purpose": "voice_clone"},
+                    files={"file": ("clone_ref.wav", f_in, "audio/wav")},
+                    timeout=90.0,
+                    trust_env=False,
+                )
+            resp_up.raise_for_status()
+            up_res = resp_up.json()
+        except Exception as exc:
+            raise SystemExit(f"MiniMax 文件上传失败: {sanitize_secret_text(str(exc), [api_key])}") from None
         file_id = (up_res.get("file") or {}).get("file_id")
         if not file_id:
-            raise SystemExit(f"MiniMax 文件上传失败: {up_res}")
+            raise SystemExit(f"MiniMax 文件上传失败: {sanitize_secret_text(json.dumps(up_res, ensure_ascii=False), [api_key])}")
 
         print(f"[3/3] 克隆音色 voice_id={args.voice_id} (file_id={file_id})...", flush=True)
         payload = {
@@ -75,21 +87,25 @@ def main() -> None:
             "need_noise_reduction": False,
             "need_volume_normalization": False,
         }
-        req = urllib.request.Request(
-            "https://api.minimaxi.com/v1/voice_clone",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            cl_res = json.loads(resp.read().decode("utf-8"))
+        try:
+            resp_cl = httpx.post(
+                "https://api.minimaxi.com/v1/voice_clone",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                json=payload,
+                timeout=90.0,
+                trust_env=False,
+            )
+            resp_cl.raise_for_status()
+            cl_res = resp_cl.json()
+        except Exception as exc:
+            raise SystemExit(f"MiniMax 音色克隆失败: {sanitize_secret_text(str(exc), [api_key])}") from None
         br = cl_res.get("base_resp") or {}
         if br.get("status_code") != 0:
-            raise SystemExit(f"MiniMax 音色克隆失败: {cl_res}")
+            raise SystemExit(f"MiniMax 音色克隆失败: {sanitize_secret_text(json.dumps(cl_res, ensure_ascii=False), [api_key])}")
 
     print(f"[OK] 音色克隆成功: voice_id={args.voice_id}")
     if not args.no_save:
-        ov_path = get_voice_override_path() or (REPO_ROOT / "configs" / "voice_preset.json")
+        ov_path = get_voice_override_path() or (REPO_ROOT / "configs" / ".voice_preset_local.json")
         doc = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
         doc["voice_id"] = args.voice_id
         doc["voice_modify"] = None

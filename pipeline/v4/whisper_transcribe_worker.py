@@ -50,14 +50,18 @@ def split_transcript_segment(text: str) -> list[str]:
 
 
 def _load_model() -> WhisperModel:
-    threads = min(6, max(2, (os.cpu_count() or 4) - 2))
+    os.environ.setdefault("CT2_VERBOSE", "0")
+    threads = min(4, max(2, (os.cpu_count() or 4) // 2))
     try:
         return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=True)
-    except Exception:
+    except Exception as exc:
         if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
             os.environ["HF_HUB_OFFLINE"] = "0"
             return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=False)
-        raise RuntimeError("未找到本地 faster-whisper small 模型，请先运行安装/自检脚本完成模型预下载")
+        err_l = str(exc).lower()
+        if any(k in err_l for k in ("invalid payload", "unable to open", "corrupt", "model.bin", "incomplete")):
+            raise RuntimeError(f"本地离线语音识别模型文件损坏（{exc}），请在「设置 → 本机运行环境」点击「修复语音模型」重新下载。") from None
+        raise RuntimeError(f"未找到本地离线 faster-whisper small 模型（{exc}），请先在「设置 → 本机运行环境」一键下载或运行安装自检脚本。") from None
 
 
 def main() -> int:

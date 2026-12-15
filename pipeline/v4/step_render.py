@@ -298,15 +298,29 @@ def run_render_step(
 
         render_stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.is_file() else {}
 
-        # Verify A/V sync & FULL-FILM audio loudness
+        # Verify A/V sync & FULL-FILM stereo audio loudness + true peak (never mask single-channel clips via mono downmix)
         chk_wav = run_dir / "final_check_full.wav"
         subprocess.run(
-            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final_mp4), "-vn", "-ac", "1", "-ar", "44100", str(chk_wav)],
+            ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(final_mp4), "-vn", "-ac", "2", "-ar", "44100", str(chk_wav)],
             check=True,
         )
         aud_m = analyze_wav_metrics(chk_wav)
         aud_windows = analyze_wav_windows(chk_wav, window_sec=15.0)
         chk_wav.unlink(missing_ok=True)
+        # Measure EBU R128 True Peak on final AAC stream to catch inter-sample overshoots
+        true_peak_db: float | None = None
+        try:
+            eb_proc = subprocess.run(
+                ["ffmpeg", "-nostdin", "-i", str(final_mp4), "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            import re as _re_tp
+            tp_matches = _re_tp.findall(r"Peak:\s*([-+]?\d+(?:\.\d+)?)\s*dBFS", eb_proc.stderr or "")
+            if tp_matches:
+                true_peak_db = float(tp_matches[-1])
+                aud_m["true_peak_db"] = true_peak_db
+        except Exception:
+            true_peak_db = None
         v_info = ffprobe_json(run_dir / "voice.wav")
         f_info = ffprobe_json(final_mp4)
         voice_dur = float(v_info["format"]["duration"])
@@ -332,6 +346,8 @@ def run_render_step(
             hard_warnings.append(f"音画同步偏差超限: dur_diff={dur_diff:.3f}s av_diff={av_diff:.3f}s")
         if aud_m["clips"] > 0:
             hard_warnings.append(f"全片音频削波: {aud_m['clips']} samples")
+        if true_peak_db is not None and true_peak_db > 0.0:
+            hard_warnings.append(f"全片音频 True Peak 削波: {true_peak_db:+.2f} dBTP")
         if not (float(qa_cfg.get("hard_rms_min_db", -18.5)) <= aud_m["rms_db"] <= float(qa_cfg.get("hard_rms_max_db", -13.5))):
             hard_warnings.append(f"全片响度严重越界: {aud_m['rms_db']} dB")
         elif not (float(qa_cfg.get("soft_rms_min_db", -17.5)) <= aud_m["rms_db"] <= float(qa_cfg.get("soft_rms_max_db", -14.2))):

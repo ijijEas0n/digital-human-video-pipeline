@@ -407,7 +407,7 @@ def estimate_production_metrics(
     seg_by_id = {str(s["id"]): s for s in segs}
     fps = int((profile.get("structure") or {}).get("fps", 25))
     pad_frames = int((profile.get("structure") or {}).get("pad_frames", 8))
-    lipsync_provider = str(profile.get("lipsync_provider") or "runninghub").strip().lower()
+    lipsync_provider = str(profile.get("lipsync_provider") or "wavespeed").strip().lower()
     if lipsync_provider == "wavespeed":
         ws_cfg = profile.get("wavespeed") or {}
         max_conc = max(1, int(ws_cfg.get("max_concurrent", 3)))
@@ -439,7 +439,8 @@ def estimate_production_metrics(
     n_paras = len(st["paragraphs"])
     total_dur += max(0, n_paras - 1) * 0.16
 
-    est_tts_cny = round(total_chars / 1000.0 * 0.20, 4)
+    # MiniMax speech-2.8-hd bills ~2 usage_characters per Chinese character (~1.95x total_chars)
+    est_tts_cny = round(total_chars * 1.95 / 1000.0 * 0.20, 4)
     if lipsync_provider == "wavespeed":
         est_lipsync_cny = round(ws_billed_sec * ws_price_per_sec * usd_to_cny, 4)
         ls_sec_per_vid_sec = 32.0

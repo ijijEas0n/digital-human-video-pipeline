@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -385,7 +386,11 @@ def run_audio_step(
         raise FileNotFoundError(f"Missing {script_path}")
 
     script = json.loads(script_path.read_text(encoding="utf-8"))
-    val_errs = validate_script_dict(script, profile)
+    val_errs = validate_script_dict(
+        script,
+        profile,
+        allow_deleted_segments=bool(reroll_para is not None or reroll_paras or script.get("rework_deleted_segments")),
+    )
     if val_errs:
         set_step_status(run_dir, "script", "failed", error="; ".join(val_errs))
         raise ValueError("Script validation failed:\n  - " + "\n  - ".join(val_errs))
@@ -412,13 +417,31 @@ def run_audio_step(
     if reroll_para is not None:
         reroll_set.add(int(reroll_para))
 
-    # Build sanitized paragraph texts
+    # Build sanitized paragraph texts + deterministic per-paragraph audio hash (text + voice_id + model + speed)
+    voice_id_cur = str(voice_preset.get("voice_id") or "")
+    voice_model_cur = str(voice_preset.get("model") or "")
     para_texts = []
     for idx, ps in enumerate(para_specs, start=1):
         raw_joined = "".join(seg_by_id[sid]["text"] for sid in ps["seg_ids"])
         tts_text = normalize_tts_text(raw_joined, pron_map)
         sp = float((speed_overrides or {}).get(idx, ps["speed"]))
-        para_texts.append({**ps, "speed": sp, "raw_text": raw_joined, "tts_text": tts_text})
+        p_sig = hashlib.sha256(
+            json.dumps({"v": voice_id_cur, "m": voice_model_cur, "sp": round(sp, 3), "t": tts_text}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        para_texts.append({**ps, "speed": sp, "raw_text": raw_joined, "tts_text": tts_text, "para_hash": p_sig})
+
+    audio_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "script_hash": script_hash,
+                "voice_id": voice_id_cur,
+                "voice_model": voice_model_cur,
+                "para_gap_sec": para_gap_sec,
+                "paras": [p["para_hash"] for p in para_texts],
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
 
     total_chars_est = sum(len(p["tts_text"]) for p in para_texts)
     if dry_run:
@@ -434,8 +457,14 @@ def run_audio_step(
     if not force and not reroll_set and voice_meta_path.is_file() and aligned_path.is_file() and qa_path.is_file():
         existing_meta = json.loads(voice_meta_path.read_text(encoding="utf-8"))
         existing_qa = json.loads(qa_path.read_text(encoding="utf-8"))
-        if existing_meta.get("script_hash") == script_hash and not existing_qa.get("has_hard_defect"):
-            print(f"[audio] Fingerprint matched ({script_hash}) & QA clean in {run_dir.name}, skipping.", flush=True)
+        voice_matched = str(existing_meta.get("voice_id") or "") == voice_id_cur
+        fp_matched = (
+            existing_meta.get("audio_fingerprint") == audio_fingerprint
+            if existing_meta.get("audio_fingerprint")
+            else (existing_meta.get("script_hash") == script_hash and voice_matched)
+        )
+        if fp_matched and voice_matched and not existing_qa.get("has_hard_defect"):
+            print(f"[audio] Fingerprint matched ({audio_fingerprint}) & QA clean in {run_dir.name}, skipping.", flush=True)
             return existing_qa
 
     set_step_status(run_dir, "audio", "running")
@@ -446,6 +475,12 @@ def run_audio_step(
         segs_dir.mkdir(parents=True, exist_ok=True)
 
         prev_meta = json.loads(voice_meta_path.read_text(encoding="utf-8")) if voice_meta_path.is_file() else None
+        prev_para_by_id = {
+            str(pp.get("para_id") or ""): pp
+            for pp in ((prev_meta or {}).get("paragraphs") or [])
+            if isinstance(pp, dict)
+        }
+        prev_script_same = bool(prev_meta and prev_meta.get("script_hash") == script_hash and str(prev_meta.get("voice_id") or "") == voice_id_cur)
         cum_chars = 0
         time_lock_reports: dict[str, dict[str, Any]] = {}
 
@@ -457,7 +492,14 @@ def run_audio_step(
                 pid = p["para_id"]
                 raw_wav = segs_dir / f"{pid}_raw.wav"
                 mas_wav = segs_dir / f"{pid}.wav"
-                need_synth = (idx in target_synth) or (not mas_wav.is_file())
+                prev_p = prev_para_by_id.get(pid) or {}
+                prev_p_hash = prev_p.get("para_hash")
+                if prev_p_hash:
+                    para_cache_valid = (prev_p_hash == p["para_hash"]) and mas_wav.is_file()
+                else:
+                    # Legacy voice_meta without per-para hash: only safe to reuse when script_hash & voice_id match OR explicitly keeping untouched paras during reroll
+                    para_cache_valid = mas_wav.is_file() and (prev_script_same or (bool(reroll_set) and idx not in reroll_set))
+                need_synth = (idx in target_synth) or (not para_cache_valid)
                 if need_synth:
                     rec = synth_paragraph_minimax(api_key, voice_preset, p["tts_text"], float(p["speed"]), raw_wav, mas_wav)
                     cum_chars += rec["usage_characters"]
@@ -513,6 +555,7 @@ def run_audio_step(
                     en = cur_frame / float(sr)
                     para_timeline.append({
                         "para_id": rec["para_id"],
+                        "para_hash": rec.get("para_hash"),
                         "chapter_id": rec.get("chapter_id"),
                         "seg_ids": rec["seg_ids"],
                         "speed": rec["speed"],
@@ -537,6 +580,7 @@ def run_audio_step(
             vmeta = {
                 "voice_wav": str(voice_wav),
                 "script_hash": script_hash,
+                "audio_fingerprint": audio_fingerprint,
                 "duration_tier": struct_resolved["duration_tier"],
                 "total_duration": round(total_dur, 4),
                 "para_gap_sec": para_gap_sec,
@@ -595,6 +639,14 @@ def run_audio_step(
         atomic_write_json(qa_path, qa)
 
         est_cost = round(cum_chars / 1000.0 * 0.2, 4)
+        # Never overwrite prior MiniMax spend with 0.0 on full-cache reuse; accumulate incremental rework spend!
+        from .common import read_state_readonly
+        prev_minimax_cost = float(((read_state_readonly(run_dir) or {}).get("cost_cny") or {}).get("minimax_est") or 0.0)
+        cost_update_payload = (
+            {"minimax_est": round(prev_minimax_cost + est_cost, 4)}
+            if (cum_chars > 0 and reroll_set)
+            else ({"minimax_est": est_cost} if cum_chars > 0 else None)
+        )
         step_status = "failed" if qa.get("has_hard_defect") else "done"
         set_step_status(
             run_dir,
@@ -602,6 +654,7 @@ def run_audio_step(
             step_status,
             summary={
                 "script_hash": script_hash,
+                "audio_fingerprint": audio_fingerprint,
                 "duration_sec": round(voice_meta["total_duration"], 2),
                 "rms_db": qa["voice_metrics"]["rms_db"],
                 "peak_db": qa["voice_metrics"]["peak_db"],
@@ -612,7 +665,7 @@ def run_audio_step(
                 "time_lock_reports": time_lock_reports,
             },
             error="; ".join(qa["hard_defects"]) if qa.get("has_hard_defect") else None,
-            cost_update={"minimax_est": est_cost},
+            cost_update=cost_update_payload,
         )
         print(
             f"[audio DONE] {voice_meta['total_duration']:.2f}s | RMS={qa['voice_metrics']['rms_db']}dB | "

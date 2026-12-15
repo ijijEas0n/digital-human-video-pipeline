@@ -35,7 +35,7 @@
       "id": "rot_02",
       "clips": [
         {"file": "base06_1466_clean.mp4", "start": 1.0, "dur": 40.0},
-        {"file": "base04_235_clean.mp4", "start": 2.5, "dur": 38.0},
+        {"file": "base04_235_clean.mp4", "start": 2.5, "dur": 34.5},
         {"file": "base03_959_clean.mp4", "start": 5.0, "dur": 12.0}
       ]
     },

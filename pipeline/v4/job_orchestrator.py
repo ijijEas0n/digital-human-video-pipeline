@@ -34,7 +34,7 @@ from .step_script_gen import (
     mine_topics_from_transcript,
 )
 from .script_structure import get_tier_spec, normalize_duration_tier
-from .runtime_paths import get_pools_dir, get_runs_root
+from .runtime_paths import get_pools_dir, sanitize_secret_text, get_runs_root
 from .studio_config import get_transcript_roots, load_studio_settings
 from .version_store import snapshot_current_to_version
 
@@ -230,6 +230,42 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
+class _DynamicConcurrencyGate:
+    """Thread-safe context-manager semaphore supporting live max_concurrent hot-reload."""
+
+    def __init__(self, limit: int) -> None:
+        self._cond = threading.Condition()
+        self._limit = max(1, int(limit))
+        self._in_use = 0
+
+    @property
+    def _value(self) -> int:
+        with self._cond:
+            return max(0, self._limit - self._in_use)
+
+    @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+    def set_limit(self, new_limit: int) -> None:
+        with self._cond:
+            self._limit = max(1, min(8, int(new_limit)))
+            self._cond.notify_all()
+
+    def __enter__(self) -> "_DynamicConcurrencyGate":
+        with self._cond:
+            while self._in_use >= self._limit:
+                self._cond.wait()
+            self._in_use += 1
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            self._cond.notify_all()
+
+
 class StudioJobManager:
     """Thread-safe persistent job orchestrator with restart recovery, concurrency cap, and idempotency."""
 
@@ -242,8 +278,12 @@ class StudioJobManager:
         self._idempotency: dict[str, str] = {}
         settings = load_studio_settings()
         max_c = max(1, int((settings.get("concurrency") or {}).get("max_concurrent_jobs", 2)))
-        self._sem = threading.Semaphore(max_c)
+        self._sem = _DynamicConcurrencyGate(max_c)
         self._load_persisted_jobs()
+
+    def update_max_concurrent(self, new_limit: int) -> int:
+        self._sem.set_limit(new_limit)
+        return self._sem.limit
 
     def _load_persisted_jobs(self) -> None:
         if not self.queue_file.is_file():
@@ -308,7 +348,33 @@ class StudioJobManager:
 
                         update_state_atomic(run_dir, _mark_recovered)
                         recovered.append(run_dir.name)
+                elif (
+                    rstatus == "script_pending"
+                    and not (run_dir / "script.json").is_file()
+                    and ((st.get("steps") or {}).get("script") or {}).get("status") == "running"
+                ):
+                    def _mark_script_shell_failed(s: dict[str, Any]) -> None:
+                        s["review_status"] = "failed"
+                        s.setdefault("steps", {}).setdefault("script", {})["status"] = "failed"
+                        s["error_info"] = {
+                            "stage": "script",
+                            "message_zh": "上次写稿因服务中断未完成，可点击重试重新生成文案",
+                            "raw_error": "orphaned_script_generation_on_restart",
+                            "recoverable": True,
+                            "occurred_at": utc_now_iso(),
+                        }
+
+                    update_state_atomic(run_dir, _mark_script_shell_failed)
+                    recovered.append(run_dir.name)
         return recovered
+
+    def list_all_active_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                json.loads(json.dumps(j))
+                for j in self._jobs.values()
+                if j.get("status") in ("queued", "running")
+            ]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -324,6 +390,14 @@ class StudioJobManager:
             ]
             out.sort(key=lambda x: x.get("started_at") or "", reverse=True)
             return out[:15]
+
+    def list_active_jobs_by_kind(self, kind: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                json.loads(json.dumps(j))
+                for j in self._jobs.values()
+                if j.get("kind") == kind and j.get("status") in ("queued", "running")
+            ]
 
     def get_active_job_for_run(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -475,7 +549,7 @@ class StudioJobManager:
                         finished_at=utc_now_iso(),
                     )
                 except Exception as e:
-                    err_msg = str(e)
+                    err_msg = sanitize_secret_text(str(e))
                     cur_stage = (self.get_job(job_id) or {}).get("stage") or "unknown"
 
                     def _fail_mut(s: dict[str, Any]) -> None:
@@ -577,6 +651,16 @@ class StudioJobManager:
                         allow_overflow_recompute=allow_overflow_recompute,
                         progress_cb=_prog,
                     )
+                    # Only clear submitted executable drafts AFTER rework succeeds (if rework fails, user drafts stay intact!)
+                    src_ver = str(plan.get("_source_version") or "").strip()
+                    if src_ver:
+                        try:
+                            draft_path = run_dir / "rework_drafts.json"
+                            doc = json.loads(draft_path.read_text(encoding="utf-8")) if draft_path.is_file() else {"by_version": {}}
+                            doc.setdefault("by_version", {})[src_ver] = list(plan.get("unsupported_items") or [])
+                            atomic_write_json(draft_path, doc)
+                        except Exception:
+                            pass
                     self._update_job(
                         job_id,
                         status="done",
@@ -596,9 +680,9 @@ class StudioJobManager:
                         status="needs_confirm",
                         stage="overflow",
                         progress_label="配音超长需确认重算后续口型",
-                        error=str(oe),
+                        error=sanitize_secret_text(str(oe)),
                         overflow_required={
-                            "message": str(oe),
+                            "message": sanitize_secret_text(str(oe)),
                             "overflow_details": oe.overflow_details,
                             "affected_anchors": oe.affected_anchors,
                             "est_extra_cost_cny": oe.est_extra_cost_cny,
@@ -606,7 +690,7 @@ class StudioJobManager:
                         finished_at=utc_now_iso(),
                     )
                 except Exception as e:
-                    err_msg = str(e)
+                    err_msg = sanitize_secret_text(str(e))
 
                     def _fail_mut(s: dict[str, Any]) -> None:
                         # Previous version remains intact and playable!
@@ -917,8 +1001,8 @@ class StudioJobManager:
 
             live_slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", tpath.parent.name).strip("_")
             live_slug = re.sub(r"_+", "_", live_slug)[:18].strip("_") or "live"
-            batch_id = f"live_{live_slug}_{time.strftime('%m%d_%H%M')}"
             job_id = f"batch_{uuid.uuid4().hex[:8]}"
+            batch_id = f"live_{live_slug}_{time.strftime('%m%d_%H%M%S')}_{job_id[-4:]}"
             job = {
                 "job_id": job_id,
                 "kind": "livestream_batch",
@@ -1121,13 +1205,28 @@ class StudioJobManager:
                                 self._jobs[job_id]["failed_topics"].append({"run_dir": str(run_dir), "reason": str(te)})
                                 self._persist_jobs_unlocked()
 
-                    self._update_job(
-                        job_id,
-                        status="done",
-                        stage="done",
-                        progress_label=f"本批完成：已生成 {len(self._jobs[job_id]['created_runs'])} 条待审文案",
-                        finished_at=utc_now_iso(),
-                    )
+                    with self._lock:
+                        created_cnt = len(self._jobs[job_id]["created_runs"])
+                        failed_list = list(self._jobs[job_id]["failed_topics"])
+                    if created_cnt == 0 and failed_list:
+                        first_reason = str(failed_list[0].get("reason") or "写稿全部失败")
+                        self._update_job(
+                            job_id,
+                            status="failed",
+                            stage="failed",
+                            error=first_reason,
+                            progress_label=f"写稿失败（共 {len(failed_list)} 篇均未成功）：{first_reason[:120]}",
+                            finished_at=utc_now_iso(),
+                        )
+                    else:
+                        fail_note = f"（另有 {len(failed_list)} 篇失败可单独重试）" if failed_list else ""
+                        self._update_job(
+                            job_id,
+                            status="done",
+                            stage="done",
+                            progress_label=f"本批完成：已生成 {created_cnt} 条待审文案{fail_note}",
+                            finished_at=utc_now_iso(),
+                        )
                 except Exception as e:
                     self._update_job(
                         job_id,

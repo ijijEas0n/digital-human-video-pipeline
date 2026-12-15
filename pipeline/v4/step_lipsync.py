@@ -16,6 +16,7 @@ import wave
 from typing import Any
 
 import cv2
+import httpx
 import numpy as np
 
 from .common import (
@@ -26,16 +27,24 @@ from .common import (
     set_step_status,
     utc_now_iso,
 )
-from .runtime_paths import require_provider_key
+from .runtime_paths import require_provider_key, sanitize_secret_text
 from .script_structure import resolve_script_structure
 
 SAMPLE_RATE = 44100
 
 
-def rh_post(path: str, body: dict[str, Any], timeout: int = 60, retries: int = 5) -> dict[str, Any]:
+def rh_post(
+    path: str,
+    body: dict[str, Any],
+    timeout: int = 60,
+    retries: int = 5,
+    retry_on_transport_error: bool = True,
+) -> dict[str, Any]:
     clear_proxy_env()
+    sec = [str(body.get("apikey") or body.get("apiKey") or "")]
     last_err = None
-    for attempt in range(1, retries + 1):
+    max_attempts = max(1, int(retries))
+    for attempt in range(1, max_attempts + 1):
         try:
             req = urllib.request.Request(
                 "https://www.runninghub.cn" + path,
@@ -45,36 +54,43 @@ def rh_post(path: str, body: dict[str, Any], timeout: int = 60, retries: int = 5
             )
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            last_err = sanitize_secret_text(f"HTTP {e.code}: {e.reason}", sec)
+            # Only retry explicit 429/5xx; never blind-retry 4xx or paid submit on unknown errors
+            if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                time.sleep(min(25, 3 * attempt))
+                continue
+            raise RuntimeError(f"rh_post {path} failed: {last_err}") from None
         except Exception as e:
-            last_err = e
+            last_err = sanitize_secret_text(str(e), sec)
+            if not retry_on_transport_error or attempt >= max_attempts:
+                raise RuntimeError(f"rh_post {path} failed (no-retry guard): {last_err}") from None
             time.sleep(min(25, 3 * attempt))
     raise RuntimeError(f"rh_post {path} failed: {last_err}")
 
 
 def rh_upload(api_key: str, file_path: pathlib.Path, file_type: str, retries: int = 5) -> str:
+    """Upload media to RunningHub via Python httpx multipart (NEVER passes apiKey on subprocess CLI argv!)."""
     clear_proxy_env()
     last_err = None
     for attempt in range(1, retries + 1):
         try:
             for ft in (file_type, "input"):
-                res_raw = subprocess.check_output(
-                    [
-                        "curl", "-s", "-X", "POST",
+                with file_path.open("rb") as fh:
+                    resp = httpx.post(
                         "https://www.runninghub.cn/task/openapi/upload",
-                        "-F", f"apiKey={api_key}",
-                        "-F", f"fileType={ft}",
-                        "-F", f"file=@{file_path}",
-                    ],
-                    text=True,
-                    timeout=240,
-                )
-                res = json.loads(res_raw)
+                        data={"apiKey": api_key, "fileType": ft},
+                        files={"file": (file_path.name, fh)},
+                        timeout=240.0,
+                        trust_env=False,
+                    )
+                res = resp.json()
                 if res.get("code") == 0 and res.get("data", {}).get("fileName"):
                     return res["data"]["fileName"]
         except Exception as e:
-            last_err = e
+            last_err = sanitize_secret_text(str(e), [api_key])
         time.sleep(min(25, 3 * attempt))
-    raise RuntimeError(f"rh_upload failed for {file_path}: {last_err}")
+    raise RuntimeError(f"rh_upload failed for {file_path.name}: {last_err}")
 
 
 def _probe_video_duration(path: pathlib.Path) -> float:
@@ -480,7 +496,20 @@ def _submit_and_download_chunks(
             while pending and len(active) < max_concurrent and not backend_aborted:
                 c = pending[0]
                 nodes = _build_rh_nodes(cur_backend, c["vid_name"], c["aud_name"], float(c["dur"]))
-                run_res = rh_post("/task/openapi/ai-app/run", {"webappId": cur_wid, "apiKey": api_key, "nodeInfoList": nodes})
+                try:
+                    # Paid submission: NEVER blindly retry on transport timeout (prevents duplicate billing)
+                    run_res = rh_post(
+                        "/task/openapi/ai-app/run",
+                        {"webappId": cur_wid, "apiKey": api_key, "nodeInfoList": nodes},
+                        retries=1,
+                        retry_on_transport_error=False,
+                    )
+                except Exception as sub_exc:
+                    failed_errors.append(
+                        f"{c['seg_id']} submit uncertain/failed ({cur_backend}, 已拦截重试防重复扣费): {sanitize_secret_text(str(sub_exc), [api_key])}"
+                    )
+                    pending.pop(0)
+                    continue
                 if run_res.get("code") == 0 and run_res.get("data", {}).get("taskId"):
                     c["taskId"] = run_res["data"]["taskId"]
                     c["backend"] = cur_backend
@@ -491,6 +520,9 @@ def _submit_and_download_chunks(
                         "taskId": c["taskId"],
                         "status": "SUBMITTED",
                         "submitted_at": utc_now_iso(),
+                        "voice_sha256": c.get("voice_sha256"),
+                        "f0": c.get("f0"),
+                        "f1": c.get("f1"),
                         "consumeMoney": 0.0,
                     }
                     _save_ledger()
@@ -498,14 +530,17 @@ def _submit_and_download_chunks(
                     active.append(c)
                     print(f"  [lipsync:{cur_backend}] Submitted {c['seg_id']} ({c['dur']:.2f}s) -> {c['taskId']}", flush=True)
                 else:
-                    if not active:
+                    if _is_fatal_backend_error(run_res):
                         failed_errors.append(f"{c['seg_id']} submit failed ({cur_backend}): {run_res}")
-                        if _is_fatal_backend_error(run_res):
-                            backend_aborted = True
-                            break
+                        backend_aborted = True
                         pending.pop(0)
-                    else:
                         break
+                    # Only defer when active queue is full / rate-limited; otherwise pop to prevent infinite resubmit
+                    msg_l = str(run_res.get("msg") or "").lower()
+                    if active and any(tok in msg_l for tok in ("concurrency", "limit", "queue", "busy", "并发", "排队")):
+                        break
+                    failed_errors.append(f"{c['seg_id']} submit failed ({cur_backend}): {run_res}")
+                    pending.pop(0)
 
             if not active:
                 break
@@ -597,15 +632,18 @@ def ws_request(
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
+            err_body = sanitize_secret_text(e.read().decode("utf-8", errors="ignore"), [api_key])
             last_err = RuntimeError(f"WaveSpeed HTTP {e.code} {path}: {err_body[:320]}")
             if e.code in (400, 401, 402, 403, 404, 422):
-                raise last_err from e
+                raise last_err from None
             time.sleep(2 * (attempt + 1))
         except Exception as e:
-            last_err = e
+            last_err = RuntimeError(sanitize_secret_text(str(e), [api_key]))
+            # Never blindly retry non-idempotent paid POST on unknown-outcome transport errors/timeouts!
+            if method.upper() == "POST":
+                raise last_err from None
             time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"WaveSpeed request failed {method} {path}: {last_err}")
+    raise RuntimeError(f"WaveSpeed request failed {method} {path}: {sanitize_secret_text(str(last_err), [api_key])}")
 
 
 def ws_get_balance(api_key: str) -> float:
@@ -616,28 +654,27 @@ def ws_get_balance(api_key: str) -> float:
 
 
 def ws_upload(api_key: str, filepath: pathlib.Path, retries: int = 4) -> str:
+    """Upload media to WaveSpeedAI via Python httpx (NEVER leaks Bearer token via curl subprocess argv!)."""
     clear_proxy_env()
-    last_err: Exception | None = None
+    last_err: str | None = None
     for attempt in range(retries):
         try:
-            out = subprocess.check_output(
-                [
-                    "curl", "-sS", "-X", "POST",
+            with filepath.open("rb") as fh:
+                resp = httpx.post(
                     f"{WAVESPEED_API_BASE}/media/upload/binary",
-                    "-H", f"Authorization: Bearer {api_key}",
-                    "-F", f"file=@{filepath}",
-                ],
-                text=True,
-                timeout=180,
-            )
-            res = json.loads(out)
+                    headers={"Authorization": f"Bearer {api_key}", "User-Agent": "dsh-studio/1.1"},
+                    files={"file": (filepath.name, fh)},
+                    timeout=180.0,
+                    trust_env=False,
+                )
+            res = resp.json()
             d = res.get("data") or {}
             u = d.get("download_url") or d.get("url")
             if u:
                 return str(u)
-            last_err = RuntimeError(f"WaveSpeed upload unexpected response: {out[:300]}")
+            last_err = sanitize_secret_text(f"WaveSpeed upload unexpected response: {resp.text[:300]}", [api_key])
         except Exception as e:
-            last_err = e
+            last_err = sanitize_secret_text(str(e), [api_key])
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"WaveSpeed upload failed {filepath.name}: {last_err}")
 
@@ -714,8 +751,27 @@ def _submit_and_download_chunks_wavespeed(
                     active.append(c)
                     print(f"  [lipsync:wavespeed] Reconciled existing task {c['seg_id']} -> {c['taskId']} ({state})", flush=True)
                     continue
-            except Exception:
-                pass
+                if state in ("failed", "canceled", "cancelled", "error"):
+                    tasks_map[fp]["status"] = "failed"
+                    _save_ledger()
+                else:
+                    # Unknown non-terminal status: keep polling existing task rather than double-submitting!
+                    c["taskId"] = prev["taskId"]
+                    c["poll_url"] = poll_url
+                    active.append(c)
+                    continue
+            except Exception as e:
+                # Transient network glitch while reconciling an ALREADY-PAID task: NEVER double-submit a new POST!
+                # Queue existing task for polling loop (which has retry/timeout protection).
+                print(
+                    f"  [lipsync:wavespeed] Reconcile hiccup for existing task {c['seg_id']} ({prev['taskId']}), "
+                    f"keeping in poll queue to prevent double billing: {sanitize_secret_text(str(e), [api_key])}",
+                    flush=True,
+                )
+                c["taskId"] = prev["taskId"]
+                c["poll_url"] = poll_url
+                active.append(c)
+                continue
 
         c["vid_url"] = ws_upload(api_key, pathlib.Path(c["in_mp4"]))
         c["aud_url"] = ws_upload(api_key, pathlib.Path(c["in_wav"]))
@@ -725,11 +781,15 @@ def _submit_and_download_chunks_wavespeed(
         progress_cb(done_count, total_chunks, None)
 
     submit_path = f"/{model_slug.lstrip('/')}"
+    poll_err_counts: dict[str, int] = {}
+    rate_limit_retries: dict[str, int] = {}
+    submit_aborted = False
     while pending or active:
-        while pending and len(active) < max_concurrent:
+        while pending and len(active) < max_concurrent and not submit_aborted:
             c = pending[0]
             try:
-                sub = ws_request(api_key, "POST", submit_path, {"video": c["vid_url"], "audio": c["aud_url"]}, timeout=60, retries=3)
+                # Use retries=2 ONLY for explicit HTTP 429/5xx (ws_request never retries POST on unknown-outcome transport errors)
+                sub = ws_request(api_key, "POST", submit_path, {"video": c["vid_url"], "audio": c["aud_url"]}, timeout=60, retries=2)
                 d = sub.get("data") or {}
                 tid = d.get("id")
                 if not tid:
@@ -746,6 +806,9 @@ def _submit_and_download_chunks_wavespeed(
                     "poll_url": poll_url,
                     "status": str(d.get("status") or "created"),
                     "submitted_at": utc_now_iso(),
+                    "voice_sha256": c.get("voice_sha256"),
+                    "f0": c.get("f0"),
+                    "f1": c.get("f1"),
                     "consumeUsd": 0.0,
                     "consumeMoney": 0.0,
                 }
@@ -754,10 +817,22 @@ def _submit_and_download_chunks_wavespeed(
                 active.append(c)
                 print(f"  [lipsync:wavespeed] Submitted {c['seg_id']} ({c['dur']:.2f}s) -> {tid}", flush=True)
             except Exception as e:
-                if not active:
-                    failed_errors.append(f"{c['seg_id']} submit failed: {e}")
-                    pending.pop(0)
-                else:
+                err_s = sanitize_secret_text(str(e), [api_key])
+                err_l = err_s.lower()
+                is_rate_limit = ("http 429" in err_l or "rate limit" in err_l or "too many requests" in err_l)
+                is_fatal_auth_bal = any(tok in err_l for tok in ("http 401", "http 402", "http 403", "insufficient", "balance", "unauthorized"))
+                if is_rate_limit and active and rate_limit_retries.get(c["seg_id"], 0) < 3:
+                    rate_limit_retries[c["seg_id"]] = rate_limit_retries.get(c["seg_id"], 0) + 1
+                    print(f"  [lipsync:wavespeed] Rate-limited on {c['seg_id']} ({rate_limit_retries[c['seg_id']]}/3), deferring...", flush=True)
+                    break
+                # CRITICAL: Always pop pending[0] on unknown transport timeout or non-retryable error to NEVER duplicate paid POST!
+                failed_errors.append(f"{c['seg_id']} submit failed: {err_s}")
+                pending.pop(0)
+                if is_fatal_auth_bal:
+                    submit_aborted = True
+                    while pending:
+                        skipped = pending.pop(0)
+                        failed_errors.append(f"{skipped['seg_id']} skipped after auth/balance error")
                     break
 
         if not active:
@@ -770,8 +845,14 @@ def _submit_and_download_chunks_wavespeed(
                 sd = st.get("data") or {}
                 state = str(sd.get("status") or "").lower()
             except Exception as e:
-                print(f"  [lipsync:wavespeed] Poll hiccup {c['seg_id']}: {e}", flush=True)
-                still.append(c)
+                sid_k = c["seg_id"]
+                poll_err_counts[sid_k] = poll_err_counts.get(sid_k, 0) + 1
+                clean_e = sanitize_secret_text(str(e), [api_key])
+                print(f"  [lipsync:wavespeed] Poll hiccup {sid_k} ({poll_err_counts[sid_k]}/5): {clean_e}", flush=True)
+                if poll_err_counts[sid_k] >= 5:
+                    failed_errors.append(f"{sid_k}: 轮询查询连续失败（任务 {c.get('taskId')} 已记账，稍后断点重试将自动对账不重复扣费）：{clean_e}")
+                else:
+                    still.append(c)
                 continue
 
             if state in ("created", "processing", "starting", "queued"):
@@ -928,10 +1009,18 @@ def run_lipsync_step(
     avatar_segs = patch_list if is_patch else all_avatar_segs
 
     if dry_run:
-        est_sec = sum((seg_timings[s]["end"] - seg_timings[s]["start"]) + 2 * pad_frames / fps for s in avatar_segs if s in seg_timings)
-        est_cost = round(est_sec * 0.032, 3)
-        print(f"[lipsync dry-run] {run_dir.name}: {len(avatar_segs)} anchors ({est_sec:.1f}s), est ~¥{est_cost}")
-        return {"dry_run": True, "anchors": avatar_segs, "est_sec": round(est_sec, 2), "est_cost_cny": est_cost}
+        lipsync_provider = str(profile.get("lipsync_provider") or "wavespeed").strip().lower()
+        seg_durs = [(seg_timings[s]["end"] - seg_timings[s]["start"]) + 2 * pad_frames / fps for s in avatar_segs if s in seg_timings]
+        est_sec = sum(seg_durs)
+        if lipsync_provider == "wavespeed":
+            ws_cfg = profile.get("wavespeed") or {}
+            rate_usd = float(ws_cfg.get("price_per_sec_usd", 0.01))
+            fx = float(ws_cfg.get("usd_to_cny", 7.25))
+            est_cost = round(sum(max(3.0, math.ceil(d)) * rate_usd * fx for d in seg_durs), 3)
+        else:
+            est_cost = round(est_sec * 0.032, 3)
+        print(f"[lipsync dry-run:{lipsync_provider}] {run_dir.name}: {len(avatar_segs)} anchors ({est_sec:.1f}s), est ~¥{est_cost}")
+        return {"dry_run": True, "provider": lipsync_provider, "anchors": avatar_segs, "est_sec": round(est_sec, 2), "est_cost_cny": est_cost}
 
     voice_sha = compute_file_sha256(run_dir / "voice.wav")
     if not force and not is_patch:
@@ -953,7 +1042,9 @@ def run_lipsync_step(
     set_step_status(run_dir, "lipsync", "running")
     t0 = time.perf_counter()
     try:
-        lipsync_provider = str(profile.get("lipsync_provider") or "runninghub").strip().lower()
+        lipsync_provider = str(profile.get("lipsync_provider") or "wavespeed").strip().lower()
+        if lipsync_provider not in ("wavespeed", "runninghub"):
+            lipsync_provider = "wavespeed"
         if lipsync_provider == "wavespeed":
             api_key = require_provider_key("wavespeed")
             ws_cfg = profile.get("wavespeed") or {}
@@ -1011,6 +1102,25 @@ def run_lipsync_step(
         out_chunks_dir.mkdir(parents=True, exist_ok=True)
 
         chunks: list[dict[str, Any]] = []
+        manifest_voice_matches = bool(
+            existing_manifest and str(existing_manifest.get("voice_sha256") or "") == voice_sha
+        )
+        # Also inspect provider ledgers so already-downloaded chunks survive crashes before manifest_path is first written!
+        ledger_completed_by_seg: dict[str, dict[str, Any]] = {}
+        for l_name in ("ws_tasks.json", "rh_tasks.json"):
+            lp = run_dir / l_name
+            if lp.is_file():
+                try:
+                    l_doc = json.loads(lp.read_text(encoding="utf-8"))
+                    for lv in (l_doc.values() if isinstance(l_doc, dict) else []):
+                        if not isinstance(lv, dict):
+                            continue
+                        ls_st = str(lv.get("status") or "").lower()
+                        if ls_st in ("completed", "success") and lv.get("seg_id"):
+                            ledger_completed_by_seg[str(lv["seg_id"])] = lv
+                except Exception:
+                    pass
+
         for idx, sid in enumerate(avatar_segs):
             f0, f1 = frame_spans[sid]
             nf = f1 - f0
@@ -1019,9 +1129,29 @@ def run_lipsync_step(
             c_wav = work_dir / f"chunk_{idx+1}_{sid}_in.wav"
             c_out = out_chunks_dir / f"synced_{sid}.mp4"
 
-            need_prep = force or (sid in patch_list) or not (c_out.is_file() and c_out.stat().st_size > 10000)
-            if need_prep:
-                if sid in patch_list and c_out.is_file():
+            prev_c_meta = existing_by_seg.get(sid) or {}
+            prev_c_matches_voice = (
+                manifest_voice_matches
+                and prev_c_meta.get("f0") == f0
+                and prev_c_meta.get("f1") == f1
+            ) or (str(prev_c_meta.get("voice_sha256") or "") == voice_sha and prev_c_meta.get("f0") == f0 and prev_c_meta.get("f1") == f1)
+            ledger_rec = ledger_completed_by_seg.get(sid) or {}
+            ledger_matches = bool(
+                ledger_rec
+                and (
+                    (str(ledger_rec.get("voice_sha256") or "") == voice_sha and ledger_rec.get("f0") == f0 and ledger_rec.get("f1") == f1)
+                    or (existing_manifest is None and not ledger_rec.get("voice_sha256") and c_out.is_file() and c_out.stat().st_size > 10000)
+                )
+            )
+            can_reuse_chunk = (
+                (not force)
+                and (sid not in patch_list)
+                and (prev_c_matches_voice or ledger_matches)
+                and c_out.is_file()
+                and c_out.stat().st_size > 10000
+            )
+            if not can_reuse_chunk:
+                if c_out.is_file():
                     c_out.unlink(missing_ok=True)
                 s0, s1 = f0 * samples_per_frame * sw * ch, f1 * samples_per_frame * sw * ch
                 slice_pcm = pcm[s0:s1]
@@ -1043,6 +1173,7 @@ def run_lipsync_step(
                 "zoom": bp["zoom"],
                 "base_file": bp["base_file"],
                 "base_start": bp["base_start"],
+                "voice_sha256": voice_sha,
                 "in_mp4": str(c_mp4),
                 "in_wav": str(c_wav),
                 "out_mp4": str(c_out),
@@ -1090,6 +1221,7 @@ def run_lipsync_step(
                     "base_file": c["base_file"],
                     "base_start": c["base_start"],
                     "src_mp4": str(c["out_mp4"]),
+                    "voice_sha256": voice_sha,
                     "taskId": c.get("taskId"),
                     "consumeMoney": float(c.get("consumeMoney") or 0.0),
                 }
@@ -1112,15 +1244,29 @@ def run_lipsync_step(
         if lipsync_provider == "wavespeed":
             ws_bal_after = ws_get_balance(api_key)
             actual_usd_delta = round(max(0.0, ws_bal_before - ws_bal_after), 4)
-            # If any chunks were newly charged on WaveSpeed, prefer exact balance delta
-            if actual_usd_delta > 0.001:
+            # Prefer per-chunk deterministic ledger sum so concurrent WaveSpeed jobs never cross-contaminate billing;
+            # only adopt exact balance delta when it is close to chunk-sum (within 0.6x–1.4x, indicating single-job run)
+            if total_usd > 0.001 and 0.6 * total_usd <= actual_usd_delta <= 1.4 * total_usd:
+                total_usd = actual_usd_delta
+                total_money = round(actual_usd_delta * usd_to_cny, 4)
+            elif total_usd <= 0.001 and actual_usd_delta > 0.001:
                 total_usd = actual_usd_delta
                 total_money = round(actual_usd_delta * usd_to_cny, 4)
             status_after: dict[str, Any] = {"data": {"remainMoney": round(ws_bal_after * usd_to_cny, 2), "remainUsd": ws_bal_after}}
         else:
             status_after = rh_post("/uc/openapi/accountStatus", {"apikey": api_key})
         prev_rh = json.loads((run_dir / "rh_summary.json").read_text(encoding="utf-8")) if (run_dir / "rh_summary.json").is_file() else {}
-        cum_money = round(float(prev_rh.get("total_consumeMoney", 0.0)) + total_money, 4) if is_patch else total_money
+        prev_state = json.loads((run_dir / "state.json").read_text(encoding="utf-8")) if (run_dir / "state.json").is_file() else {}
+        prev_cost_map = prev_state.get("cost_cny") or {}
+        cost_key = "wavespeed_actual" if lipsync_provider == "wavespeed" else "runninghub_actual"
+        prev_engine_cum = float(prev_cost_map.get(cost_key, 0.0) or 0.0)
+        # Accumulate per-engine spend independently — NEVER wipe the other provider's historical cost!
+        if is_patch or (prev_engine_cum > 0 and total_money > 0 and prev_rh.get("voice_sha256") != voice_sha):
+            engine_cum_money = round(prev_engine_cum + total_money, 4)
+        else:
+            engine_cum_money = round(max(prev_engine_cum, total_money), 4)
+        prev_cum = float(prev_rh.get("total_consumeMoney", 0.0) or 0.0)
+        cum_money = round(prev_cum + total_money, 4) if (is_patch or (prev_cum > 0 and total_money > 0 and prev_rh.get("voice_sha256") != voice_sha)) else round(max(prev_cum, total_money), 4)
         summary = {
             "provider": lipsync_provider,
             "model": ws_model if lipsync_provider == "wavespeed" else webapp_id,
@@ -1141,7 +1287,13 @@ def run_lipsync_step(
         }
         atomic_write_json(run_dir / "rh_summary.json", summary)
         shutil.rmtree(work_dir, ignore_errors=True)
-        set_step_status(run_dir, "lipsync", "done", summary=summary, cost_update={"runninghub_actual": cum_money})
+        set_step_status(
+            run_dir,
+            "lipsync",
+            "done",
+            summary=summary,
+            cost_update={cost_key: engine_cum_money},
+        )
         bal_note = (
             f"bal ${summary['balance_after_usd']:.2f} (¥{summary['balance_after']})"
             if lipsync_provider == "wavespeed"
@@ -1150,8 +1302,9 @@ def run_lipsync_step(
         print(f"[lipsync:{lipsync_provider} DONE] {len(avatar_segs)} anchors | ¥{total_money:.3f} (cum ¥{cum_money:.3f}, {bal_note})", flush=True)
         return summary
     except Exception as e:
-        set_step_status(run_dir, "lipsync", "failed", error=str(e))
-        raise
+        clean_err = sanitize_secret_text(str(e), [locals().get("api_key", "")])
+        set_step_status(run_dir, "lipsync", "failed", error=clean_err)
+        raise RuntimeError(clean_err) from None
 
 
 def main() -> None:

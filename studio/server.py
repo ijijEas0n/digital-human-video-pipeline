@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
@@ -49,13 +50,37 @@ from pipeline.v4.runtime_paths import (
     get_default_export_dir,
     get_hf_cache_dir,
     get_livestreams_root,
+    get_profile_override_path,
     get_provider_secret_write_path,
+    get_repo_script_examples_path,
     get_runs_root,
+    get_script_examples_path,
     get_settings_path,
     get_thumb_cache_dir,
     get_voice_override_path,
     is_standalone_mode,
     read_provider_key,
+    read_provider_key_with_source,
+)
+from pipeline.v4.env_readiness import (
+    check_task_preflight,
+    inspect_whisper_cache,
+    is_stamp_fresh,
+    load_readiness_stamp,
+    repair_environment,
+)
+from pipeline.v4.provider_verify import (
+    PROVIDER_CATALOG,
+    backup_provider_secret_before_overwrite,
+    compute_provider_requirements,
+    delete_provider_secret,
+    get_cached_provider_status,
+    mask_key,
+    restore_provider_secret_backup,
+    sanitize_and_validate_key_input,
+    save_provider_status_entry,
+    verify_provider_key_live,
+    write_provider_secret_atomic,
 )
 from pipeline.v4.job_orchestrator import (
     VARIANT_ANGLES,
@@ -71,6 +96,7 @@ from pipeline.v4.livestream_transcriber import (
     LivestreamTranscribeManager,
     cleanup_livestream_item,
     count_linked_runs,
+    is_valid_transcript_lines,
     load_transcribe_meta_index,
     sanitize_live_name,
 )
@@ -134,6 +160,9 @@ async def lifespan(_app: FastAPI):
     recovered = JOB_MANAGER.recover_orphaned_jobs()
     if recovered:
         print(f"[studio] Recovered {len(recovered)} orphaned jobs on startup: {recovered}", flush=True)
+    rec_tr = TRANSCRIBE_MANAGER.recover_orphaned_transcriptions()
+    if rec_tr:
+        print(f"[studio] Cleared {rec_tr} stale dead-PID transcription job(s) on startup", flush=True)
     yield
 
 
@@ -294,9 +323,10 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
 
     active_job = live_job or (state.get("active_job") if review_status in ("producing", "reworking") else None)
     src = state.get("source") or {}
-    live_name = src.get("live_name") or (
-        pathlib.Path(topic["transcript"]).parent.name if topic.get("transcript") else "主播版7"
-    )
+    live_name = str(
+        src.get("live_name")
+        or (pathlib.Path(topic["transcript"]).parent.name if topic.get("transcript") else "")
+    ).strip()
     batch_id = src.get("batch_id") or (run_dir.parent.name if run_dir.parent != RUNS_ROOT else "root")
 
     steps = state.get("steps") or {}
@@ -329,6 +359,14 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
     raw_tp = src.get("transcript_path") or topic.get("transcript")
     line_ranges = src.get("line_ranges") or topic.get("line_ranges") or []
     has_source_transcript = bool(raw_tp and line_ranges and pathlib.Path(str(raw_tp)).expanduser().is_file())
+    if mother_topic_id and (raw_tp or live_name):
+        try:
+            source_scope = str(pathlib.Path(str(raw_tp)).expanduser().resolve()) if raw_tp else f"live:{live_name}"
+        except Exception:
+            source_scope = f"live:{live_name}"
+        mother_group_key = f"{source_scope}::{mother_topic_id}"
+    else:
+        mother_group_key = f"standalone::{run_id}"
 
     archived_reason = str(state.get("archived_reason") or "").strip() or None
     can_unarchive = bool(is_archived and archived_reason in ("user_archived", "mother_archived"))
@@ -346,8 +384,9 @@ def _build_run_summary(run_dir: pathlib.Path) -> dict[str, Any]:
         "run_id": run_id,
         "name": run_dir.name,
         "batch": batch_id,
-        "live_name": live_name,
+        "live_name": live_name or "独立任务",
         "mother_topic_id": mother_topic_id,
+        "mother_group_key": mother_group_key,
         "mother_title": mother_title,
         "variant_index": variant_index,
         "variant_angle": variant_angle,
@@ -439,18 +478,17 @@ def update_default_disclaimer(req: DisclaimerReq) -> dict[str, Any]:
 @app.get("/api/video/runs")
 def list_runs() -> dict[str, Any]:
     all_summaries = [_build_run_summary(d) for d in _discover_run_dirs()]
-    # Count active (non-archived) scripts per (live_name, mother_topic_id)
-    mother_counts: dict[tuple[str, str], int] = {}
+    # Count active (non-archived) scripts per scoped mother_group_key (prevents cross-livestream topic_02 collisions!)
+    mother_counts: dict[str, int] = {}
     for r in all_summaries:
         if r["is_archived"]:
             continue
-        mid = r.get("mother_topic_id")
-        if mid:
-            key = (str(r.get("live_name") or ""), str(mid))
-            mother_counts[key] = mother_counts.get(key, 0) + 1
+        gk = str(r.get("mother_group_key") or "")
+        if gk:
+            mother_counts[gk] = mother_counts.get(gk, 0) + 1
     for r in all_summaries:
-        mid = r.get("mother_topic_id")
-        r["mother_existing_count"] = mother_counts.get((str(r.get("live_name") or ""), str(mid)), 1) if mid else 1
+        gk = str(r.get("mother_group_key") or "")
+        r["mother_existing_count"] = mother_counts.get(gk, 1) if gk else 1
 
     active = [r for r in all_summaries if not r["is_archived"]]
     archived = [r for r in all_summaries if r["is_archived"]]
@@ -562,8 +600,9 @@ def serve_run_cover(run_id: str, version: str | None = Query(default=None)) -> F
 @app.get("/api/video/runs/{run_id}/media/{rel_path:path}")
 def serve_run_media(run_id: str, rel_path: str) -> FileResponse:
     run_dir = _resolve_run_dir(run_id)
+    run_root = run_dir.resolve()
     target = (run_dir / rel_path).resolve()
-    if not str(target).startswith(str(run_dir.resolve())) or not target.is_file():
+    if not target.is_relative_to(run_root) or not target.is_file():
         raise HTTPException(status_code=404, detail="媒体文件不存在")
     return FileResponse(str(target))
 
@@ -621,15 +660,17 @@ def _collect_mother_usage_full(
             continue
         src = st.get("source") or {}
         topic = _read_json(d / "topic.json") or {}
-        run_t = str(src.get("transcript_path") or topic.get("transcript") or "")
-        run_live = str(src.get("live_name") or "")
+        run_t = str(src.get("transcript_path") or topic.get("transcript") or "").strip()
+        run_live = str(src.get("live_name") or "").strip()
+        if not run_t and not run_live:
+            continue
         if run_t:
             try:
-                same_live = str(pathlib.Path(run_t).resolve()) == tstr or run_live == live_name
+                same_live = str(pathlib.Path(run_t).resolve()) == tstr or (bool(run_live) and run_live == live_name)
             except Exception:
-                same_live = run_live == live_name
+                same_live = bool(run_live) and run_live == live_name
         else:
-            same_live = run_live == live_name
+            same_live = bool(run_live) and run_live == live_name
         if not same_live:
             continue
 
@@ -716,8 +757,7 @@ def list_transcripts(auto_transcribe: bool = Query(default=True)) -> dict[str, A
     for p in candidates:
         rp = str(p)
         lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        non_empty = sum(1 for ln in lines if ln.strip())
-        valid = non_empty >= 20
+        valid = is_valid_transcript_lines(lines)
         pool = load_livestream_pool(p)
         active_analyze = JOB_MANAGER.get_active_analyze_job(p)
         pool_count = len(pool.get("topics") or []) if pool else None
@@ -801,6 +841,16 @@ class TriggerTranscribeReq(BaseModel):
 @app.post("/api/video/transcripts/transcribe")
 def trigger_transcribe(req: TriggerTranscribeReq) -> dict[str, Any]:
     """Start or retry offline Whisper transcription for pending/failed media files under livestreams/."""
+    pf = check_task_preflight("livestream_transcribe", extra={"est_wav_gb": 0.5})
+    if not pf["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "转录前检查未通过：" + "；".join(b["title"] for b in pf["blocking"]),
+                "preflight": pf,
+            },
+        )
     if req.media_path:
         mp = pathlib.Path(req.media_path).expanduser().resolve()
         lroot = get_livestreams_root().resolve()
@@ -859,20 +909,33 @@ def _normalize_imported_transcript(raw_text: str) -> list[str]:
     return cleaned_lines
 
 
+TEXT_TRANSCRIPT_EXTENSIONS = {".txt", ".srt", ".md", ".vtt"}
+
+
 @app.post("/api/video/transcripts/import")
 async def import_transcript(
     live_name: str = Form(...),
     content: str = Form(default=""),
+    overwrite: bool = Form(default=False),
     file: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
-    """Import a new livestream via uploaded .txt/.srt/.md text, pasted text, OR video/audio file (auto-transcribed)."""
-    safe_name = sanitize_live_name(live_name)
+    """Import a new livestream via uploaded .txt/.srt/.md/.vtt text, pasted text, OR video/audio file (auto-transcribed)."""
+    raw_name = (live_name or "").strip()
+    safe_name = sanitize_live_name(raw_name)
     if not safe_name:
         raise HTTPException(status_code=400, detail="请填写直播场次名称")
 
     if file is not None and file.filename:
         ext = pathlib.Path(file.filename).suffix.lower()
         if ext in MEDIA_EXTENSIONS:
+            # Preflight local transcription readiness (FFmpeg + Whisper + disk) before accepting heavy media
+            pf = check_task_preflight("livestream_transcribe", extra={"est_wav_gb": 0.5})
+            if not pf["ready"]:
+                first_b = pf["blocking"][0]
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{first_b['title']}：{first_b['detail']}",
+                )
             uploads_dir = get_livestreams_root() / "_uploads"
             uploads_dir.mkdir(parents=True, exist_ok=True)
             dst_media = uploads_dir / f"{safe_name}{ext}"
@@ -898,6 +961,14 @@ async def import_transcript(
                 tmp_media.unlink(missing_ok=True)
                 raise HTTPException(status_code=500, detail=f"保存音视频文件失败: {e}")
             job = TRANSCRIBE_MANAGER.enqueue_media(dst_media, live_name=safe_name)
+            # If dedup reused an existing media file/transcript, remove redundant newly uploaded copy to save GBs of disk!
+            if job.get("reused"):
+                orig_mp = str(job.get("media_path") or "")
+                try:
+                    if not orig_mp or pathlib.Path(orig_mp).resolve() != dst_media.resolve():
+                        dst_media.unlink(missing_ok=True)
+                except Exception:
+                    pass
             return {
                 "ok": True,
                 "kind": "media",
@@ -910,17 +981,31 @@ async def import_transcript(
                         "lines": int(job.get("lines") or 0),
                         "valid": True,
                         "label": f"{job.get('live_name') or safe_name}（{int(job.get('lines') or 0)} 行 · 已复用历史转录）",
+                        "linked_run_count": 0,
+                        "is_managed": True,
+                        "source_media_exists": True,
+                        "can_delete_media": True,
+                        "can_delete_transcript": True,
                     }
                     if job.get("reused") and job.get("transcript_path")
                     else None
                 ),
             }
+        if ext not in TEXT_TRANSCRIPT_EXTENSIONS:
+            allowed_txt = " / ".join(sorted(TEXT_TRANSCRIPT_EXTENSIONS))
+            allowed_med = " / ".join(sorted(MEDIA_EXTENSIONS))
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件格式（{ext or '无扩展名'}）。文字稿仅支持 {allowed_txt}，音视频支持 {allowed_med}。",
+            )
 
     raw_text = content or ""
     if file is not None:
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="上传的文件为空")
+        if b"\x00" in raw_bytes[:4096]:
+            raise HTTPException(status_code=400, detail="检测到二进制文件而非纯文字稿，请上传 .txt / .srt / .md 或常见音视频文件。")
         for enc in ("utf-8-sig", "utf-8", "gb18030"):
             try:
                 raw_text = raw_bytes.decode(enc)
@@ -931,25 +1016,54 @@ async def import_transcript(
             raw_text = raw_bytes.decode("utf-8", errors="ignore")
 
     lines = _normalize_imported_transcript(raw_text)
-    if len(lines) < 20 and sum(len(x) for x in lines) < 300:
+    if not is_valid_transcript_lines(lines):
         raise HTTPException(
             status_code=400,
-            detail=f"直播文字稿内容过短（当前仅 {len(lines)} 行），至少需要约 300 字以上完整口播/直播记录",
+            detail=f"直播文字稿内容过短（当前仅 {len(lines)} 行 / {sum(len(x) for x in lines)} 字），至少需要 5 行且 200 字以上（或总计 300 字以上）完整记录",
         )
 
-    dst_dir = get_livestreams_root() / safe_name
-    dst_dir.mkdir(parents=True, exist_ok=True)
+    # Disambiguate ultra-long names (>55 chars) and NEVER silently clobber an existing livestream unless overwrite=True
+    final_name = safe_name
+    if len(raw_name) > 55:
+        name_hash = hashlib.sha256(raw_name.encode("utf-8")).hexdigest()[:6]
+        final_name = f"{safe_name[:52]}_{name_hash}"
+
+    lroot = get_livestreams_root()
+    dst_dir = lroot / final_name
     dst_path = dst_dir / "normalized.txt"
-    dst_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    renamed_from: str | None = None
+    if dst_path.is_file() and not overwrite:
+        renamed_from = final_name
+        suffix_idx = 2
+        while (lroot / f"{final_name[:54]}_{suffix_idx}" / "normalized.txt").is_file():
+            suffix_idx += 1
+        final_name = f"{final_name[:54]}_{suffix_idx}"
+        dst_dir = lroot / final_name
+        dst_path = dst_dir / "normalized.txt"
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    tmp_txt = dst_dir / ".normalized.txt.tmp"
+    tmp_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_txt, dst_path)
 
     item = {
         "path": str(dst_path.resolve()),
-        "live_name": safe_name,
+        "live_name": final_name,
         "lines": len(lines),
         "valid": True,
-        "label": f"{safe_name}（{len(lines)} 行）",
+        "label": f"{final_name}（{len(lines)} 行）",
+        "linked_run_count": 0,
+        "is_managed": True,
+        "source_media_exists": False,
+        "can_delete_media": False,
+        "can_delete_transcript": True,
     }
-    return {"ok": True, "kind": "text", "transcript": item}
+    return {
+        "ok": True,
+        "kind": "text",
+        "renamed_from": renamed_from,
+        "transcript": item,
+    }
 
 
 class AnalyzeLivestreamReq(BaseModel):
@@ -991,6 +1105,16 @@ def analyze_livestream(req: AnalyzeLivestreamReq) -> dict[str, Any]:
                 "job": None,
             }
 
+    pf_an = check_task_preflight("script_gen", extra={"model_role": "topic_miner"})
+    if not pf_an["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "拆解母料前检查未通过：" + "；".join(b["title"] for b in pf_an["blocking"]),
+                "preflight": pf_an,
+            },
+        )
     idem = req.idempotency_key or hashlib.sha256(f"analyze:{tpath}:{req.force}".encode()).hexdigest()[:16]
     try:
         job = JOB_MANAGER.submit_livestream_analyze(tpath, idempotency_key=idem)
@@ -1345,6 +1469,16 @@ def create_run_derivatives(run_id: str, req: CreateDerivativesReq) -> dict[str, 
         req_count = raw_cnt
         sig_angles = f"count:{req_count}"
 
+    pf_der = check_task_preflight("script_gen", extra={"model_role": "script_writer"})
+    if not pf_der["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "生成衍生文案前检查未通过：" + "；".join(b["title"] for b in pf_der["blocking"]),
+                "preflight": pf_der,
+            },
+        )
     idem = req.idempotency_key or hashlib.sha256(
         f"deriv:{run_id}:{mother_id}:{tier}:{sig_angles}:{existing_count}:{custom_angle}".encode()
     ).hexdigest()[:16]
@@ -1391,8 +1525,8 @@ class CheckCapacityReq(BaseModel):
 def check_livestream_capacity(req: CheckCapacityReq) -> dict[str, Any]:
     """Zero-cost local thickness evaluation for selected 1..N mother topics vs target duration tier."""
     tpath = pathlib.Path(req.transcript).expanduser().resolve()
-    if not tpath.is_file():
-        raise HTTPException(status_code=404, detail="未找到所选直播文字稿")
+    if not is_allowed_transcript_path(tpath, runs_root=RUNS_ROOT):
+        raise HTTPException(status_code=403, detail="所选直播文字稿不存在或不在允许的本地目录中")
     if not req.topics:
         raise HTTPException(status_code=400, detail="请至少选择 1 个原始母料")
     profile = load_profile()
@@ -1422,6 +1556,16 @@ def create_livestream_batch(req: CreateLivestreamBatchReq) -> dict[str, Any]:
 
     _, existing_angles_by_topic = _collect_mother_usage(tpath)
 
+    pf_bat = check_task_preflight("script_gen", extra={"model_role": "script_writer"})
+    if not pf_bat["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "开始写稿前检查未通过：" + "；".join(b["title"] for b in pf_bat["blocking"]),
+                "preflight": pf_bat,
+            },
+        )
     if req.selected_items is not None:
         sig = [
             f"{(it.get('topic') or it).get('topic_id', '')}x{int(it.get('count') or 1)}:{normalize_duration_tier(it.get('duration_tier') or tier)}"
@@ -1575,6 +1719,20 @@ def ai_rewrite_script(run_id: str, req: AIRewriteReq) -> dict[str, Any]:
     topic = _read_json(run_dir / "topic.json") or {}
     quotes = _load_source_quotes(run_dir, topic, state)
     profile = load_profile()
+    pf_rw_sc = check_task_preflight(
+        "selection_rewrite" if req.mode == "selection" else "script_gen",
+        profile=profile,
+        extra={"model_role": "script_selection_rewrite" if req.mode == "selection" else "script_full_rewrite"},
+    )
+    if not pf_rw_sc["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "AI 改稿前检查未通过：" + "；".join(b["title"] for b in pf_rw_sc["blocking"]),
+                "preflight": pf_rw_sc,
+            },
+        )
 
     try:
         if req.mode == "selection":
@@ -1637,11 +1795,12 @@ class ApproveScriptReq(BaseModel):
     start_produce: bool = True
     pause_after_audio: bool = False
     budget_confirmed: bool = False
+    skip_preflight: bool = False
 
 
 @app.post("/api/video/runs/{run_id}/script/approve")
 def approve_script_and_produce(run_id: str, req: ApproveScriptReq | None = None) -> dict[str, Any]:
-    """Review Gate #1: Validate & lock exact script_rev, then launch production (with optional audio-review gate)."""
+    """Review Gate #1: Preflight check BEFORE locking, then validate & lock exact script_rev and launch production."""
     req = req or ApproveScriptReq()
     run_dir = _resolve_run_dir(run_id)
     state = read_state_readonly(run_dir) or {}
@@ -1650,6 +1809,8 @@ def approve_script_and_produce(run_id: str, req: ApproveScriptReq | None = None)
     if state.get("review_status") in ("producing", "reworking"):
         existing = JOB_MANAGER.get_active_job_for_run(run_id)
         return {"ok": True, "already_running": True, "job": existing, "summary": _build_run_summary(run_dir)}
+    if state.get("review_status") == "audio_review_pending":
+        raise HTTPException(status_code=409, detail="当前处于「配音待确认」阶段，请在试听页面点击「确认配音并继续出片」")
     if state.get("review_status") == "approved":
         raise HTTPException(status_code=409, detail="该视频已审核通过完成，不能重复启动制作")
 
@@ -1668,6 +1829,20 @@ def approve_script_and_produce(run_id: str, req: ApproveScriptReq | None = None)
         raise HTTPException(status_code=409, detail="文案存在未同步的最新版本，请确认保存后再点击通过")
     if req.expected_hash and req.expected_hash != cur_hash:
         raise HTTPException(status_code=409, detail="文案内容刚有变更，请确认保存后再点击通过")
+
+    # Pre-production capability & API key gate BEFORE locking script or spending a single cent!
+    if req.start_produce and not req.skip_preflight:
+        tier = normalize_duration_tier(script.get("duration_tier"))
+        pf = check_task_preflight("auto_produce", profile=profile, settings=settings, extra={"duration_tier": tier})
+        if not pf["ready"]:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PREFLIGHT_BLOCKED",
+                    "message": "制作前检查未通过，已提前拦截（未锁定文案、未产生任何费用）：" + "；".join(b["title"] for b in pf["blocking"]),
+                    "preflight": pf,
+                },
+            )
 
     est = estimate_production_metrics(script, profile, settings)
     auto_pause_for_budget = bool(est.get("exceeds_single_cap")) and not bool(req.budget_confirmed)
@@ -1708,6 +1883,30 @@ def approve_script_and_produce(run_id: str, req: ApproveScriptReq | None = None)
     }
 
 
+@app.post("/api/video/runs/{run_id}/script/unlock")
+def unlock_script_for_edit(run_id: str) -> dict[str, Any]:
+    """Allow unlocking a failed or pre-lipsync locked script so the user can return to editing."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务不可解锁")
+    rstatus = state.get("review_status")
+    if rstatus in ("producing", "reworking"):
+        raise HTTPException(status_code=409, detail="任务正在制作中，无法解锁文案")
+    if rstatus == "approved":
+        raise HTTPException(status_code=409, detail="成片已审核通过，请先在成片页撤回通过再调整")
+    if rstatus not in ("failed", "script_pending", "audio_review_pending"):
+        raise HTTPException(status_code=409, detail="已生成成片的任务请使用「成片审核 → 返工」功能进行局部修改")
+
+    def _unlock_mut(st: dict[str, Any]) -> None:
+        st["script_locked"] = False
+        st["review_status"] = "script_pending"
+        st["error_info"] = None
+
+    update_state_atomic(run_dir, _unlock_mut)
+    return {"ok": True, "summary": _build_run_summary(run_dir)}
+
+
 class AudioRerollReq(BaseModel):
     para_idx: int
     speed_tier: str = "normal"
@@ -1723,6 +1922,16 @@ def reroll_audio_during_review(run_id: str, req: AudioRerollReq) -> dict[str, An
         raise HTTPException(status_code=409, detail="仅在「配音待确认」阶段可单独重配试听")
     profile = load_profile()
     settings = load_studio_settings()
+    pf_rr = check_task_preflight("rework", profile=profile, settings=settings, extra={"needs_audio": True, "needs_lipsync": False, "needs_realign": True})
+    if not pf_rr["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "重配音前检查未通过：" + "；".join(b["title"] for b in pf_rr["blocking"]),
+                "preflight": pf_rr,
+            },
+        )
     tiers = settings.get("speed_tiers") or {"slow": 1.04, "normal": 1.09, "fast": 1.13}
     sp = float(tiers.get(req.speed_tier, tiers.get("normal", 1.09)))
     qa = run_audio_step(
@@ -1750,8 +1959,27 @@ def confirm_audio_and_continue_produce(run_id: str) -> dict[str, Any]:
     if state.get("review_status") != "audio_review_pending":
         raise HTTPException(status_code=409, detail="当前任务不在「配音待确认」状态")
 
+    profile = load_profile()
+    settings = load_studio_settings()
+    script_cur = _read_json(run_dir / "script.json") or {}
+    pf_cont = check_task_preflight(
+        "auto_produce",
+        profile=profile,
+        settings=settings,
+        extra={"duration_tier": normalize_duration_tier(script_cur.get("duration_tier"))},
+    )
+    if not pf_cont["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "继续出片前检查未通过：" + "；".join(b["title"] for b in pf_cont["blocking"]),
+                "preflight": pf_cont,
+            },
+        )
+
     cur_hash = str(state.get("approved_script_hash") or "audio_ok")
-    idem = f"resume_b:{run_id}:{cur_hash}:{utc_now_iso()}"
+    idem = f"resume_b:{run_id}:{cur_hash}"
     job = JOB_MANAGER.submit_auto_produce(
         run_id,
         run_dir,
@@ -1791,6 +2019,16 @@ def retry_failed_run(run_id: str) -> dict[str, Any]:
 
     # Case 1: failed during script generation (no locked script yet)
     if not state.get("script_locked"):
+        pf_rt_sc = check_task_preflight("script_gen", extra={"model_role": "script_writer"})
+        if not pf_rt_sc["ready"]:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PREFLIGHT_BLOCKED",
+                    "message": "重试写稿前检查未通过：" + "；".join(b["title"] for b in pf_rt_sc["blocking"]),
+                    "preflight": pf_rt_sc,
+                },
+            )
         topic = _read_json(run_dir / "topic.json") or {}
         tpath = pathlib.Path(topic["transcript"]) if topic.get("transcript") else None
         ranges = topic.get("line_ranges") or []
@@ -1818,6 +2056,24 @@ def retry_failed_run(run_id: str) -> dict[str, Any]:
         return {"ok": True, "mode": "script_retried", "summary": _build_run_summary(run_dir)}
 
     # Case 2: failed during production -> resume from existing checkpoints
+    profile_rt = load_profile()
+    settings_rt = load_studio_settings()
+    script_rt = _read_json(run_dir / "script.json") or {}
+    pf_rt_pr = check_task_preflight(
+        "auto_produce",
+        profile=profile_rt,
+        settings=settings_rt,
+        extra={"duration_tier": normalize_duration_tier(script_rt.get("duration_tier"))},
+    )
+    if not pf_rt_pr["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "从断点重试前检查未通过：" + "；".join(b["title"] for b in pf_rt_pr["blocking"]),
+                "preflight": pf_rt_pr,
+            },
+        )
     idem = f"retry:{run_id}:{state.get('approved_script_hash')}:{int(os.path.getmtime(run_dir / 'state.json'))}"
     job = JOB_MANAGER.submit_auto_produce(run_id, run_dir, idempotency_key=idem, force=False)
     return {"ok": True, "mode": "produce_resumed", "job": job, "summary": _build_run_summary(run_dir)}
@@ -1877,6 +2133,16 @@ def rework_compile(run_id: str, req: CompileReworkReq) -> dict[str, Any]:
     bundle = get_version_bundle(run_dir, version=req.version)
     profile = load_profile()
     settings = load_studio_settings()
+    pf_cmp = check_task_preflight("rework_compile", profile=profile, settings=settings, extra={"model_role": "rework_compiler"})
+    if not pf_cmp["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "解析返工意见前检查未通过：" + "；".join(b["title"] for b in pf_cmp["blocking"]),
+                "preflight": pf_cmp,
+            },
+        )
     try:
         res = compile_natural_language_rework(
             req.note,
@@ -1979,28 +2245,51 @@ def rework_submit(run_id: str, req: SubmitReworkReq) -> dict[str, Any]:
             },
         )
 
+    # Preflight gate strictly scoped to what this rework plan actually needs (zero-cost subtitle/broll never requires API keys!)
+    ms = plan.get("merged_summary") or {}
+    rw_needs_audio = bool(ms.get("reroll_audio_paras"))
+    rw_needs_lipsync = bool(ms.get("patch_lipsync_segs"))
+    rw_needs_realign = bool(ms.get("realign_subtitles") or rw_needs_audio)
+    pf_rw = check_task_preflight(
+        "rework",
+        profile=profile,
+        settings=settings,
+        extra={
+            "needs_audio": rw_needs_audio,
+            "needs_lipsync": rw_needs_lipsync,
+            "needs_realign": rw_needs_realign,
+        },
+    )
+    if not pf_rw["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "返工前检查未通过：" + "；".join(b["title"] for b in pf_rw["blocking"]),
+                "preflight": pf_rw,
+            },
+        )
+
     idem = req.idempotency_key or hashlib.sha256(
         f"rework:{run_id}:{req.version}:{json.dumps(plan['merged_summary'], sort_keys=True)}:{req.allow_overflow_recompute}".encode()
     ).hexdigest()[:16]
+    # Keep rework drafts intact until rework actually succeeds (cleared inside job_orchestrator on completion!)
+    plan_for_job = dict(plan)
+    plan_for_job["_source_version"] = req.version
     job = JOB_MANAGER.submit_rework(
         run_id,
         run_dir,
-        plan=plan,
+        plan=plan_for_job,
         idempotency_key=idem,
         allow_overflow_recompute=req.allow_overflow_recompute,
     )
-
-    # Clear submitted executable items from draft, keeping any unsupported items clearly visible
-    draft_path = run_dir / "rework_drafts.json"
-    doc = _read_json(draft_path) or {"by_version": {}}
-    doc.setdefault("by_version", {})[req.version] = plan["unsupported_items"]
-    atomic_write_json(draft_path, doc)
 
     return {"ok": True, "job": job, "plan": plan, "summary": _build_run_summary(run_dir)}
 
 
 class ApproveExportReq(BaseModel):
     version: str
+    clear_pending_drafts: bool = False
 
 
 @app.post("/api/video/runs/{run_id}/video/approve-export")
@@ -2026,7 +2315,8 @@ def approve_and_export_video(run_id: str, req: ApproveExportReq) -> dict[str, An
     ver_num = int(ver_label.lstrip("v"))
     script = bundle.get("script") or _read_json(run_dir / "script.json") or {}
     title = script.get("title_recommended") or {}
-    safe_title = re.sub(r"[\\/:*?\"<>|\s]+", "_", f"{run_dir.name}_{title.get('line1', '')}_{title.get('line2', '')}_{ver_label}").strip("_")[:72]
+    safe_base = re.sub(r"[\\/:*?\"<>|\s]+", "_", f"{run_dir.name}_{title.get('line1', '')}_{title.get('line2', '')}").strip("_")[:64].strip("_") or run_dir.name[:40]
+    safe_title = f"{safe_base}_{ver_label}"
     export_dir = get_export_dir()
     export_dir.mkdir(parents=True, exist_ok=True)
     dst = export_dir / f"{safe_title}.mp4"
@@ -2040,12 +2330,37 @@ def approve_and_export_video(run_id: str, req: ApproveExportReq) -> dict[str, An
         st["error_info"] = None
 
     update_state_atomic(run_dir, _mut)
+    if req.clear_pending_drafts:
+        draft_path = run_dir / "rework_drafts.json"
+        doc = _read_json(draft_path) or {"by_version": {}}
+        doc.setdefault("by_version", {})[ver_label] = []
+        atomic_write_json(draft_path, doc)
+
     return {
         "ok": True,
         "approved_version": ver_label,
         "exported_path": str(dst),
         "summary": _build_run_summary(run_dir),
     }
+
+
+@app.post("/api/video/runs/{run_id}/video/reopen")
+def reopen_approved_video(run_id: str) -> dict[str, Any]:
+    """Allow reverting an approved video back to video_pending so the user can continue reworking it."""
+    run_dir = _resolve_run_dir(run_id)
+    state = read_state_readonly(run_dir) or {}
+    if is_legacy_archived_state(state):
+        raise HTTPException(status_code=403, detail="历史归档任务不可撤回通过")
+    if state.get("review_status") != "approved":
+        raise HTTPException(status_code=409, detail="当前视频并非「已通过」状态")
+
+    def _reopen_mut(st: dict[str, Any]) -> None:
+        st["review_status"] = "video_pending"
+        st["approved_video_version"] = None
+        st["approved_at"] = None
+
+    update_state_atomic(run_dir, _reopen_mut)
+    return {"ok": True, "summary": _build_run_summary(run_dir)}
 
 
 def _assert_approved_for_export(run_dir: pathlib.Path, version: str | None = None) -> tuple[str, pathlib.Path]:
@@ -2131,11 +2446,12 @@ def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[s
         script = _read_json(run_dir / "script.json")
         if not script:
             raise HTTPException(status_code=404, detail="未找到稿件")
-        data = _read_json(EXAMPLES_PATH) or {"examples": []}
-        examples = data.setdefault("examples", [])
+        ex_dst = get_script_examples_path()
+        data = _read_json(ex_dst) or _read_json(get_repo_script_examples_path()) or {"examples": []}
+        examples = list(data.get("examples") or [])
         ex_id = f"gold_{run_dir.name}"
-        examples = [e for e in examples if e.get("example_id") != ex_id]
-        examples.append({
+        examples = [e for e in examples if isinstance(e, dict) and e.get("example_id") != ex_id]
+        examples.insert(0, {
             "example_id": ex_id,
             "status": "approved_studio",
             "title": script["title_recommended"],
@@ -2146,7 +2462,7 @@ def run_action(run_id: str, action: str, req: ActionReq | None = None) -> dict[s
             ],
         })
         data["examples"] = examples
-        atomic_write_json(EXAMPLES_PATH, data)
+        atomic_write_json(ex_dst, data)
         return {"ok": True, "total_examples": len(examples)}
 
     raise HTTPException(status_code=400, detail=f"不支持的操作: {action}")
@@ -2256,6 +2572,16 @@ def broll_thumb(asset_id: str) -> FileResponse:
 @app.post("/api/video/broll/vision-ingest")
 async def upload_and_vision_ingest(file: UploadFile = File(...)) -> dict[str, Any]:
     profile = load_profile()
+    pf_vi = check_task_preflight("vision_ingest", profile=profile)
+    if not pf_vi["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PREFLIGHT_BLOCKED",
+                "message": "素材 AI 体检前检查未通过：" + "；".join(b["title"] for b in pf_vi["blocking"]),
+                "preflight": pf_vi,
+            },
+        )
     suffix = pathlib.Path(file.filename or "clip.mp4").suffix or ".mp4"
     with tempfile.TemporaryDirectory(prefix="studio_upload_") as td:
         tmp = pathlib.Path(td) / f"upload{suffix}"
@@ -2270,31 +2596,13 @@ async def upload_and_vision_ingest(file: UploadFile = File(...)) -> dict[str, An
 # ---------------------------------------------------------------------------
 
 API_PROVIDERS_SPEC = {
-    "atlascloud": {
-        "label": "Atlas Cloud（主写稿模型）",
-        "env_key": "ATLASCLOUD_API_KEY",
-        "role": "去水口播写稿 & 全文 AI 改稿（默认 gemini-3.7-flash）",
-    },
-    "deepseek": {
-        "label": "DeepSeek 官方",
-        "env_key": "DEEPSEEK_API_KEY",
-        "role": "直播选题提炼、划词精修、自然语言返工编译（及写稿回退）",
-    },
-    "minimax": {
-        "label": "MiniMax 语音合成",
-        "env_key": "MINIMAX_API_KEY",
-        "role": "克隆音色分段口播配音",
-    },
-    "wavespeed": {
-        "label": "WaveSpeedAI（官方 LatentSync 对口型）",
-        "env_key": "WAVESPEED_API_KEY",
-        "role": "官方 Serverless ByteDance LatentSync 人物对口型（稳定不挂节点，支持支付宝）",
-    },
-    "runninghub": {
-        "label": "RunningHub 数字人口型（备选）",
-        "env_key": "RUNNINGHUB_API_KEY",
-        "role": "RunningHub ComfyUI 人物对口型（切换 lipsync_provider=runninghub 时使用）",
-    },
+    pid: {
+        "label": f"{meta['name']}（{meta['role_label']}）",
+        "name": meta["name"],
+        "env_key": meta["env_key"],
+        "role": meta["role_label"],
+    }
+    for pid, meta in PROVIDER_CATALOG.items()
 }
 
 WRITER_MODEL_PRESETS = [
@@ -2304,58 +2612,63 @@ WRITER_MODEL_PRESETS = [
     {"id": "deepseek_flash", "provider": "deepseek", "model": "deepseek-flash", "label": "DeepSeek Flash（极速低价 · ~¥0.04/篇 · 16s）"},
 ]
 
+LIPSYNC_PROVIDER_OPTIONS = [
+    {
+        "id": "wavespeed",
+        "name": "WaveSpeedAI（推荐 · 速度快）",
+        "summary": "官方 Serverless LatentSync，几乎不用排队，支持支付宝充值。",
+        "cost_hint": "短片口型约 ¥2.1–2.4（全流程约 ¥2.5–2.7）· 中片口型约 ¥3.5（全流程约 ¥3.6–4.4）",
+    },
+    {
+        "id": "runninghub",
+        "name": "RunningHub（低成本 / 老客户兼容）",
+        "summary": "经典 ComfyUI 工作流，支持消费级 RH 币与企业钱包现金，高峰期可能需短暂排队。",
+        "cost_hint": "短片口型约 ¥0.8–1.1（全流程约 ¥1.1–1.5）· 中片口型约 ¥1.5（全流程约 ¥1.8–2.2）",
+    },
+]
+
 
 def _read_provider_key(provider_id: str) -> str:
     return read_provider_key(provider_id)
 
 
 def _mask_key(val: str) -> str:
-    if not val:
-        return ""
-    if len(val) <= 10:
-        return "*" * max(4, len(val) - 2) + val[-2:]
-    return f"{val[:4]}••••••{val[-4:]}"
+    return mask_key(val)
 
 
 def _write_provider_key(provider_id: str, new_val: str) -> None:
-    spec = API_PROVIDERS_SPEC[provider_id]
-    p: pathlib.Path = get_provider_secret_write_path(provider_id)
-    target_k: str = spec["env_key"]
-    p.parent.mkdir(parents=True, exist_ok=True)
-    lines = p.read_text(encoding="utf-8", errors="ignore").splitlines() if p.is_file() else []
-    replaced = False
-    new_lines: list[str] = []
-    for raw in lines:
-        s = raw.strip()
-        check = s[7:].strip() if s.startswith("export ") else s
-        if "=" in check and check.split("=", 1)[0].strip() == target_k:
-            prefix = "export " if s.startswith("export ") else ""
-            new_lines.append(f"{prefix}{target_k}={new_val}")
-            replaced = True
-        else:
-            new_lines.append(raw)
-    if not replaced:
-        new_lines.append(f"{target_k}={new_val}")
-    p.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)
-    except Exception:
-        pass
+    profile = load_profile()
+    vp = load_voice_preset(profile)
+    check = sanitize_and_validate_key_input(
+        provider_id,
+        new_val,
+        known_voice_id=str(vp.get("voice_id") or ""),
+        known_webapp_id=str((profile.get("runninghub") or {}).get("webapp_id") or ""),
+    )
+    if not check["ok"]:
+        raise HTTPException(status_code=400, detail=check["error"])
+    write_provider_secret_atomic(provider_id, check["clean_key"])
 
 
 @app.get("/api/video/health")
 def get_studio_health() -> dict[str, Any]:
-    """Machine-readable health & pre-upgrade safety check (active jobs, assets, whisper, version)."""
+    """Machine-readable health & pre-upgrade safety check (ALL active jobs, real Whisper structure, assets, version)."""
     profile = load_profile()
     vp = load_voice_preset(profile)
+    broll_dir = pathlib.Path(profile["paths"]["broll_dir"])
     broll_idx = pathlib.Path(profile["paths"]["broll_index"])
     broll_count = 0
     if broll_idx.is_file():
         try:
             items = json.loads(broll_idx.read_text(encoding="utf-8"))
-            broll_count = sum(
-                1 for x in items if x.get("prefer", False) and x.get("file") and pathlib.Path(x["file"]).is_file()
-            )
+            for x in items:
+                if not isinstance(x, dict) or not x.get("prefer", False) or not x.get("file"):
+                    continue
+                fp = pathlib.Path(str(x["file"]))
+                if not fp.is_absolute():
+                    fp = (broll_dir / fp).resolve()
+                if fp.is_file():
+                    broll_count += 1
         except Exception:
             broll_count = 0
     ava_dir = pathlib.Path(profile["paths"]["avatar_base_dir"])
@@ -2364,23 +2677,46 @@ def get_studio_health() -> dict[str, Any]:
     bgm_ready = bool(bgm_list and pathlib.Path(bgm_list[0]).is_file())
     cta_ready = pathlib.Path(profile["paths"]["cta_avatar"]).is_file()
 
-    # Count any actively running production/rework/batch jobs so updater never interrupts live work
+    # Count ALL actively running OR queued jobs (production, rework, batch script gen, topic analysis, livestream transcription)
     active_runs: list[dict[str, Any]] = []
+    seen_active_rids: set[str] = set()
     for d in _discover_run_dirs():
         st = read_state_readonly(d) or {}
         if st.get("is_archived"):
             continue
         if st.get("review_status") in ("producing", "reworking"):
+            rid = _encode_run_id(d)
+            seen_active_rids.add(rid)
             active_runs.append({
-                "run_id": _encode_run_id(d),
+                "run_id": rid,
                 "review_status": st.get("review_status"),
                 "stage": (st.get("active_job") or {}).get("stage"),
             })
-    active_batch = [
-        j for j in JOB_MANAGER.list_batch_jobs() if j.get("status") in ("queued", "running")
-    ]
-    hf_dir = get_hf_cache_dir() or (pathlib.Path.home() / ".cache" / "huggingface")
-    whisper_ready = any(hf_dir.rglob("*faster-whisper-small*")) if hf_dir.is_dir() else False
+    for mj in JOB_MANAGER.list_all_active_jobs():
+        if mj.get("kind") in ("auto_produce", "rework"):
+            rid = str(mj.get("run_id") or "")
+            if rid and rid not in seen_active_rids:
+                seen_active_rids.add(rid)
+                active_runs.append({
+                    "run_id": rid,
+                    "review_status": "reworking" if mj.get("kind") == "rework" else "producing",
+                    "stage": mj.get("stage") or mj.get("status"),
+                })
+    active_batch = [j for j in JOB_MANAGER.list_batch_jobs() if j.get("status") in ("queued", "running")]
+    active_analyzes = JOB_MANAGER.list_active_jobs_by_kind("livestream_analyze")
+    active_transcriptions = TRANSCRIBE_MANAGER.list_active_jobs()
+    total_active = len(active_runs) + len(active_batch) + len(active_analyzes) + len(active_transcriptions)
+
+    hf_dir = get_hf_cache_dir()
+    wh_chk = inspect_whisper_cache(hf_dir)
+    stamp = load_readiness_stamp()
+    stamp_ok = is_stamp_fresh(stamp, hf_dir)
+    wh_stamp_ok = bool(stamp_ok and ((stamp or {}).get("capabilities") or {}).get("whisper_offline", {}).get("ok"))
+    env_verified = bool(
+        wh_stamp_ok
+        and ((stamp or {}).get("capabilities") or {}).get("local_render", {}).get("ok")
+    )
+    whisper_state = "verified" if (wh_chk["ok"] and wh_stamp_ok) else wh_chk["state"]
 
     return {
         "ok": True,
@@ -2391,9 +2727,13 @@ def get_studio_health() -> dict[str, Any]:
         "data_dir": str(get_data_dir() or REPO_ROOT),
         "runs_root": str(RUNS_ROOT),
         "frontend_built": (WEB_DIST_DIR / "index.html").is_file(),
-        "active_production_jobs": len(active_runs) + len(active_batch),
+        "active_production_jobs": total_active,
+        "active_total_jobs": total_active,
         "active_runs": active_runs,
         "active_batches": len(active_batch),
+        "active_analyzes": len(active_analyzes),
+        "active_transcriptions": len(active_transcriptions),
+        "lipsync_provider": str(profile.get("lipsync_provider") or "wavespeed"),
         "voice_id": vp.get("voice_id"),
         "assets": {
             "broll_ready": broll_count >= 16,
@@ -2403,7 +2743,9 @@ def get_studio_health() -> dict[str, Any]:
             "bgm_ready": bgm_ready,
             "cta_avatar_ready": cta_ready,
         },
-        "whisper_ready": whisper_ready,
+        "whisper_ready": bool(wh_chk["ok"]),
+        "whisper_state": whisper_state,
+        "env_verified": env_verified,
     }
 
 
@@ -2412,22 +2754,89 @@ def get_config_overview() -> dict[str, Any]:
     settings = load_studio_settings()
     profile = load_profile()
     vp = load_voice_preset(profile)
+    reqs = compute_provider_requirements(profile, settings)
+    active_ls = str(reqs["wavespeed"]["active_lipsync"])
     providers = []
-    for pid, spec in API_PROVIDERS_SPEC.items():
-        val = _read_provider_key(pid)
+    missing_required: list[str] = []
+    unverified_required: list[str] = []
+    failed_required: list[str] = []
+
+    for pid in ("atlascloud", "deepseek", "minimax", "wavespeed", "runninghub"):
+        meta = PROVIDER_CATALOG[pid]
+        val, src = read_provider_key_with_source(pid)
+        cached_st = get_cached_provider_status(pid, val, profile=profile, settings=settings)
+        rinfo = reqs[pid]
+        is_required = bool(rinfo["required"])
+        req_badge = str(rinfo["requirement_badge"])
+
+        env_val = os.environ.get(meta["env_key"], "").strip()
+        env_shadow_warning = bool(env_val and val and src == "local_secret" and env_val != val)
+
+        if is_required:
+            if not val:
+                missing_required.append(pid)
+            elif not cached_st.get("ok"):
+                unverified_required.append(pid)
+                if str(cached_st.get("status_code") or "") in (
+                    "auth_failed",
+                    "permission_denied",
+                    "insufficient_balance",
+                    "model_or_resource_unavailable",
+                    "format_error",
+                ) or cached_st.get("saved_unverified"):
+                    failed_required.append(pid)
+
         providers.append({
             "id": pid,
-            "label": spec["label"],
-            "role": spec["role"],
-            "env_key": spec["env_key"],
+            "name": meta["name"],
+            "label": f"{meta['name']}（{meta['role_label']}）",
+            "role": meta["role_label"],
+            "env_key": meta["env_key"],
             "configured": bool(val),
             "masked": _mask_key(val),
+            "source": src,
+            "env_shadow_warning": env_shadow_warning,
+            "required": is_required,
+            "requirement_badge": req_badge,
+            "can_switch_to_deepseek": bool(rinfo.get("can_switch_to_deepseek")),
+            "console_url": meta["console_url"],
+            "billing_url": meta["billing_url"],
+            "click_steps": meta["click_steps"],
+            "copy_field": meta["copy_field"],
+            "not_this": meta["not_this"],
+            "region_note": meta["region_note"],
+            "placeholder": meta["placeholder"],
+            "key_type_label": meta["key_type_label"],
+            "status": cached_st,
         })
+
+    # Compact local readiness summary (fast, zero blocking, no secrets)
+    hf_dir = get_hf_cache_dir()
+    wh_chk = inspect_whisper_cache(hf_dir)
+    stamp = load_readiness_stamp()
+    stamp_ok = is_stamp_fresh(stamp, hf_dir)
+    ava_dir = pathlib.Path(profile["paths"]["avatar_base_dir"])
+    ava_cnt = len(list(ava_dir.glob("*.mp4"))) if ava_dir.is_dir() else 0
+
+    wh_stamp_ok = bool(stamp_ok and ((stamp or {}).get("capabilities") or {}).get("whisper_offline", {}).get("ok"))
+    local_env = {
+        "whisper_ok": bool(wh_chk["ok"]),
+        "whisper_state": "verified" if (wh_chk["ok"] and wh_stamp_ok) else wh_chk["state"],
+        "whisper_detail": wh_chk["detail"],
+        "verified": bool(wh_stamp_ok and ((stamp or {}).get("capabilities") or {}).get("local_render", {}).get("ok")),
+        "verified_at": (stamp or {}).get("verified_at") if stamp_ok else None,
+        "avatar_base_count": ava_cnt,
+    }
+
+    needs_setup = bool(missing_required or unverified_required or not local_env["whisper_ok"] or ava_cnt == 0)
     return {
         "app_version": get_app_version(),
         "standalone_mode": is_standalone_mode(),
         "data_dir": str(get_data_dir() or REPO_ROOT),
         "voice_id": vp.get("voice_id") or "",
+        "lipsync_provider": active_ls,
+        "lipsync_provider_source": str(profile.get("lipsync_provider_source") or "default"),
+        "lipsync_options": LIPSYNC_PROVIDER_OPTIONS,
         "providers": providers,
         "writer_presets": WRITER_MODEL_PRESETS,
         "models": settings.get("models") or {},
@@ -2437,6 +2846,15 @@ def get_config_overview() -> dict[str, Any]:
         "subtitle_style": normalize_subtitle_style(settings.get("subtitle_style")),
         "audio_mix": normalize_audio_mix(settings.get("audio_mix")),
         "disclaimer": normalize_disclaimer(settings.get("disclaimer")),
+        "local_env": local_env,
+        "onboarding": {
+            "needs_setup": needs_setup,
+            "missing_required_providers": missing_required,
+            "unverified_required_providers": unverified_required,
+            "failed_required_providers": failed_required,
+            "missing_avatar_bases": ava_cnt == 0,
+            "migrated_from_runninghub": str(profile.get("lipsync_provider_source") or "") == "migrated_v1_0_runninghub",
+        },
     }
 
 
@@ -2447,151 +2865,206 @@ class UpdateApiKeysReq(BaseModel):
 @app.put("/api/video/config/api-keys")
 def update_api_keys(req: UpdateApiKeysReq) -> dict[str, Any]:
     updated: list[str] = []
+    notes: dict[str, str] = {}
+    profile = load_profile()
+    settings = load_studio_settings()
+    vp = load_voice_preset(profile)
     for pid, raw_val in (req.keys or {}).items():
         if pid not in API_PROVIDERS_SPEC:
+            raise HTTPException(status_code=400, detail=f"不支持的服务商: {pid}")
+        if raw_val is None or not str(raw_val).strip() or "••" in str(raw_val):
             continue
-        val = (raw_val or "").strip()
-        if not val or "••" in val:
-            continue
-        _write_provider_key(pid, val)
+        chk = sanitize_and_validate_key_input(
+            pid,
+            str(raw_val),
+            known_voice_id=str(vp.get("voice_id") or ""),
+            known_webapp_id=str((profile.get("runninghub") or {}).get("webapp_id") or ""),
+        )
+        if not chk["ok"]:
+            raise HTTPException(status_code=400, detail=f"{PROVIDER_CATALOG[pid]['name']}：{chk['error']}")
+        cur_k = read_provider_key(pid)
+        if cur_k and cur_k != chk["clean_key"]:
+            cur_st = get_cached_provider_status(pid, cur_k, profile=profile, settings=settings)
+            if cur_st.get("ok"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{PROVIDER_CATALOG[pid]['name']} 已有已验证通过的有效密钥，为防止误覆盖请使用「验证并保存」接口（/api/video/config/verify-and-save）。",
+                )
+        write_provider_secret_atomic(pid, chk["clean_key"])
         updated.append(pid)
-    return {"ok": True, "updated": updated, "overview": get_config_overview()}
+        if chk.get("normalized_note"):
+            notes[pid] = chk["normalized_note"]
+    return {"ok": True, "updated": updated, "notes": notes, "overview": get_config_overview()}
+
+
+class VerifyAndSaveKeyReq(BaseModel):
+    provider: str
+    api_key: str | None = None
+    voice_id: str | None = None
+    save_if_valid: bool = True
+    force_save_unverified: bool = False
+
+
+@app.post("/api/video/config/verify-and-save")
+def verify_and_save_provider_key(req: VerifyAndSaveKeyReq) -> dict[str, Any]:
+    """Recommended V1.1 flow: sanitize & live-verify candidate key in memory BEFORE overwriting disk secret."""
+    pid = (req.provider or "").strip().lower()
+    if pid not in API_PROVIDERS_SPEC:
+        raise HTTPException(status_code=400, detail=f"未知服务商: {req.provider}")
+
+    profile = load_profile()
+    settings = load_studio_settings()
+    vp = load_voice_preset(profile)
+    cand = req.api_key
+    if cand is not None and (not cand.strip() or "••" in cand):
+        cand = None
+
+    had_existing = bool(read_provider_key(pid))
+    clean_cand: str | None = None
+    norm_note = ""
+
+    if cand is not None:
+        chk = sanitize_and_validate_key_input(
+            pid,
+            cand,
+            known_voice_id=(req.voice_id or str(vp.get("voice_id") or "")),
+            known_webapp_id=str((profile.get("runninghub") or {}).get("webapp_id") or ""),
+        )
+        if not chk["ok"]:
+            return {
+                "ok": False,
+                "saved": False,
+                "previous_preserved": had_existing,
+                "provider": pid,
+                "status_code": "format_error",
+                "message": chk["error"],
+                "next_step": PROVIDER_CATALOG[pid]["not_this"],
+                "overview": get_config_overview(),
+            }
+        clean_cand = chk["clean_key"]
+        norm_note = chk.get("normalized_note") or ""
+
+    # Run live free read-only check in memory first (existing disk key stays untouched!)
+    eff_voice_id = req.voice_id.strip() if req.voice_id and req.voice_id.strip() else None
+    res = verify_provider_key_live(
+        pid,
+        candidate_key=clean_cand,
+        profile=profile,
+        settings=settings,
+        voice_id_override=eff_voice_id,
+        persist_status=(clean_cand is None),
+    )
+
+    saved = False
+    saved_unverified = False
+    if res.get("ok") and req.save_if_valid:
+        if clean_cand is not None:
+            write_provider_secret_atomic(pid, clean_cand)
+            saved = True
+        if pid == "minimax" and eff_voice_id:
+            _save_voice_id_override(eff_voice_id)
+            saved = True
+        eff_key = clean_cand or read_provider_key(pid)
+        save_provider_status_entry(
+            pid,
+            {**res, "saved_unverified": False},
+            eff_key,
+            profile=load_profile(),
+            settings=settings,
+            voice_id_override=eff_voice_id,
+        )
+    elif (not res.get("ok")) and req.force_save_unverified and clean_cand is not None:
+        # Strictly allow unverified fallback save ONLY on network_error (NEVER overwrite with known 401/403/insufficient_balance!)
+        if str(res.get("status_code") or "") == "network_error":
+            if had_existing:
+                backup_provider_secret_before_overwrite(pid)
+            write_provider_secret_atomic(pid, clean_cand)
+            saved = True
+            saved_unverified = True
+            unverified_entry = {
+                **res,
+                "ok": False,
+                "status_code": "unverified",
+                "saved_unverified": True,
+                "message": "已暂存本机（网络异常尚未验证，将拦截依赖此服务的任务）",
+                "next_step": "网络恢复后请点击「立即验证」，或点击「恢复原有效密钥」还原",
+            }
+            save_provider_status_entry(pid, unverified_entry, clean_cand, profile=profile, settings=settings, voice_id_override=eff_voice_id)
+        else:
+            res = {
+                **res,
+                "next_step": (res.get("next_step") or "") + "（鉴权/余额/资源未通过时禁止强行覆盖原有密钥）",
+            }
+
+    return {
+        **res,
+        "saved": saved,
+        "saved_unverified": saved_unverified,
+        "previous_preserved": had_existing and not saved,
+        "normalized_note": norm_note or res.get("normalized_note") or "",
+        "overview": get_config_overview(),
+    }
+
+
+@app.post("/api/video/config/api-keys/{provider_id}/restore")
+def restore_provider_key(provider_id: str) -> dict[str, Any]:
+    """One-click restore of previous valid provider secret after an unverified network-fallback save."""
+    pid = (provider_id or "").strip().lower()
+    if pid not in API_PROVIDERS_SPEC:
+        raise HTTPException(status_code=400, detail=f"未知服务商: {provider_id}")
+    res = restore_provider_secret_backup(pid)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=res.get("message") or "未找到可恢复的密钥备份")
+    return {**res, "overview": get_config_overview()}
+
+
+@app.delete("/api/video/config/api-keys/{provider_id}")
+def remove_provider_key(provider_id: str) -> dict[str, Any]:
+    pid = (provider_id or "").strip().lower()
+    if pid not in API_PROVIDERS_SPEC:
+        raise HTTPException(status_code=400, detail=f"未知服务商: {provider_id}")
+    removed = delete_provider_secret(pid)
+    return {"ok": True, "removed": removed, "provider": pid, "overview": get_config_overview()}
 
 
 class TestProviderReq(BaseModel):
     provider: str
+    candidate_key: str | None = None
+    voice_id: str | None = None
 
 
 @app.post("/api/video/config/test-provider")
 def test_api_provider(req: TestProviderReq) -> dict[str, Any]:
-    pid = req.provider
+    pid = (req.provider or "").strip().lower()
     if pid not in API_PROVIDERS_SPEC:
-        raise HTTPException(status_code=400, detail=f"未知服务商: {pid}")
-    key = _read_provider_key(pid)
-    if not key:
-        return {"ok": False, "provider": pid, "message": "尚未配置 API Key"}
+        raise HTTPException(status_code=400, detail=f"未知服务商: {req.provider}")
+    cand = req.candidate_key
+    if cand is not None and (not cand.strip() or "••" in cand):
+        cand = None
+    return verify_provider_key_live(
+        pid,
+        candidate_key=cand,
+        voice_id_override=(req.voice_id.strip() if req.voice_id and req.voice_id.strip() else None),
+        persist_status=(cand is None),
+    )
 
-    try:
-        if pid == "wavespeed":
-            r = urllib.request.Request(
-                "https://api.wavespeed.ai/api/v3/balance",
-                headers={"Authorization": f"Bearer {key}", "User-Agent": "dsh-studio/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(r, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if data.get("code") == 200:
-                bal_usd = float((data.get("data") or {}).get("balance") or 0.0)
-                profile = load_profile()
-                rate = float((profile.get("wavespeed") or {}).get("usd_to_cny", 7.25))
-                bal_cny = round(bal_usd * rate, 2)
-                model_slug = str((profile.get("wavespeed") or {}).get("model") or "wavespeed-ai/latentsync")
-                return {
-                    "ok": True,
-                    "provider": pid,
-                    "balance_usd": round(bal_usd, 4),
-                    "balance_cny": bal_cny,
-                    "message": f"连通正常 · 余额 ${bal_usd:.2f}（约 ¥{bal_cny:.2f}）· 模型 {model_slug}",
-                }
-            return {"ok": False, "provider": pid, "message": f"鉴权失败：{data.get('message')}"}
 
-        if pid == "runninghub":
-            r = urllib.request.Request(
-                "https://www.runninghub.cn/uc/openapi/accountStatus",
-                data=json.dumps({"apikey": key}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Host": "www.runninghub.cn"},
-                method="POST",
-            )
-            with urllib.request.urlopen(r, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            if data.get("code") == 0:
-                d = data.get("data") or {}
-                bal = float(d.get("remainMoney") or 0.0)
-                # Also verify the LatentSync webappId is accessible under this API key (free read-only)
-                profile = load_profile()
-                webapp_id = str((profile.get("runninghub") or {}).get("webapp_id") or "")
-                wf_note = ""
-                if webapp_id:
-                    try:
-                        wr = urllib.request.Request(
-                            f"https://www.runninghub.cn/api/webapp/apiCallDemo?apiKey={urllib.parse.quote(key)}&webappId={urllib.parse.quote(webapp_id)}",
-                            headers={"Host": "www.runninghub.cn"},
-                            method="GET",
-                        )
-                        with urllib.request.urlopen(wr, timeout=12) as wresp:
-                            wd = json.loads(wresp.read().decode("utf-8"))
-                        wf_note = " · 口型工作流可用" if wd.get("code") == 0 else f" · 工作流不可用({wd.get('msg')})"
-                    except Exception:
-                        wf_note = ""
-                return {
-                    "ok": True,
-                    "provider": pid,
-                    "balance_cny": round(bal, 4),
-                    "message": f"连通正常 · 当前余额 ¥{bal:.2f}{wf_note}",
-                }
-            return {"ok": False, "provider": pid, "message": f"鉴权失败：{data.get('msg')}"}
-
-        if pid == "atlascloud":
-            r = urllib.request.Request(
-                "https://api.atlascloud.ai/v1/models",
-                headers={"Authorization": f"Bearer {key}", "User-Agent": "dsh-studio/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(r, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            cnt = len(data.get("data") or [])
-            return {"ok": True, "provider": pid, "message": f"连通正常 · 可见 {cnt} 个模型"}
-
-        if pid == "deepseek":
-            r = urllib.request.Request(
-                "https://api.deepseek.com/models",
-                headers={"Authorization": f"Bearer {key}"},
-                method="GET",
-            )
-            with urllib.request.urlopen(r, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            cnt = len(data.get("data") or [])
-            return {"ok": True, "provider": pid, "message": f"连通正常 · 可见 {cnt} 个模型"}
-
-        if pid == "minimax":
-            if len(key) < 16:
-                return {"ok": False, "provider": pid, "message": "Key 长度异常，请检查是否完整粘贴"}
-            profile = load_profile()
-            vp = load_voice_preset(profile)
-            want_vid = str(vp.get("voice_id") or "").strip()
-            r = urllib.request.Request(
-                "https://api.minimaxi.com/v1/get_voice",
-                data=json.dumps({"voice_type": "all"}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-                method="POST",
-            )
-            with urllib.request.urlopen(r, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            br = data.get("base_resp") or {}
-            if br.get("status_code") not in (None, 0):
-                return {"ok": False, "provider": pid, "message": f"MiniMax 鉴权失败：{br.get('status_msg') or br}"}
-            all_ids: set[str] = set()
-            for bucket in ("system_voice", "voice_cloning", "voice_generation"):
-                for item in (data.get(bucket) or []):
-                    if isinstance(item, dict) and item.get("voice_id"):
-                        all_ids.add(str(item["voice_id"]))
-            if want_vid and want_vid in all_ids:
-                return {"ok": True, "provider": pid, "message": f"连通正常 · 音色「{want_vid}」已就绪"}
-            if want_vid:
-                return {
-                    "ok": False,
-                    "provider": pid,
-                    "message": f"密钥有效，但当前音色「{want_vid}」不在此 MiniMax 账号下（请克隆音色或在下方更换为本账号可用 voice_id）",
-                }
-            return {"ok": True, "provider": pid, "message": f"连通正常 · 账号可用 {len(all_ids)} 个音色"}
-    except Exception as e:
-        return {"ok": False, "provider": pid, "message": f"连接失败：{e}"}
-    return {"ok": False, "provider": pid, "message": "不支持的检测类型"}
+def _save_voice_id_override(vid: str) -> str:
+    clean = vid.strip()
+    if not clean or any(c in clean for c in ("\n", "\r", "\x00")) or len(clean) > 120 or not re.match(r"^[A-Za-z0-9_.\-:]+$", clean):
+        raise HTTPException(status_code=400, detail="音色 ID 格式不合法（仅允许字母、数字、下划线和连字符）")
+    ov_path = get_voice_override_path() or (REPO_ROOT / "configs/.voice_preset_local.json")
+    v_doc = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
+    v_doc["voice_id"] = clean
+    v_doc["voice_modify"] = None  # Audio red line: NEVER modify voice_modify
+    atomic_write_json(ov_path, v_doc)
+    return clean
 
 
 class UpdateStudioConfigReq(BaseModel):
     writer_provider: str | None = None
     writer_model: str | None = None
+    lipsync_provider: str | None = None
     export_dir: str | None = None
     single_video_cap_cny: float | None = None
     max_concurrent_jobs: int | None = None
@@ -2602,27 +3075,109 @@ class UpdateStudioConfigReq(BaseModel):
 def update_studio_config(req: UpdateStudioConfigReq) -> dict[str, Any]:
     cfg_path = get_settings_path()
     existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
-    if req.writer_provider and req.writer_model:
+    adjustments: list[str] = []
+
+    if req.writer_provider:
+        wp = req.writer_provider.strip().lower()
+        if wp not in ("atlascloud", "deepseek"):
+            raise HTTPException(status_code=400, detail=f"不支持的写稿服务商: {wp}")
+        wm = (req.writer_model or "").strip() or ("deepseek-flash" if wp == "deepseek" else "google/gemini-3.7-flash")
         models = existing.setdefault("models", {})
-        models.setdefault("script_writer", {}).update({"provider": req.writer_provider, "model": req.writer_model})
-        models.setdefault("script_full_rewrite", {}).update({"provider": req.writer_provider, "model": req.writer_model})
+        models.setdefault("script_writer", {}).update({"provider": wp, "model": wm})
+        models.setdefault("script_full_rewrite", {}).update({"provider": wp, "model": wm})
+        # Also align topic_miner when user picks DeepSeek as primary writer so Atlas Cloud isn't secretly required
+        if wp == "deepseek":
+            models.setdefault("topic_miner", {}).update({"provider": "deepseek", "model": wm})
+        else:
+            models.setdefault("topic_miner", {}).update({"provider": wp, "model": wm, "fallback_provider": "deepseek", "fallback_model": "deepseek-flash"})
+
     if req.export_dir and req.export_dir.strip():
         existing["export_dir"] = req.export_dir.strip()
+
     if req.single_video_cap_cny is not None:
-        existing.setdefault("budgets", {})["single_video_cap_cny"] = max(1.0, min(50.0, round(float(req.single_video_cap_cny), 2)))
+        raw_cap = round(float(req.single_video_cap_cny), 2)
+        clamped_cap = max(1.0, min(50.0, raw_cap))
+        if clamped_cap != raw_cap:
+            adjustments.append(f"单条成本上限已自动调整为 ¥{clamped_cap:.2f}（允许范围 ¥1–¥50）")
+        existing.setdefault("budgets", {})["single_video_cap_cny"] = clamped_cap
+
     if req.max_concurrent_jobs is not None:
-        existing.setdefault("concurrency", {})["max_concurrent_jobs"] = max(1, min(4, int(req.max_concurrent_jobs)))
+        raw_conc = int(req.max_concurrent_jobs)
+        clamped_conc = max(1, min(4, raw_conc))
+        if clamped_conc != raw_conc:
+            adjustments.append(f"云端并发数已自动调整为 {clamped_conc}（允许范围 1–4）")
+        existing.setdefault("concurrency", {})["max_concurrent_jobs"] = clamped_conc
+        JOB_MANAGER.update_max_concurrent(clamped_conc)
+
     atomic_write_json(cfg_path, existing)
 
-    if req.voice_id is not None and req.voice_id.strip():
-        vid = req.voice_id.strip()
-        ov_path = get_voice_override_path() or (REPO_ROOT / "configs/voice_preset.json")
-        v_doc = json.loads(ov_path.read_text(encoding="utf-8")) if ov_path.is_file() else {}
-        v_doc["voice_id"] = vid
-        v_doc["voice_modify"] = None
-        atomic_write_json(ov_path, v_doc)
+    if req.lipsync_provider is not None and req.lipsync_provider.strip():
+        lp = req.lipsync_provider.strip().lower()
+        if lp not in ("wavespeed", "runninghub"):
+            raise HTTPException(status_code=400, detail=f"不支持的对口型引擎: {lp}（仅支持 wavespeed / runninghub）")
+        prof_ov = get_profile_override_path() or (REPO_ROOT / "configs/.account_profile_local.json")
+        p_doc = json.loads(prof_ov.read_text(encoding="utf-8")) if prof_ov.is_file() else {}
+        p_doc["lipsync_provider"] = lp
+        p_doc["lipsync_provider_source"] = "user_selected"
+        atomic_write_json(prof_ov, p_doc)
 
-    return {"ok": True, "overview": get_config_overview()}
+    if req.voice_id is not None and req.voice_id.strip():
+        _save_voice_id_override(req.voice_id)
+
+    return {"ok": True, "adjustments": adjustments, "overview": get_config_overview()}
+
+
+@app.get("/api/video/env/status")
+def get_env_status(full: bool = False, check_network: bool = False) -> dict[str, Any]:
+    """Return structured, desensitized local runtime & capability diagnostics for UI and Customer Agents."""
+    from deploy.doctor import run_doctor
+
+    return run_doctor(check_network=check_network, full=full, runtime_gate=False)
+
+
+class EnvRepairReq(BaseModel):
+    target: str
+
+
+@app.post("/api/video/env/repair")
+def trigger_env_repair(req: EnvRepairReq) -> dict[str, Any]:
+    """Execute safe scoped local environment repair (whisper | broll_paths | full_verify | ffmpeg)."""
+    res = repair_environment(req.target)
+    return {**res, "overview": get_config_overview()}
+
+
+class PreflightReq(BaseModel):
+    task_kind: str = "auto_produce"
+    run_id: str | None = None
+    duration_tier: str | None = None
+    needs_audio: bool = False
+    needs_lipsync: bool = False
+    needs_realign: bool = False
+
+
+@app.post("/api/video/preflight")
+def run_task_preflight(req: PreflightReq) -> dict[str, Any]:
+    """Fast pre-action gate (checks local capabilities, disk, assets & required API keys BEFORE locking or paying)."""
+    profile = load_profile()
+    settings = load_studio_settings()
+    extra: dict[str, Any] = {
+        "duration_tier": req.duration_tier or "short",
+        "needs_audio": req.needs_audio,
+        "needs_lipsync": req.needs_lipsync,
+        "needs_realign": req.needs_realign,
+    }
+    estimate: dict[str, Any] | None = None
+    if req.run_id:
+        run_dir = _resolve_run_dir(req.run_id)
+        script = _read_json(run_dir / "script.json")
+        if script:
+            extra["duration_tier"] = normalize_duration_tier(script.get("duration_tier"))
+            estimate = estimate_production_metrics(script, profile, settings)
+            estimate["lipsync_provider"] = str(profile.get("lipsync_provider") or "wavespeed")
+    res = check_task_preflight(req.task_kind, profile=profile, settings=settings, extra=extra)
+    if estimate is not None:
+        res["estimate"] = estimate
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -2645,8 +3200,9 @@ def serve_spa_root():
 def serve_spa_fallback(full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
+    dist_root = WEB_DIST_DIR.resolve()
     candidate = (WEB_DIST_DIR / full_path).resolve()
-    if str(candidate).startswith(str(WEB_DIST_DIR.resolve())) and candidate.is_file():
+    if candidate.is_relative_to(dist_root) and candidate.is_file():
         return FileResponse(str(candidate))
     idx = WEB_DIST_DIR / "index.html"
     if idx.is_file():

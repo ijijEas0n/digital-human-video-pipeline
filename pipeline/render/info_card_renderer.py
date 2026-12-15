@@ -246,7 +246,44 @@ def render_info_card_frame(
         subtext = str(card_spec.get("subtext") or "").strip()
         note = str(card_spec.get("note") or "").strip()
 
-        box_h = min(int(round(440 * scale)), max(int(round(320 * scale)), avail_h - int(round(20 * scale))))
+        fm = _fit_single_line_font(fonts, "bold", int(round(118 * scale)), int(round(56 * scale)), metric, content_w - int(round(80 * scale)))
+        mw = fm.getlength(metric)
+        m_asc, m_desc = fm.getmetrics()
+        metric_h = m_asc + m_desc
+
+        fs = fonts.get("medium", int(round(38 * scale)))
+        s_lines = _wrap_text_to_width(subtext, fs, content_w - int(round(96 * scale)), max_lines=3) if subtext else []
+        s_asc, s_desc = fs.getmetrics()
+        slh = s_asc + s_desc + int(round(12 * scale))
+        sub_h = len(s_lines) * slh
+
+        fn = fonts.get("regular", int(round(28 * scale)))
+        n_lines = _wrap_text_to_width(note, fn, content_w - int(round(96 * scale)), max_lines=2) if note else []
+        n_asc, n_desc = fn.getmetrics()
+        nlh = n_asc + n_desc + int(round(8 * scale))
+        note_h = len(n_lines) * nlh
+
+        top_pad = int(round(60 * scale))
+        gap_m_s = int(round(34 * scale)) if s_lines else 0
+        gap_s_n = int(round(28 * scale)) if (n_lines and (s_lines or metric)) else 0
+        bot_pad = int(round(44 * scale))
+        needed_h = top_pad + metric_h + gap_m_s + sub_h + gap_s_n + note_h + bot_pad
+        max_box_h = max(int(round(320 * scale)), avail_h - int(round(16 * scale)))
+
+        # If cramped with 3 subtext lines + note, shrink subtext slightly so note NEVER overlaps subtext
+        if needed_h > max_box_h and subtext:
+            fs = fonts.get("medium", int(round(32 * scale)))
+            s_lines = _wrap_text_to_width(subtext, fs, content_w - int(round(96 * scale)), max_lines=2)
+            s_asc, s_desc = fs.getmetrics()
+            slh = s_asc + s_desc + int(round(10 * scale))
+            sub_h = len(s_lines) * slh
+            top_pad = int(round(44 * scale))
+            gap_m_s = int(round(24 * scale))
+            gap_s_n = int(round(20 * scale)) if n_lines else 0
+            bot_pad = int(round(32 * scale))
+            needed_h = top_pad + metric_h + gap_m_s + sub_h + gap_s_n + note_h + bot_pad
+
+        box_h = min(max_box_h, max(int(round(360 * scale)), needed_h))
         by0 = cur_y + max(0, (avail_h - box_h) // 3)
         draw.rounded_rectangle(
             [x0, by0, x0 + content_w, by0 + box_h],
@@ -256,31 +293,25 @@ def render_info_card_frame(
             width=max(2, int(round(3 * scale))),
         )
 
-        fm = _fit_single_line_font(fonts, "bold", int(round(118 * scale)), int(round(56 * scale)), metric, content_w - int(round(80 * scale)))
-        mw = fm.getlength(metric)
-        m_asc, m_desc = fm.getmetrics()
-        my = by0 + int(round(box_h * 0.22))
+        # Vertically center content block neatly inside box without ever letting note collide with subtext
+        inner_h = metric_h + gap_m_s + sub_h + gap_s_n + note_h
+        my = by0 + max(int(round(34 * scale)), (box_h - inner_h) // 2)
         draw.text((x0 + (content_w - mw) / 2.0, my), metric, font=fm, fill=ACCENT_YELLOW)
 
-        sub_y = my + m_asc + m_desc + int(round(44 * scale))
-        if subtext:
-            fs = fonts.get("medium", int(round(38 * scale)))
-            s_lines = _wrap_text_to_width(subtext, fs, content_w - int(round(96 * scale)), max_lines=3)
-            s_asc, s_desc = fs.getmetrics()
-            slh = s_asc + s_desc + int(round(12 * scale))
-            for ln in s_lines:
-                lw = fs.getlength(ln)
-                draw.text((x0 + (content_w - lw) / 2.0, sub_y), ln, font=fs, fill=TEXT_PRIMARY)
-                sub_y += slh
+        sub_y = my + metric_h + gap_m_s
+        for ln in s_lines:
+            lw = fs.getlength(ln)
+            draw.text((x0 + (content_w - lw) / 2.0, sub_y), ln, font=fs, fill=TEXT_PRIMARY)
+            sub_y += slh
 
-        if note:
-            fn = fonts.get("regular", int(round(28 * scale)))
-            n_lines = _wrap_text_to_width(note, fn, content_w - int(round(96 * scale)), max_lines=2)
-            ny = min(by0 + box_h - int(round(72 * scale)), sub_y + int(round(22 * scale)))
+        if n_lines:
+            ny = max(sub_y + gap_s_n, by0 + box_h - bot_pad - note_h)
+            # Clamp inside box bottom while strictly staying below subtext
+            ny = min(ny, max(sub_y + int(round(14 * scale)), by0 + box_h - note_h - int(round(20 * scale))))
             for ln in n_lines:
                 lw = fn.getlength(ln)
                 draw.text((x0 + (content_w - lw) / 2.0, ny), ln, font=fn, fill=TEXT_MUTED)
-                ny += int(round(36 * scale))
+                ny += nlh
 
     elif tpl == "timeline_steps":
         steps = list(card_spec.get("steps") or [])[:4]

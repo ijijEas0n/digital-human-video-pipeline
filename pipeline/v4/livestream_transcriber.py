@@ -96,13 +96,19 @@ def _read_meta(meta_path: pathlib.Path) -> dict[str, Any] | None:
         return None
 
 
+def is_valid_transcript_lines(lines: list[str]) -> bool:
+    """Single source of truth for transcript validity across import, transcription, listing, and cleanup."""
+    non_empty = [ln.strip() for ln in lines if ln and ln.strip()]
+    total_chars = sum(len(ln) for ln in non_empty)
+    return len(non_empty) >= 20 or (len(non_empty) >= 5 and total_chars >= 200) or total_chars >= 300
+
+
 def _is_valid_transcript(txt_path: pathlib.Path) -> tuple[bool, int]:
     if not txt_path.is_file():
         return False, 0
     try:
         lines = txt_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        non_empty = sum(1 for ln in lines if ln.strip())
-        return non_empty >= 20, len(lines)
+        return is_valid_transcript_lines(lines), len(lines)
     except Exception:
         return False, 0
 
@@ -174,7 +180,10 @@ def count_linked_runs(
         if run_dir.name.startswith("_"):
             continue
         st = read_state_readonly(run_dir)
-        if not st or is_legacy_archived_state(st):
+        if not st:
+            continue
+        # Only ignore legacy pre-studio runs without review_status; PROTECT user_archived runs because users can restore them!
+        if is_legacy_archived_state(st) and st.get("archived_reason") != "user_archived":
             continue
         src = st.get("source") or {}
         raw_tp = src.get("transcript_path")
@@ -306,12 +315,13 @@ class LivestreamTranscribeManager:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
             env=env,
             cwd=str(repo_root),
         )
         detected_dur = dur
+        err_tail: list[str] = []
         assert proc.stdout is not None
         for raw_line in proc.stdout:
             ln = raw_line.strip()
@@ -337,11 +347,13 @@ class LivestreamTranscribeManager:
                     )
                 except Exception:
                     pass
-        stderr_txt = proc.stderr.read() if proc.stderr else ""
+            elif ln:
+                err_tail.append(ln)
+                if len(err_tail) > 40:
+                    err_tail = err_tail[-40:]
         ret = proc.wait()
         if ret != 0:
-            err_lines = [x.strip() for x in stderr_txt.splitlines() if x.strip()]
-            msg = err_lines[-1] if err_lines else f"Whisper 子进程退出码 {ret}"
+            msg = err_tail[-1] if err_tail else f"Whisper 子进程退出码 {ret}"
             raise RuntimeError(msg[:260])
         if not out_txt.is_file():
             raise RuntimeError("离线转录未生成文字输出文件")
@@ -481,12 +493,14 @@ class LivestreamTranscribeManager:
                 "duration_sec": 0.0,
                 "lines": 0,
                 "transcript_path": None,
+                "pid": os.getpid(),
                 "queued_at": utc_now_iso(),
                 "started_at": None,
                 "finished_at": None,
                 "error": None,
             }
             self._jobs[fp] = job
+            self._persist_jobs_unlocked()
             self._queue.put(fp)
         self._ensure_worker()
         return dict(job)
@@ -520,10 +534,97 @@ class LivestreamTranscribeManager:
                     return True
         return False
 
+    def _persist_jobs_unlocked(self) -> None:
+        try:
+            lroot = self._lroot()
+            lroot.mkdir(parents=True, exist_ok=True)
+            active_only = {
+                fp: {
+                    "media_fp": fp,
+                    "live_name": j.get("live_name"),
+                    "status": j.get("status"),
+                    "pid": j.get("pid") or os.getpid(),
+                    "percent": j.get("percent", 0),
+                }
+                for fp, j in self._jobs.items()
+                if j.get("status") in ("queued", "extracting", "transcribing")
+            }
+            atomic_write_json(lroot / "_transcribe_jobs.json", active_only)
+        except Exception:
+            pass
+
+    def recover_orphaned_transcriptions(self) -> int:
+        """Clear stale dead-PID entries in _transcribe_jobs.json on server startup."""
+        lroot = self._lroot()
+        jf = lroot / "_transcribe_jobs.json"
+        if not jf.is_file():
+            return 0
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+        except Exception:
+            return 0
+        if not isinstance(doc, dict) or not doc:
+            return 0
+        cur_pid = os.getpid()
+        alive_only: dict[str, Any] = {}
+        removed = 0
+        for fp, rec in doc.items():
+            pid = (rec or {}).get("pid") if isinstance(rec, dict) else None
+            is_alive = False
+            if isinstance(pid, int) and pid > 0 and pid != cur_pid:
+                try:
+                    os.kill(pid, 0)
+                    is_alive = True
+                except OSError:
+                    is_alive = False
+            if is_alive:
+                alive_only[fp] = rec
+            else:
+                removed += 1
+        if removed > 0:
+            atomic_write_json(jf, alive_only)
+        return removed
+
+    def list_active_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for fp, j in self._jobs.items():
+                if j.get("status") in ("queued", "extracting", "transcribing"):
+                    out.append(dict(j))
+                    seen_keys.add(fp)
+                    if j.get("job_id"):
+                        seen_keys.add(str(j.get("job_id")))
+        # Also honor live on-disk ledger entries (e.g. separate process / CLI transcribe)
+        jf = self._lroot() / "_transcribe_jobs.json"
+        if jf.is_file():
+            try:
+                doc = json.loads(jf.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    for fp, rec in doc.items():
+                        if not isinstance(rec, dict):
+                            continue
+                        if rec.get("status") not in ("queued", "extracting", "transcribing"):
+                            continue
+                        if fp in seen_keys or (rec.get("job_id") and str(rec.get("job_id")) in seen_keys):
+                            continue
+                        pid = rec.get("pid")
+                        if isinstance(pid, int) and pid > 0:
+                            try:
+                                os.kill(pid, 0)
+                                out.append(dict(rec))
+                                seen_keys.add(fp)
+                            except OSError:
+                                pass
+            except Exception:
+                pass
+        return out
+
     def _update_job(self, fp: str, **updates: Any) -> None:
         with self._lock:
             if fp in self._jobs:
                 self._jobs[fp].update(updates)
+                self._persist_jobs_unlocked()
 
     def _worker_loop(self) -> None:
         while True:
@@ -598,11 +699,11 @@ class LivestreamTranscribeManager:
             tmp_out_txt = pathlib.Path(tmpdir) / "transcript.txt"
             lines, dur = self._run_whisper_subprocess(tmp_wav, tmp_out_txt, dur, fp)
 
-        if len(lines) < 5 and sum(len(x) for x in lines) < 100:
+        if not is_valid_transcript_lines(lines):
             self._update_job(
                 fp,
                 status="failed",
-                error=f"转录结果过短（仅 {len(lines)} 行），请检查视频是否包含清晰人声",
+                error=f"转录结果过短（仅 {len(lines)} 行 / {sum(len(x) for x in lines)} 字），请检查视频是否包含清晰人声",
                 finished_at=utc_now_iso(),
             )
             return

@@ -12,6 +12,7 @@ import time
 
 if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() not in ("1", "true", "yes"):
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("CT2_VERBOSE", "0")
 os.environ.pop("ALL_PROXY", None)
 os.environ.pop("all_proxy", None)
 
@@ -193,14 +194,19 @@ def align_chunks_to_words(chunk_metas: list[dict], p_start: float, p_end: float,
 
 
 def _load_whisper_model() -> WhisperModel:
-    print("[whisper] Loading faster-whisper small...", flush=True)
+    os.environ.setdefault("CT2_VERBOSE", "0")
+    threads = min(4, max(2, (os.cpu_count() or 4) // 2))
+    print(f"[whisper] Loading faster-whisper small (threads={threads})...", flush=True)
     try:
-        return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
-    except Exception:
+        return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=True)
+    except Exception as exc:
         if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
             os.environ["HF_HUB_OFFLINE"] = "0"
-            return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=False)
-        raise RuntimeError("未找到本地 faster-whisper small 模型，请先运行安装/自检脚本完成模型预下载")
+            return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=False)
+        err_l = str(exc).lower()
+        if any(k in err_l for k in ("invalid payload", "unable to open", "corrupt", "model.bin", "incomplete")):
+            raise RuntimeError(f"本地离线语音识别模型文件损坏（{exc}），请在「设置 → 本机运行环境」点击「修复语音模型」重新下载。") from None
+        raise RuntimeError(f"未找到本地离线 faster-whisper small 模型（{exc}），请先在「设置 → 本机运行环境」一键下载或运行安装自检脚本。") from None
 
 
 def _transcribe_wav(model: WhisperModel, wav_path: pathlib.Path, hint: str, offset_sec: float = 0.0) -> tuple[list[dict], list[dict], str, float]:
@@ -258,11 +264,11 @@ def main() -> None:
             if tok.isdigit():
                 only_para_set.add(int(tok))
 
-    # Build domain hint prompt from script highlights (expanded limit for long multi-chapter scripts)
+    # Build domain hint prompt from script highlights (explicitly request Simplified Chinese to prevent Traditional drift)
     hl_words = []
     for s in script.get("segments") or []:
         hl_words.extend(s.get("highlight") or [])
-    global_hint = "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文", "实习"] + hl_words[:45])) + "。"
+    global_hint = "请使用简体中文输出：" + "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文", "实习"] + hl_words[:45])) + "。"
 
     can_incremental = (
         bool(only_para_set)
@@ -294,7 +300,7 @@ def main() -> None:
             p_hl = []
             for sid in para["seg_ids"]:
                 p_hl.extend((script_by_id.get(sid) or {}).get("highlight") or [])
-            p_hint = "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文"] + p_hl[:24])) + "。"
+            p_hint = "请使用简体中文输出：" + "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文"] + p_hl[:24])) + "。"
             pw = run_dir / "tts_paras" / f"{pid}.wav"
             new_w, _, _, _ = _transcribe_wav(model, pw, p_hint, offset_sec=p_start)
             para_words_override[pid] = new_w
@@ -336,31 +342,65 @@ def main() -> None:
     all_subtitles = []
     seg_timings = {}
     align_report = []
+    words_shifted = False
 
     for p_idx, para in enumerate(voice_meta["paragraphs"], start=1):
         pid = para["para_id"]
         p_start = float(para["start"])
         p_end = float(para["end"])
 
-        # Reuse untouched paragraphs directly in incremental mode when timeline bounds didn't shift
+        # Reuse untouched paragraphs directly in incremental mode — including exact time-shift translation when upstream dur changed!
         if (
             can_incremental
             and p_idx not in only_para_set
             and pid in prev_report_by_pid
             and all(sid in prev_subs_by_seg for sid in para["seg_ids"])
         ):
-            reused_items = [x for sid in para["seg_ids"] for x in prev_subs_by_seg[sid]]
-            if reused_items and abs(float(reused_items[0]["start"]) - p_start) <= 0.02 and abs(float(reused_items[-1]["end"]) - p_end) <= 0.02:
-                all_subtitles.extend(reused_items)
-                align_report.append(prev_report_by_pid[pid])
-                for sid in para["seg_ids"]:
-                    items = prev_subs_by_seg[sid]
-                    seg_timings[sid] = {
-                        "start": items[0]["start"],
-                        "end": items[-1]["end"],
-                        "duration": round(items[-1]["end"] - items[0]["start"], 3),
-                    }
-                continue
+            reused_items = [dict(x) for sid in para["seg_ids"] for x in prev_subs_by_seg[sid]]
+            if reused_items:
+                old_p_start = float(reused_items[0]["start"])
+                old_p_end = float(reused_items[-1]["end"])
+                old_p_dur = max(0.01, old_p_end - old_p_start)
+                new_p_dur = max(0.01, p_end - p_start)
+                if abs(old_p_start - p_start) <= 0.02 and abs(old_p_end - p_end) <= 0.02:
+                    all_subtitles.extend(reused_items)
+                    align_report.append(prev_report_by_pid[pid])
+                    for sid in para["seg_ids"]:
+                        items = [x for x in reused_items if x["seg_id"] == sid]
+                        seg_timings[sid] = {
+                            "start": items[0]["start"],
+                            "end": items[-1]["end"],
+                            "duration": round(items[-1]["end"] - items[0]["start"], 3),
+                        }
+                    continue
+                if abs(new_p_dur - old_p_dur) <= 0.05:
+                    delta = p_start - old_p_start
+                    shifted_items = []
+                    for it in reused_items:
+                        s_new = round(max(p_start, float(it["start"]) + delta), 3)
+                        e_new = round(min(p_end, max(s_new + 0.04, float(it["end"]) + delta)), 3)
+                        shifted_items.append({**it, "start": s_new, "end": e_new})
+                    shifted_items[0]["start"] = round(p_start, 3)
+                    shifted_items[-1]["end"] = round(p_end, 3)
+                    for i in range(1, len(shifted_items)):
+                        shifted_items[i]["start"] = shifted_items[i - 1]["end"]
+                    all_subtitles.extend(shifted_items)
+                    align_report.append({**prev_report_by_pid[pid], "shifted_sec": round(delta, 3)})
+                    for sid in para["seg_ids"]:
+                        items = [x for x in shifted_items if x["seg_id"] == sid]
+                        seg_timings[sid] = {
+                            "start": items[0]["start"],
+                            "end": items[-1]["end"],
+                            "duration": round(items[-1]["end"] - items[0]["start"], 3),
+                        }
+                    # Also shift cached words for this untouched paragraph so whisper_words.json stays synchronized!
+                    for w in whisper_words:
+                        mid = (float(w["start"]) + float(w["end"])) / 2.0
+                        if old_p_start - 0.05 <= mid <= old_p_end + 0.05:
+                            w["start"] = round(float(w["start"]) + delta, 3)
+                            w["end"] = round(float(w["end"]) + delta, 3)
+                            words_shifted = True
+                    continue
 
         chunk_metas = []
         for sid in para["seg_ids"]:
@@ -396,6 +436,23 @@ def main() -> None:
                 "end": items[-1]["end"],
                 "duration": round(items[-1]["end"] - items[0]["start"], 3),
             }
+
+    if words_shifted and can_incremental and prev_words_doc is not None:
+        whisper_words.sort(key=lambda w: (float(w["start"]), float(w["end"])))
+        tmp_wc = words_cache.with_suffix(".json.tmp")
+        tmp_wc.write_text(
+            json.dumps(
+                {
+                    "language": prev_words_doc.get("language", "zh"),
+                    "duration": float(voice_meta.get("total_duration") or prev_words_doc.get("duration") or 0.0),
+                    "segments": [{"start": 0.0, "end": float(voice_meta.get("total_duration") or 0.0), "text": "", "words": whisper_words}],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        tmp_wc.replace(words_cache)
 
     elapsed = time.perf_counter() - t0
     out = {

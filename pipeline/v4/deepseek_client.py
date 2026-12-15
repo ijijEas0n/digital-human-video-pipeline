@@ -14,7 +14,7 @@ from typing import Any
 import cv2
 
 from .common import clear_proxy_env
-from .runtime_paths import read_provider_key, require_provider_key
+from .runtime_paths import read_provider_key, require_provider_key, sanitize_secret_text
 
 API_URL = "https://api.deepseek.com/chat/completions"
 ATLAS_API_URL = "https://api.atlascloud.ai/v1/chat/completions"
@@ -96,7 +96,7 @@ def chat_completion(
                 "model": model,
             }
         except Exception as e:
-            last_err = e
+            last_err = sanitize_secret_text(str(e), [api_key])
             time.sleep(3 * attempt)
     raise RuntimeError(f"DeepSeek API call failed ({model}): {last_err}")
 
@@ -107,6 +107,22 @@ def chat_json(
     max_tokens: int = 12288,
     timeout: int = 120,
 ) -> tuple[Any, dict[str, Any]]:
+    # Smooth fallback to Atlas Cloud for pure-text JSON tasks when user only configured the 3 required keys
+    is_text_only = all(isinstance(m.get("content"), str) for m in messages)
+    if is_text_only and not read_provider_key("deepseek") and read_provider_key("atlascloud"):
+        from .studio_config import load_studio_settings
+        st = load_studio_settings()
+        wcfg = (st.get("models") or {}).get("script_writer") or {}
+        atlas_model = str(wcfg.get("model") or "google/gemini-3.7-flash") if str(wcfg.get("provider") or "").lower() == "atlascloud" else "google/gemini-3.7-flash"
+        return chat_json_provider(
+            messages,
+            provider="atlascloud",
+            model=atlas_model,
+            max_tokens=max_tokens,
+            timeout=timeout,
+            fallback_provider=None,
+            fallback_model=None,
+        )
     last_err = None
     for attempt in range(1, 3):
         res = chat_completion(

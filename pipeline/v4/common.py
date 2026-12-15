@@ -161,15 +161,28 @@ def load_profile(profile_path: str | pathlib.Path | None = None) -> dict[str, An
     path = resolve_repo_path(profile_path or DEFAULT_PROFILE_PATH)
     prof = json.loads(path.read_text(encoding="utf-8"))
 
-    # Merge optional customer profile override from DATA_DIR/config/account_profile.json
-    ov_path = get_profile_override_path()
+    # Merge optional customer profile override from DATA_DIR/config/account_profile.json (or local dev override)
+    ov_path = get_profile_override_path() or (REPO_ROOT / "configs" / ".account_profile_local.json")
+    has_explicit_lipsync = False
     if profile_path is None and ov_path and ov_path.is_file():
         try:
             ov = json.loads(ov_path.read_text(encoding="utf-8"))
             if isinstance(ov, dict):
+                if ov.get("lipsync_provider"):
+                    has_explicit_lipsync = True
                 prof = _deep_merge_dict(prof, ov)
         except Exception:
             pass
+
+    # Safety fallback for legacy V1.0 customer data directories mounted without running migrate_data.py:
+    # if no explicit lipsync_provider override exists, and customer only configured RunningHub (no WaveSpeed),
+    # keep RunningHub active instead of silently breaking production by defaulting to WaveSpeed.
+    if profile_path is None and not has_explicit_lipsync and is_standalone_mode():
+        from .runtime_paths import read_provider_key as _rpk
+
+        if _rpk("runninghub") and not _rpk("wavespeed"):
+            prof["lipsync_provider"] = "runninghub"
+            prof.setdefault("lipsync_provider_source", "migrated_v1_0_runninghub")
 
     assets_root = get_assets_root()
     paths = dict(prof.get("paths") or {})
@@ -211,7 +224,7 @@ def load_profile(profile_path: str | pathlib.Path | None = None) -> dict[str, An
 def load_voice_preset(profile: dict[str, Any]) -> dict[str, Any]:
     vp_path = resolve_repo_path(profile["voice_preset"])
     vp = json.loads(vp_path.read_text(encoding="utf-8"))
-    ov_path = get_voice_override_path()
+    ov_path = get_voice_override_path() or (REPO_ROOT / "configs" / ".voice_preset_local.json")
     if ov_path and ov_path.is_file():
         try:
             ov = json.loads(ov_path.read_text(encoding="utf-8"))
@@ -346,6 +359,7 @@ def _save_state_unlocked(run_dir: pathlib.Path, state: dict[str, Any]) -> None:
     costs = state.setdefault("cost_cny", {})
     costs["total"] = round(
         float(costs.get("minimax_est", 0.0))
+        + float(costs.get("wavespeed_actual", 0.0))
         + float(costs.get("runninghub_actual", 0.0))
         + float(costs.get("deepseek_est", 0.0)),
         4,
@@ -440,8 +454,13 @@ def normalize_tts_text(text: str, pron_map: dict[str, str]) -> str:
     return out.strip()
 
 
-def validate_script_dict(script: dict[str, Any], profile: dict[str, Any]) -> list[str]:
-    """Return a list of validation errors (empty list == valid). Supports both v4.2 14-seg & v5.0 multi-duration."""
+def validate_script_dict(
+    script: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    allow_deleted_segments: bool = False,
+) -> list[str]:
+    """Return a list of validation errors (empty list == valid). Supports both v4.2 14-seg, v5.0 multi-duration & post-delete rework."""
     from .script_structure import (
         VALID_CARD_TEMPLATES,
         VALID_VISUAL_TYPES,
@@ -454,57 +473,75 @@ def validate_script_dict(script: dict[str, Any], profile: dict[str, Any]) -> lis
     tier = st["duration_tier"]
     spec = st["tier_spec"]
 
+    has_deleted = bool(allow_deleted_segments or script.get("rework_deleted_segments"))
     min_segs, max_segs = spec["seg_count_range"]
     actual_ids = [s.get("id") for s in segs]
-    if st["is_legacy_v4"] or (tier == "short" and not script.get("paragraphs")):
+
+    if has_deleted:
+        # Post-delete rework script: allow fewer/non-contiguous segment IDs as long as unique, well-formed, and >= 3 segs
+        if len(segs) < 3:
+            errors.append(f"删句后正文至少需保留 3 句（当前仅剩 {len(segs)} 句）")
+        if len(set(actual_ids)) != len(actual_ids) or any(not isinstance(x, str) or not x.startswith("seg_") for x in actual_ids):
+            errors.append(f"段落编号存在重复或格式错误: {actual_ids[:6]}")
+        if isinstance(script.get("paragraphs"), list) and script.get("paragraphs"):
+            covered = [sid for p in st["paragraphs"] for sid in (p.get("seg_ids") or [])]
+            if covered != actual_ids:
+                errors.append(f"段落分组与当前句子编号未对齐（{len(covered)} vs {len(actual_ids)}）")
+    elif st["is_legacy_v4"] or (tier == "short" and not script.get("paragraphs")):
         expected_ids = [f"seg_{i:02d}" for i in range(1, 15)]
         if actual_ids != expected_ids:
-            errors.append(f"Expected 14 segments seg_01..seg_14, got {len(actual_ids)}: {actual_ids[:5]}...")
+            errors.append(f"短片文案应包含 14 句（seg_01..seg_14），当前为 {len(actual_ids)} 句")
     else:
         if not (min_segs <= len(segs) <= max_segs):
-            errors.append(
-                f"Duration tier '{tier}' expects [{min_segs}, {max_segs}] segments, got {len(segs)}"
-            )
+            errors.append(f"当前「{tier}」档位需要 {min_segs}–{max_segs} 句，实际为 {len(segs)} 句")
         expected_ids = [f"seg_{i:02d}" for i in range(1, len(segs) + 1)]
         if actual_ids != expected_ids:
-            errors.append(f"Segment IDs must be contiguous seg_01..seg_{len(segs):02d}, got {actual_ids[:5]}...")
+            errors.append(f"句子编号必须连续（seg_01..seg_{len(segs):02d}）")
 
         # Validate paragraph coverage when explicit paragraphs are provided
         if isinstance(script.get("paragraphs"), list) and script.get("paragraphs"):
-            covered: list[str] = []
+            covered = []
             for p in st["paragraphs"]:
                 covered.extend(p["seg_ids"])
             if covered != expected_ids:
                 errors.append(
-                    f"paragraphs.seg_ids must cover every segment in exact order without duplicates (covered {len(covered)} vs {len(expected_ids)})"
+                    f"段落分组必须按顺序完整覆盖全部句子（已覆盖 {len(covered)} / {len(expected_ids)}）"
                 )
 
     title = script.get("title_recommended") or {}
     if not title.get("line1") or not title.get("line2"):
-        errors.append("Missing title_recommended.line1 or line2")
+        errors.append("请补全顶部主标题（第 1 行和第 2 行不能为空）")
 
     full_text = "".join(str(s.get("text", "")) for s in segs)
     zh_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", full_text))
     safe_min, safe_max = spec["safe_chars_range"]
+    if has_deleted:
+        safe_min = max(60, safe_min - 180)
     if zh_chars < safe_min or zh_chars > safe_max:
-        errors.append(f"Total text length {zh_chars} chars outside safe range [{safe_min}, {safe_max}] for tier '{tier}'")
+        errors.append(f"全文有效字数为 {zh_chars} 字，超出安全范围 [{safe_min}, {safe_max}] 字")
 
     banned = profile.get("banned_words") or []
-    hits = [w for w in banned if w in full_text]
-    if hits:
-        errors.append(f"Contains banned absolute words: {hits}")
+    hit_details: list[str] = []
+    for w in banned:
+        if not w or w not in full_text:
+            continue
+        seg_locs = [f"第{idx}句" for idx, s in enumerate(segs, 1) if w in str(s.get("text", ""))]
+        loc_txt = f"（{'、'.join(seg_locs[:3])}）" if seg_locs else ""
+        hit_details.append(f"「{w}」{loc_txt}")
+    if hit_details:
+        errors.append(f"包含平台禁用绝对化词汇：{'、'.join(hit_details)}，请改写后再保存")
 
-    for s in segs:
+    for idx, s in enumerate(segs, 1):
         sid = s.get("id")
         if PAUSE_TAG_RE.search(str(s.get("text", ""))):
-            errors.append(f"{sid} contains raw pause tag <#...#> in display text")
+            errors.append(f"第{idx}句（{sid}）包含原始停顿标签 <#...#>，请删除后再保存")
         vt = s.get("visual_type")
         if vt is not None and vt not in VALID_VISUAL_TYPES:
-            errors.append(f"{sid} invalid visual_type '{vt}' (allowed: {VALID_VISUAL_TYPES})")
+            errors.append(f"第{idx}句（{sid}）的画面类型「{vt}」无效")
         if vt == "info_card":
             cs = s.get("card_spec")
             if not isinstance(cs, dict) or cs.get("template") not in VALID_CARD_TEMPLATES:
-                errors.append(f"{sid} visual_type='info_card' requires card_spec with template in {VALID_CARD_TEMPLATES}")
+                errors.append(f"第{idx}句（{sid}）为信息卡画面，但缺少合法的信息卡模板配置")
 
     return errors
 

@@ -79,12 +79,35 @@ PHOTO_MOTIONS = ["kenburns_in", "pan_left", "kenburns_out", "pan_right"]
 
 def load_broll_index(profile: dict[str, Any]) -> list[dict[str, Any]]:
     idx_path = pathlib.Path(profile["paths"]["broll_index"])
-    return json.loads(idx_path.read_text(encoding="utf-8"))
+    broll_dir = pathlib.Path(profile["paths"]["broll_dir"])
+    if not idx_path.is_file():
+        return []
+    try:
+        items = json.loads(idx_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        raw_f = str(it.get("file") or "").strip()
+        if raw_f:
+            fp = pathlib.Path(raw_f)
+            if not fp.is_absolute():
+                it = dict(it)
+                it["file"] = str((broll_dir / fp).resolve())
+        out.append(it)
+    return out
 
 
 def save_broll_index(profile: dict[str, Any], items: list[dict[str, Any]]) -> None:
     idx_path = pathlib.Path(profile["paths"]["broll_index"])
-    idx_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = idx_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(idx_path)
 
 
 def merge_vetted_fresh_into_index(profile: dict[str, Any]) -> int:

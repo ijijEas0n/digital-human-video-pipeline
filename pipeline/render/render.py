@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import glob
 import hashlib
 import json
 import math
@@ -29,6 +30,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+# Ensure Homebrew / local ffmpeg & ffprobe are resolvable even under minimal Finder PATH
+for _bin_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
+    if os.path.isdir(_bin_dir) and _bin_dir not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = _bin_dir + os.pathsep + os.environ.get("PATH", "")
 
 import cv2
 import numpy as np
@@ -117,13 +123,9 @@ CTA_AVATAR_APPEAR_SEC = 0.30
 CTA_FOLLOW_FLIP_AT_SEC = 0.80
 CTA_FOLLOW_FLIP_DUR = 0.28
 
-# Font paths
+# Font paths (dynamically discovered across macOS versions — zero hardcoded OS build hashes)
 RENDER_DIR = Path(__file__).resolve().parent
 BUNDLED_FONTS_DIR = RENDER_DIR / "fonts"
-PINGFANG_CANDIDATES = [
-    "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/86ba2c91f017a3749571a82f2c6d890ac7ffb2fb.asset/AssetData/PingFang.ttc",
-    "/System/Library/Fonts/PingFang.ttc",
-]
 HELVETICA_CANDIDATES = [
     "/System/Library/Fonts/HelveticaNeue.ttc",
     "/System/Library/Fonts/Helvetica.ttc",
@@ -131,9 +133,50 @@ HELVETICA_CANDIDATES = [
 SONGTI_CANDIDATES = [
     "/System/Library/Fonts/Supplemental/Songti.ttc",
     "/System/Library/Fonts/Songti.ttc",
+    "/Library/Fonts/Songti.ttc",
+]
+HIRAGINO_CANDIDATES = [
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/Library/Fonts/Hiragino Sans GB.ttc",
 ]
 FALLBACK_ZH_BOLD = "/System/Library/Fonts/STHeiti Medium.ttc"
 FALLBACK_ZH_LIGHT = "/System/Library/Fonts/STHeiti Light.ttc"
+
+
+def _discover_pingfang_candidates() -> List[str]:
+    cands: List[str] = []
+    for pat in (
+        "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/**/AssetData/PingFang.ttc",
+        "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang.ttc",
+    ):
+        for hit in sorted(glob.glob(pat, recursive=True)):
+            if os.path.isfile(hit) and hit not in cands:
+                cands.append(hit)
+    for static_p in (
+        "/System/Library/Fonts/PingFang.ttc",
+        "/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Supplemental/PingFang.ttc",
+    ):
+        if os.path.isfile(static_p) and static_p not in cands:
+            cands.append(static_p)
+    return cands
+
+
+def _scan_ttc_faces(font_path: Optional[str], max_faces: int = 32) -> Dict[Tuple[str, str], int]:
+    """Inspect a .ttc/.otf/.ttf collection and map (family_lower, style_lower) -> face index."""
+    mapping: Dict[Tuple[str, str], int] = {}
+    if not font_path or not os.path.isfile(font_path):
+        return mapping
+    for idx in range(max_faces):
+        try:
+            f = ImageFont.truetype(font_path, 24, index=idx)
+            fam, sty = f.getname()
+            key = (str(fam or "").strip().lower(), str(sty or "").strip().lower())
+            if key not in mapping:
+                mapping[key] = idx
+        except Exception:
+            break
+    return mapping
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +211,7 @@ def find_existing_file(candidates: List[str]) -> Optional[str]:
 
 
 class FontManager:
-    """Loads bundled Noto Sans CJK SC weights + PingFang SC Latin tagline font."""
+    """Loads bundled Noto Sans CJK SC or dynamically discovered macOS Simplified Chinese fonts (never silent tofu)."""
 
     def __init__(self) -> None:
         self.noto = {
@@ -178,34 +221,64 @@ class FontManager:
             "demilight": BUNDLED_FONTS_DIR / "NotoSansCJKsc-DemiLight.otf",
             "light": BUNDLED_FONTS_DIR / "NotoSansCJKsc-Light.otf",
         }
-        self.pingfang = find_existing_file(PINGFANG_CANDIDATES)
+        pf_cands = _discover_pingfang_candidates()
+        self.pingfang = pf_cands[0] if pf_cands else None
         self.helvetica = find_existing_file(HELVETICA_CANDIDATES)
         self.songti = find_existing_file(SONGTI_CANDIDATES)
+        self.hiragino = find_existing_file(HIRAGINO_CANDIDATES)
+        self._pf_faces = _scan_ttc_faces(self.pingfang)
+        self._songti_faces = _scan_ttc_faces(self.songti)
+        self._hiragino_faces = _scan_ttc_faces(self.hiragino)
+        self._heiti_bold_faces = _scan_ttc_faces(FALLBACK_ZH_BOLD)
+        self._heiti_light_faces = _scan_ttc_faces(FALLBACK_ZH_LIGHT)
+
+    @staticmethod
+    def _pick_face(faces: Dict[Tuple[str, str], int], preferences: List[Tuple[str, str]]) -> Optional[int]:
+        for fam_pref, sty_pref in preferences:
+            if (fam_pref, sty_pref) in faces:
+                return faces[(fam_pref, sty_pref)]
+        for fam_pref, sty_pref in preferences:
+            for (fam, sty), idx in faces.items():
+                if fam_pref in fam and (not sty_pref or sty_pref in sty):
+                    return idx
+        return None
+
+    def describe_resolved_fonts(self) -> Dict[str, str]:
+        info: Dict[str, str] = {}
+        for st in ("bold", "medium", "regular", "songti_bold"):
+            try:
+                f = self.get(st, 28)
+                fam, sty = f.getname()
+                info[st] = f"{fam} {sty}".strip()
+            except Exception as exc:
+                info[st] = f"ERROR: {exc}"
+        return info
 
     def get(self, style: str, size: int) -> ImageFont.FreeTypeFont:
         size = max(10, int(round(size)))
         if style == "songti_bold":
             if self.songti:
-                for idx in (1, 0, 6, 4):  # Songti SC Bold -> Black -> Regular -> STSong
-                    try:
-                        return ImageFont.truetype(self.songti, size, index=idx)
-                    except Exception:
-                        pass
+                idx = self._pick_face(
+                    self._songti_faces,
+                    [("songti sc", "bold"), ("songti sc", "black"), ("songti sc", "regular"), ("stsong", "regular")],
+                )
+                if idx is not None:
+                    return ImageFont.truetype(self.songti, size, index=idx)
             style = "bold"
         if style == "songti_regular":
             if self.songti:
-                for idx in (6, 4, 1, 0):  # Songti SC Regular -> STSong -> Bold
-                    try:
-                        return ImageFont.truetype(self.songti, size, index=idx)
-                    except Exception:
-                        pass
+                idx = self._pick_face(
+                    self._songti_faces,
+                    [("songti sc", "regular"), ("stsong", "regular"), ("songti sc", "light"), ("songti sc", "bold")],
+                )
+                if idx is not None:
+                    return ImageFont.truetype(self.songti, size, index=idx)
             style = "regular"
         if style == "latin":
             if self.pingfang:
-                try:
-                    return ImageFont.truetype(self.pingfang, size, index=7)
-                except Exception:
-                    pass
+                idx = self._pick_face(self._pf_faces, [("pingfang sc", "medium"), ("pingfang sc", "regular")])
+                if idx is not None:
+                    return ImageFont.truetype(self.pingfang, size, index=idx)
             if self.helvetica:
                 try:
                     return ImageFont.truetype(self.helvetica, size, index=0)
@@ -218,15 +291,40 @@ class FontManager:
             return ImageFont.truetype(str(noto_path), size)
 
         if self.pingfang:
-            idx_map = {"regular": 3, "medium": 7, "bold": 11, "semibold": 11, "light": 15}
-            try:
-                return ImageFont.truetype(self.pingfang, size, index=idx_map.get(style, 3))
-            except Exception:
-                pass
-        fallback = FALLBACK_ZH_LIGHT if style in ("light", "demilight") else FALLBACK_ZH_BOLD
-        if os.path.isfile(fallback):
-            return ImageFont.truetype(fallback, size)
-        return ImageFont.load_default()
+            pf_pref_map = {
+                "bold": [("pingfang sc", "semibold"), ("pingfang sc", "medium"), ("pingfang sc", "regular")],
+                "semibold": [("pingfang sc", "semibold"), ("pingfang sc", "medium"), ("pingfang sc", "regular")],
+                "medium": [("pingfang sc", "medium"), ("pingfang sc", "regular")],
+                "regular": [("pingfang sc", "regular"), ("pingfang sc", "medium")],
+                "demilight": [("pingfang sc", "light"), ("pingfang sc", "regular")],
+                "light": [("pingfang sc", "light"), ("pingfang sc", "ultralight"), ("pingfang sc", "regular")],
+            }
+            idx = self._pick_face(self._pf_faces, pf_pref_map.get(style, [("pingfang sc", "regular")]))
+            if idx is not None:
+                return ImageFont.truetype(self.pingfang, size, index=idx)
+
+        if self.hiragino:
+            hir_pref = (
+                [("hiragino sans gb", "w6"), ("hiragino sans gb", "w3")]
+                if style in ("bold", "semibold", "medium")
+                else [("hiragino sans gb", "w3"), ("hiragino sans gb", "w6")]
+            )
+            idx = self._pick_face(self._hiragino_faces, hir_pref)
+            if idx is not None:
+                return ImageFont.truetype(self.hiragino, size, index=idx)
+
+        # Fallback to Heiti SC (NEVER Heiti TC Traditional!)
+        if style in ("light", "demilight") and os.path.isfile(FALLBACK_ZH_LIGHT):
+            idx = self._pick_face(self._heiti_light_faces, [("heiti sc", "light"), ("heiti sc", "")])
+            return ImageFont.truetype(FALLBACK_ZH_LIGHT, size, index=idx if idx is not None else 0)
+        if os.path.isfile(FALLBACK_ZH_BOLD):
+            idx = self._pick_face(self._heiti_bold_faces, [("heiti sc", "medium"), ("heiti sc", "")])
+            return ImageFont.truetype(FALLBACK_ZH_BOLD, size, index=idx if idx is not None else 0)
+
+        raise RuntimeError(
+            "未找到可用的简体中文字体（PingFang SC / Songti SC / Hiragino Sans GB / Heiti SC 均不可用），"
+            "已中止渲染以防止字幕与信息卡出现乱码方框。"
+        )
 
 
 def probe_media_duration(path: str) -> float:
@@ -1242,12 +1340,12 @@ def _build_audio_ffmpeg_args(
             f"[{voice_input_index}:a]{voice_pan}{voice_vol}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=2[v_main][v_sc];"
             f"[{bgm_input_index}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={bgm_gain_db:.1f}dB[bgm_att];"
             f"[bgm_att][v_sc]sidechaincompress=threshold=0.02:ratio=6:attack=50:release=400:makeup=1[bgm_ducked];"
-            f"[v_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:attack=2:release=40:level=disabled[aout]"
+            f"[v_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.89:attack=0.1:release=50:level=disabled[aout]"
         )
         map_args = ["-filter_complex", filter_complex, "-map", f"{video_input_index}:v:0", "-map", "[aout]"]
     else:
         map_args = [
-            "-af", f"{voice_pan}{voice_vol}aresample=44100,aformat=channel_layouts=stereo,alimiter=limit=0.95:attack=2:release=40:level=disabled",
+            "-af", f"{voice_pan}{voice_vol}aresample=44100,aformat=channel_layouts=stereo,alimiter=limit=0.89:attack=0.1:release=50:level=disabled",
             "-map", f"{video_input_index}:v:0",
             "-map", f"{voice_input_index}:a:0",
         ]
@@ -1746,7 +1844,7 @@ def render_video(
     audio_cfg = tl.get("audio") or {}
     voice_path = resolve_path(audio_cfg.get("voice"), base_dir)
     bgm_path = resolve_path(audio_cfg.get("bgm"), base_dir)
-    bgm_gain_db = float(audio_cfg.get("bgm_gain_db", -22.0))
+    bgm_gain_db = float(audio_cfg.get("bgm_gain_db", -32.0))
     voice_gain_db = float(audio_cfg.get("voice_gain_db", 0.0))
     bgm_muted = bool(audio_cfg.get("bgm_muted", False))
 
@@ -1823,7 +1921,15 @@ def render_video(
                     })
 
             rendered_chunks = len(to_render)
-            eff_workers = workers if workers is not None else min(4, max(1, (os.cpu_count() or 2) // 2))
+            # Adapt default worker count to system RAM so 8GB Macs avoid swap pressure
+            default_max_workers = 4
+            try:
+                mem_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip())
+                if mem_bytes <= 10 * (1024 ** 3):
+                    default_max_workers = 2
+            except Exception:
+                pass
+            eff_workers = workers if workers is not None else min(default_max_workers, max(1, (os.cpu_count() or 2) // 2))
             eff_workers = max(1, min(eff_workers, max(1, rendered_chunks)))
 
             if rendered_chunks == 1 or eff_workers == 1:
@@ -1853,7 +1959,7 @@ def render_video(
                 *map_args,
                 "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "192k",
-                "-shortest", "-movflags", "+faststart",
+                "-movflags", "+faststart",
                 out_path_abs,
             ]
             subprocess.run(mux_cmd, check=True, stdin=subprocess.DEVNULL)
