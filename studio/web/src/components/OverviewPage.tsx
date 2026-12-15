@@ -152,10 +152,12 @@ export function OverviewPage({
   const [analyzeError, setAnalyzeError] = useState<string | null>(null)
   const [liveTopics, setLiveTopics] = useState<MotherTopic[]>([])
   const [analyzeElapsed, setAnalyzeElapsed] = useState(0)
-  const [topicSelections, setTopicSelections] = useState<Record<string, { checked: boolean; count: number }>>({})
+  const [topicSelections, setTopicSelections] = useState<
+    Record<string, { checked: boolean; count: number; tier: DurationTier }>
+  >({})
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null)
   const [submittingBatch, setSubmittingBatch] = useState(false)
-  const [selectedTier, setSelectedTier] = useState<DurationTier>('short')
+  const [selectedTier, setSelectedTier] = useState<DurationTier>('medium')
   const [mergeTopicsMode, setMergeTopicsMode] = useState(false)
   const [capacityCheck, setCapacityCheck] = useState<MaterialCapacityCheck | null>(null)
   const [perTopicCapacity, setPerTopicCapacity] = useState<Record<string, MaterialCapacityCheck>>({})
@@ -178,7 +180,7 @@ export function OverviewPage({
   const initSelectionsFromPool = (pool: LivestreamPool, preserveExisting = false) => {
     const hasUngenerated = pool.topics.some((t) => (t.generated_count ?? 0) === 0)
     setTopicSelections((prev) => {
-      const next: Record<string, { checked: boolean; count: number }> = {}
+      const next: Record<string, { checked: boolean; count: number; tier: DurationTier }> = {}
       for (const t of pool.topics) {
         if (preserveExisting && prev[t.topic_id]) {
           next[t.topic_id] = prev[t.topic_id]
@@ -186,6 +188,7 @@ export function OverviewPage({
           next[t.topic_id] = {
             checked: hasUngenerated ? (t.generated_count ?? 0) === 0 : false,
             count: 1,
+            tier: 'short',
           }
         }
       }
@@ -201,7 +204,7 @@ export function OverviewPage({
       const next = { ...prev }
       for (const t of topics) {
         if (!next[t.topic_id]) {
-          next[t.topic_id] = { checked: true, count: 1 }
+          next[t.topic_id] = { checked: true, count: 1, tier: 'short' }
           changed = true
         }
       }
@@ -561,13 +564,26 @@ export function OverviewPage({
     }
   }, [selectedTopicsList.length, mergeTopicsMode])
 
+  const selectedTierCounts = useMemo(() => {
+    const counts: Record<DurationTier, number> = { short: 0, medium: 0, long: 0 }
+    for (const t of selectedTopicsList) {
+      const tr = topicSelections[t.topic_id]?.tier || 'short'
+      counts[tr] += 1
+    }
+    return counts
+  }, [selectedTopicsList, topicSelections])
+
+  // Track which checked topics currently have non-short duration so capacity check only runs when needed
+  const nonShortSelectedKey = useMemo(
+    () =>
+      selectedTopicsList
+        .map((t) => `${t.topic_id}:${topicSelections[t.topic_id]?.tier || 'short'}`)
+        .join('|'),
+    [selectedTopicsList, topicSelections]
+  )
+
   useEffect(() => {
     if (!createOpen || modalStep !== 'pick_topics' || !selectedTranscript || selectedTopicsList.length === 0) {
-      setCapacityCheck(null)
-      setPerTopicCapacity({})
-      return
-    }
-    if (selectedTier === 'short' && !mergeTopicsMode) {
       setCapacityCheck(null)
       setPerTopicCapacity({})
       return
@@ -585,13 +601,19 @@ export function OverviewPage({
         })
     } else {
       setCapacityCheck(null)
+      const targets = selectedTopicsList.filter((t) => (topicSelections[t.topic_id]?.tier || 'short') !== 'short')
+      if (targets.length === 0) {
+        setPerTopicCapacity({})
+        return
+      }
       Promise.all(
-        selectedTopicsList.map((t) =>
-          api
-            .checkLivestreamCapacity(selectedTranscript, [t], selectedTier)
+        targets.map((t) => {
+          const tTier = topicSelections[t.topic_id]?.tier || 'short'
+          return api
+            .checkLivestreamCapacity(selectedTranscript, [t], tTier)
             .then((res) => [t.topic_id, res] as const)
             .catch(() => null)
-        )
+        })
       ).then((entries) => {
         if (cancelled) return
         const map: Record<string, MaterialCapacityCheck> = {}
@@ -604,7 +626,7 @@ export function OverviewPage({
     return () => {
       cancelled = true
     }
-  }, [createOpen, modalStep, selectedTranscript, selectedTopicsList, selectedTier, mergeTopicsMode])
+  }, [createOpen, modalStep, selectedTranscript, nonShortSelectedKey, selectedTier, mergeTopicsMode])
 
   const topicDisplayNumMap = useMemo(() => {
     const m: Record<string, string> = {}
@@ -613,46 +635,6 @@ export function OverviewPage({
     })
     return m
   }, [displayedTopics])
-
-  const separateCapacitySummary = useMemo(() => {
-    if (mergeTopicsMode || selectedTier === 'short' || selectedTopicsList.length === 0) return null
-    const entries = selectedTopicsList
-      .map((t) => ({ topic: t, num: topicDisplayNumMap[t.topic_id] || t.topic_id, cap: perTopicCapacity[t.topic_id] }))
-      .filter((x): x is { topic: MotherTopic; num: string; cap: MaterialCapacityCheck } => Boolean(x.cap))
-    if (entries.length === 0) return null
-    if (entries.length === 1) {
-      const only = entries[0]
-      const tTitle = only.topic.topic_name || only.topic.title_line1 || only.topic.topic_id
-      return {
-        single: true as const,
-        status: only.cap.status,
-        label: `母料 ${only.num}《${tTitle.slice(0, 18)}${tTitle.length > 18 ? '…' : ''}》：`,
-        message: only.cap.message,
-        recommendedTier: only.cap.recommended_tier,
-        recommendedLabel: only.cap.recommended_label,
-      }
-    }
-    const ok = entries.filter((x) => x.cap.status === 'sufficient')
-    const tight = entries.filter((x) => x.cap.status === 'tight')
-    const ins = entries.filter((x) => x.cap.status === 'insufficient')
-    const worst: 'sufficient' | 'tight' | 'insufficient' =
-      ins.length > 0 ? 'insufficient' : tight.length > 0 ? 'tight' : 'sufficient'
-    const parts: string[] = []
-    if (ok.length > 0) parts.push(`${ok.length} 篇充足`)
-    if (tight.length > 0) parts.push(`${tight.length} 篇略紧（${tight.map((x) => x.num).join('、')}）`)
-    if (ins.length > 0) parts.push(`${ins.length} 篇偏薄（${ins.map((x) => x.num).join('、')}）`)
-    const sampleBad = ins[0] || tight[0]
-    return {
-      single: false as const,
-      status: worst,
-      label: `已选 ${entries.length} 个母料（分别生成 ${entries.length} 篇）：`,
-      message:
-        parts.join(' · ') +
-        (worst !== 'sufficient' ? ' — 各卡片已标具体字数，也可勾选上方「合并」把薄母料拼厚' : '，均可直接生成'),
-      recommendedTier: sampleBad?.cap.recommended_tier || selectedTier,
-      recommendedLabel: sampleBad?.cap.recommended_label || '短片 (~75秒)',
-    }
-  }, [mergeTopicsMode, selectedTier, selectedTopicsList, perTopicCapacity, topicDisplayNumMap])
 
   const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
@@ -689,18 +671,27 @@ export function OverviewPage({
 
   const toggleTopicChecked = (topicId: string) => {
     setTopicSelections((prev) => {
-      const cur = prev[topicId] || { checked: false, count: 1 }
+      const cur = prev[topicId] || { checked: false, count: 1, tier: 'short' as DurationTier }
       return { ...prev, [topicId]: { ...cur, checked: !cur.checked, count: 1 } }
+    })
+  }
+
+  const setTopicTier = (topicId: string, tier: DurationTier) => {
+    setTopicSelections((prev) => {
+      const cur = prev[topicId] || { checked: true, count: 1, tier: 'short' as DurationTier }
+      return { ...prev, [topicId]: { ...cur, checked: true, tier } }
     })
   }
 
   const selectAllTopics = (checked: boolean) => {
     const topics = currentPool?.topics || []
-    const next: Record<string, { checked: boolean; count: number }> = {}
-    for (const t of topics) {
-      next[t.topic_id] = { checked, count: 1 }
-    }
-    setTopicSelections(next)
+    setTopicSelections((prev) => {
+      const next: Record<string, { checked: boolean; count: number; tier: DurationTier }> = {}
+      for (const t of topics) {
+        next[t.topic_id] = { checked, count: 1, tier: prev[t.topic_id]?.tier || 'short' }
+      }
+      return next
+    })
   }
 
   const handleCreateBatchFromPool = async () => {
@@ -710,6 +701,7 @@ export function OverviewPage({
       .map((t: MotherTopic) => ({
         topic: t,
         count: 1,
+        duration_tier: topicSelections[t.topic_id]?.tier || 'short',
       }))
     if (items.length === 0) {
       flash('请至少勾选 1 个原始母料')
@@ -719,16 +711,21 @@ export function OverviewPage({
     setSubmittingBatch(true)
     try {
       await api.createLivestreamBatch(selectedTranscript, effectiveMerge ? 1 : items.length, items, {
-        durationTier: selectedTier,
+        durationTier: effectiveMerge ? selectedTier : 'short',
         mergeMode: effectiveMerge,
       })
       setCreateOpen(false)
       setTab('all')
-      const tierTxt = selectedTier === 'long' ? '长口播(4–6分)' : selectedTier === 'medium' ? '中视频(2–3分)' : '短片(~75秒)'
+      const mergeTierTxt =
+        selectedTier === 'long' ? '长口播(4–6分)' : selectedTier === 'medium' ? '中视频(2–3分)' : '短片(~75秒)'
+      const mixParts: string[] = []
+      if (selectedTierCounts.short > 0) mixParts.push(`${selectedTierCounts.short} 篇短片`)
+      if (selectedTierCounts.medium > 0) mixParts.push(`${selectedTierCounts.medium} 篇中视频`)
+      if (selectedTierCounts.long > 0) mixParts.push(`${selectedTierCounts.long} 篇长口播`)
       flash(
         effectiveMerge
-          ? `已开始将 ${items.length} 个母料合写为 1 篇「${tierTxt}」专题稿`
-          : `已开始生成 ${items.length} 篇「${tierTxt}」文案，进面板看稿后可随时挑角度二创`
+          ? `已开始将 ${items.length} 个母料合写为 1 篇「${mergeTierTxt}」专题稿`
+          : `已开始生成 ${mixParts.join(' + ')}，进面板看稿后可随时挑角度二创`
       )
       onRefresh()
     } catch (e) {
@@ -2163,25 +2160,6 @@ export function OverviewPage({
                                     已产出 {genCount} 条
                                   </span>
                                 )}
-                                {!mergeTopicsMode && selectedTier !== 'short' && sel.checked && perTopicCapacity[t.topic_id] && (
-                                  <span
-                                    title={perTopicCapacity[t.topic_id].message}
-                                    className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
-                                      perTopicCapacity[t.topic_id].status === 'sufficient'
-                                        ? 'bg-emerald-50 text-emerald-700'
-                                        : perTopicCapacity[t.topic_id].status === 'tight'
-                                          ? 'bg-amber-100/80 text-amber-800'
-                                          : 'bg-red-50 text-red-700'
-                                    }`}
-                                  >
-                                    {perTopicCapacity[t.topic_id].status === 'sufficient'
-                                      ? '原话充足'
-                                      : perTopicCapacity[t.topic_id].status === 'tight'
-                                        ? '原话略紧'
-                                        : '原话偏薄'}{' '}
-                                    {perTopicCapacity[t.topic_id].evidence_chars}字
-                                  </span>
-                                )}
                               </div>
 
                               {(t.evidence_summary || t.hook) && (
@@ -2202,6 +2180,109 @@ export function OverviewPage({
                               )}
                             </div>
                           </div>
+
+                          {/* Per-Topic Independent Duration Switcher + Animated Capacity Tip */}
+                          <AnimatePresence initial={false}>
+                            {!mergeTopicsMode && sel.checked && modalStep === 'pick_topics' && (
+                              <motion.div
+                                initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                                animate={{ opacity: 1, height: 'auto', marginTop: 10 }}
+                                exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                                className="overflow-hidden pl-8"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-[11px] font-medium text-[#71717a]">本条时长</span>
+                                  <div className="relative inline-flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-[#f4f4f6] p-0.5 text-[11px]">
+                                    {(
+                                      [
+                                        { id: 'short', label: '短 ~75s' },
+                                        { id: 'medium', label: '中 2–3分' },
+                                        { id: 'long', label: '长 4–6分' },
+                                      ] as const
+                                    ).map((opt) => {
+                                      const active = (sel.tier || 'short') === opt.id
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() => setTopicTier(t.topic_id, opt.id)}
+                                          className={`relative z-10 cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                                            active ? 'text-white' : 'text-[#52525b] hover:text-[#141416]'
+                                          }`}
+                                        >
+                                          {active && (
+                                            <motion.span
+                                              layoutId={`topic-tier-pill-${t.topic_id}`}
+                                              transition={{ type: 'spring', stiffness: 520, damping: 36 }}
+                                              className="absolute inset-0 -z-10 rounded-full bg-[#161618] shadow-xs"
+                                            />
+                                          )}
+                                          {opt.label}
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                </div>
+
+                                <AnimatePresence mode="wait">
+                                  {(sel.tier || 'short') !== 'short' && perTopicCapacity[t.topic_id] && (
+                                    <motion.div
+                                      key={`${t.topic_id}-${sel.tier}-${perTopicCapacity[t.topic_id].status}`}
+                                      initial={{ opacity: 0, y: -4, scale: 0.985 }}
+                                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                                      exit={{ opacity: 0, y: -4, scale: 0.985 }}
+                                      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                                      className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-[11.5px] ${
+                                        perTopicCapacity[t.topic_id].status === 'sufficient'
+                                          ? 'border border-emerald-200/70 bg-emerald-50/90 text-emerald-800'
+                                          : perTopicCapacity[t.topic_id].status === 'tight'
+                                            ? 'border border-amber-200/80 bg-amber-50/90 text-amber-900'
+                                            : 'border border-red-200/80 bg-red-50/90 text-red-700'
+                                      }`}
+                                    >
+                                      <span className="flex min-w-0 items-center gap-1.5">
+                                        <span className="relative flex size-2 shrink-0">
+                                          {perTopicCapacity[t.topic_id].status !== 'sufficient' && (
+                                            <span
+                                              className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
+                                                perTopicCapacity[t.topic_id].status === 'tight'
+                                                  ? 'bg-amber-500'
+                                                  : 'bg-red-500'
+                                              }`}
+                                            />
+                                          )}
+                                          <span
+                                            className={`relative inline-flex size-2 rounded-full ${
+                                              perTopicCapacity[t.topic_id].status === 'sufficient'
+                                                ? 'bg-emerald-500'
+                                                : perTopicCapacity[t.topic_id].status === 'tight'
+                                                  ? 'bg-amber-500'
+                                                  : 'bg-red-500'
+                                            }`}
+                                          />
+                                        </span>
+                                        <span className="leading-snug">{perTopicCapacity[t.topic_id].message}</span>
+                                      </span>
+                                      {perTopicCapacity[t.topic_id].status !== 'sufficient' &&
+                                        perTopicCapacity[t.topic_id].recommended_tier !== (sel.tier || 'short') && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setTopicTier(t.topic_id, perTopicCapacity[t.topic_id].recommended_tier)
+                                            }
+                                            className="shrink-0 cursor-pointer rounded-full bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#161618] shadow-xs transition hover:scale-[1.02] hover:bg-white"
+                                          >
+                                            改选{perTopicCapacity[t.topic_id].recommended_label}
+                                          </button>
+                                        )}
+                                    </motion.div>
+                                  )}
+                                </AnimatePresence>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
 
                           {/* Expandable verbatim transcript evidence */}
                           {t.evidence_preview && (
@@ -2250,108 +2331,137 @@ export function OverviewPage({
                     )}
                   </div>
 
-                  {/* Duration Tier & Multi-Mother Merge Controls */}
-                  <div className="mt-4 space-y-2.5 rounded-2xl border border-black/[0.07] bg-[#f8f8fa] px-4 py-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[12px] font-medium text-[#52525b]">目标时长档位</span>
-                        <div className="flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-white p-0.5 text-[11.5px]">
-                          {(
-                            [
-                              { id: 'short', label: '短片 ~75s' },
-                              { id: 'medium', label: '中视频 2–3分' },
-                              { id: 'long', label: '长口播 4–6分' },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={() => setSelectedTier(opt.id)}
-                              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition ${
-                                selectedTier === opt.id
-                                  ? 'bg-[#161618] text-white'
-                                  : 'text-[#52525b] hover:text-[#141416]'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
+                  {/* Multi-Mother Merge Bar (separate topics pick their own duration right on each card) */}
+                  <AnimatePresence initial={false}>
+                    {selectedSummary.motherCount >= 2 && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                        animate={{ opacity: 1, height: 'auto', marginTop: 12 }}
+                        exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                        transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                        className="overflow-hidden"
+                      >
+                        <div className="space-y-2.5 rounded-2xl border border-black/[0.07] bg-[#f8f8fa] px-4 py-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium text-[#141416]">
+                              <input
+                                type="checkbox"
+                                checked={mergeTopicsMode}
+                                onChange={(e) => setMergeTopicsMode(e.target.checked)}
+                                className="size-3.5 accent-[#161618]"
+                              />
+                              <span>合并已选 {selectedSummary.motherCount} 个母料写 1 篇深度专题</span>
+                            </label>
+
+                            <AnimatePresence>
+                              {mergeTopicsMode && (
+                                <motion.div
+                                  initial={{ opacity: 0, x: 8 }}
+                                  animate={{ opacity: 1, x: 0 }}
+                                  exit={{ opacity: 0, x: 8 }}
+                                  transition={{ duration: 0.16 }}
+                                  className="flex items-center gap-2"
+                                >
+                                  <span className="text-[11.5px] text-[#52525b]">合写时长</span>
+                                  <div className="relative inline-flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-white p-0.5 text-[11.5px]">
+                                    {(
+                                      [
+                                        { id: 'short', label: '短片 ~75s' },
+                                        { id: 'medium', label: '中视频 2–3分' },
+                                        { id: 'long', label: '长口播 4–6分' },
+                                      ] as const
+                                    ).map((opt) => {
+                                      const active = selectedTier === opt.id
+                                      return (
+                                        <button
+                                          key={opt.id}
+                                          type="button"
+                                          onClick={() => setSelectedTier(opt.id)}
+                                          className={`relative z-10 cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                                            active ? 'text-white' : 'text-[#52525b] hover:text-[#141416]'
+                                          }`}
+                                        >
+                                          {active && (
+                                            <motion.span
+                                              layoutId="merged-tier-pill"
+                                              transition={{ type: 'spring', stiffness: 520, damping: 36 }}
+                                              className="absolute inset-0 -z-10 rounded-full bg-[#161618]"
+                                            />
+                                          )}
+                                          {opt.label}
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </div>
+
+                          <AnimatePresence mode="wait">
+                            {mergeTopicsMode && capacityCheck && (
+                              <motion.div
+                                key={`merged-${selectedTier}-${capacityCheck.status}-${capacityCheck.evidence_chars}`}
+                                initial={{ opacity: 0, y: -4, scale: 0.985 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, y: -4, scale: 0.985 }}
+                                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                                className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
+                                  capacityCheck.status === 'sufficient'
+                                    ? 'border border-emerald-200/70 bg-emerald-50 text-emerald-800'
+                                    : capacityCheck.status === 'tight'
+                                      ? 'border border-amber-200/80 bg-amber-50 text-amber-900'
+                                      : 'border border-red-200/80 bg-red-50 text-red-700'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="relative flex size-2 shrink-0">
+                                    {capacityCheck.status !== 'sufficient' && (
+                                      <span
+                                        className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
+                                          capacityCheck.status === 'tight' ? 'bg-amber-500' : 'bg-red-500'
+                                        }`}
+                                      />
+                                    )}
+                                    <span
+                                      className={`relative inline-flex size-2 rounded-full ${
+                                        capacityCheck.status === 'sufficient'
+                                          ? 'bg-emerald-500'
+                                          : capacityCheck.status === 'tight'
+                                            ? 'bg-amber-500'
+                                            : 'bg-red-500'
+                                      }`}
+                                    />
+                                  </span>
+                                  <span>
+                                    <strong className="font-semibold">
+                                      合并母料（
+                                      {selectedTopicsList
+                                        .slice(0, 5)
+                                        .map((t) => topicDisplayNumMap[t.topic_id] || t.topic_id)
+                                        .join('、')}
+                                      {selectedTopicsList.length > 5 ? '…' : ''}）：
+                                    </strong>
+                                    {capacityCheck.message}
+                                  </span>
+                                </span>
+                                {capacityCheck.status !== 'sufficient' &&
+                                  capacityCheck.recommended_tier !== selectedTier && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedTier(capacityCheck.recommended_tier)}
+                                      className="shrink-0 cursor-pointer rounded-full bg-white px-2.5 py-0.5 font-medium text-[#161618] shadow-xs hover:scale-[1.02]"
+                                    >
+                                      改选{capacityCheck.recommended_label}
+                                    </button>
+                                  )}
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
                         </div>
-                      </div>
-
-                      {selectedSummary.motherCount >= 2 && (
-                        <label className="flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-[#141416]">
-                          <input
-                            type="checkbox"
-                            checked={mergeTopicsMode}
-                            onChange={(e) => setMergeTopicsMode(e.target.checked)}
-                            className="size-3.5 accent-[#161618]"
-                          />
-                          <span>合并已选 {selectedSummary.motherCount} 个母料写 1 篇深度专题</span>
-                        </label>
-                      )}
-                    </div>
-
-                    {mergeTopicsMode && capacityCheck && (
-                      <div
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
-                          capacityCheck.status === 'sufficient'
-                            ? 'bg-emerald-50 text-emerald-800'
-                            : capacityCheck.status === 'tight'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-red-50 text-red-700'
-                        }`}
-                      >
-                        <span>
-                          <strong className="font-semibold">
-                            合并已选 {selectedTopicsList.length} 个母料（
-                            {selectedTopicsList
-                              .slice(0, 5)
-                              .map((t) => topicDisplayNumMap[t.topic_id] || t.topic_id)
-                              .join('、')}
-                            {selectedTopicsList.length > 5 ? '…' : ''}）：
-                          </strong>
-                          {capacityCheck.message}
-                        </span>
-                        {capacityCheck.status !== 'sufficient' && capacityCheck.recommended_tier !== selectedTier && (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedTier(capacityCheck.recommended_tier)}
-                            className="shrink-0 cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 font-medium text-[#161618] shadow-xs hover:bg-white"
-                          >
-                            改选{capacityCheck.recommended_label}
-                          </button>
-                        )}
-                      </div>
+                      </motion.div>
                     )}
-
-                    {!mergeTopicsMode && separateCapacitySummary && (
-                      <div
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
-                          separateCapacitySummary.status === 'sufficient'
-                            ? 'bg-emerald-50 text-emerald-800'
-                            : separateCapacitySummary.status === 'tight'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-red-50 text-red-700'
-                        }`}
-                      >
-                        <span>
-                          <strong className="font-semibold">{separateCapacitySummary.label}</strong>
-                          {separateCapacitySummary.message}
-                        </span>
-                        {separateCapacitySummary.status !== 'sufficient' &&
-                          separateCapacitySummary.recommendedTier !== selectedTier && (
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTier(separateCapacitySummary.recommendedTier)}
-                              className="shrink-0 cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 font-medium text-[#161618] shadow-xs hover:bg-white"
-                            >
-                              改选{separateCapacitySummary.recommendedLabel}
-                            </button>
-                          )}
-                      </div>
-                    )}
-                  </div>
+                  </AnimatePresence>
 
                   {/* Sticky Modal Footer */}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
@@ -2359,11 +2469,26 @@ export function OverviewPage({
                       {mergeTopicsMode && selectedSummary.motherCount >= 2 ? (
                         <>
                           合并 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 → 生成{' '}
-                          <span className="font-semibold text-[#141416]">1 篇深度长专题</span>
+                          <span className="font-semibold text-[#141416]">
+                            1 篇{selectedTier === 'long' ? '长口播' : selectedTier === 'medium' ? '中视频' : '短片'}专题
+                          </span>
                         </>
                       ) : (
                         <>
-                          已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 生成第一版文案
+                          已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料
+                          {selectedSummary.motherCount > 0 && (
+                            <span className="ml-1.5 text-[11.5px] text-[#71717a]">
+                              （
+                              {[
+                                selectedTierCounts.short > 0 ? `${selectedTierCounts.short} 短片` : '',
+                                selectedTierCounts.medium > 0 ? `${selectedTierCounts.medium} 中视频` : '',
+                                selectedTierCounts.long > 0 ? `${selectedTierCounts.long} 长口播` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                              ）
+                            </span>
+                          )}
                         </>
                       )}
                     </div>

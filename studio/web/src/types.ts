@@ -538,6 +538,7 @@ export interface LivestreamPool {
 export interface SelectedMotherItem {
   topic: MotherTopic
   count: number
+  duration_tier?: DurationTier
 }
 
 export interface AIRewriteSelectionResult {

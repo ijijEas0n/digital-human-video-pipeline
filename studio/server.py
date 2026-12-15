@@ -1423,7 +1423,7 @@ def create_livestream_batch(req: CreateLivestreamBatchReq) -> dict[str, Any]:
 
     if req.selected_items is not None:
         sig = [
-            f"{(it.get('topic') or it).get('topic_id', '')}x{int(it.get('count') or 1)}"
+            f"{(it.get('topic') or it).get('topic_id', '')}x{int(it.get('count') or 1)}:{normalize_duration_tier(it.get('duration_tier') or tier)}"
             for it in req.selected_items
             if isinstance(it, dict)
         ]
