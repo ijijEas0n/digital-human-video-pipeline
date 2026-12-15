@@ -17,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Settings,
   Sparkles,
   Trash2,
   Upload,
@@ -30,14 +31,32 @@ import type {
   BatchJob,
   DurationTier,
   LivestreamPool,
+  LocalEnvSummary,
   MaterialCapacityCheck,
   MediaTranscribeJob,
   MotherTopic,
+  OnboardingSummary,
   ReviewStatus,
   RunSummary,
   TranscriptOption,
   TranscriptPreview,
 } from '../types'
+
+const ALLOWED_IMPORT_EXTS = new Set([
+  '.txt',
+  '.srt',
+  '.md',
+  '.vtt',
+  '.mp4',
+  '.mov',
+  '.mkv',
+  '.m4a',
+  '.mp3',
+  '.wav',
+  '.aac',
+  '.flac',
+  '.webm',
+])
 
 type FilterTab = 'all' | 'script_pending' | 'producing' | 'video_pending' | 'approved' | 'failed' | 'archived'
 
@@ -46,6 +65,9 @@ interface Props {
   archivedRuns: RunSummary[]
   batchJobs: BatchJob[]
   loading: boolean
+  onboarding?: OnboardingSummary
+  localEnv?: LocalEnvSummary
+  onOpenSettings?: () => void
   onOpenScript: (runId: string) => void
   onOpenVideo: (runId: string) => void
   onOpenLaunched?: (run: RunSummary) => void
@@ -126,6 +148,9 @@ export function OverviewPage({
   archivedRuns,
   batchJobs,
   loading,
+  onboarding,
+  localEnv,
+  onOpenSettings,
   onOpenScript,
   onOpenVideo,
   onOpenLaunched,
@@ -165,6 +190,7 @@ export function OverviewPage({
   const [importText, setImportText] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importingLive, setImportingLive] = useState(false)
+  const [modalError, setModalError] = useState<string | null>(null)
   const [retryingId, setRetryingId] = useState<string | null>(null)
   const [derivTarget, setDerivTarget] = useState<RunSummary | null>(null)
   const [collapsedMothers, setCollapsedMothers] = useState<Record<string, boolean>>({})
@@ -212,12 +238,16 @@ export function OverviewPage({
     })
   }
 
-  const refreshTranscripts = async (preferPath?: string, autoTranscribe = true) => {
+  const refreshTranscripts = async (preferPath?: string, autoTranscribe = true, autoSwitchEmpty = false) => {
     try {
       const r = await api.listTranscripts(autoTranscribe)
       const list = r.transcripts || []
+      const mjobs = r.media_jobs || []
       setTranscripts(list)
-      setMediaJobs(r.media_jobs || [])
+      setMediaJobs(mjobs)
+      if (autoSwitchEmpty && list.length === 0 && !mjobs.some((m) => m.status === 'pending' || m.status === 'queued' || m.status === 'transcribing')) {
+        setCreateTab('import')
+      }
       if (preferPath) {
         setSelectedTranscript(preferPath)
       } else if (!selectedTranscript || !list.some((t) => t.path === selectedTranscript)) {
@@ -243,11 +273,25 @@ export function OverviewPage({
     if (!createOpen) return
     setModalStep('pick_live')
     setAnalyzeError(null)
+    setModalError(null)
     setPreviewOpen(false)
     setPreviewData(null)
     setCleanupConfirmMode(null)
-    refreshTranscripts(undefined, true)
+    refreshTranscripts(undefined, true, true)
   }, [createOpen])
+
+  useEffect(() => {
+    if (!createOpen && !menuOpenId && !confirmArchiveMotherKey) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (createOpen) setCreateOpen(false)
+        if (menuOpenId) setMenuOpenId(null)
+        if (confirmArchiveMotherKey) setConfirmArchiveMotherKey(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [createOpen, menuOpenId, confirmArchiveMotherKey])
 
   useEffect(() => {
     setPreviewOpen(false)
@@ -450,7 +494,8 @@ export function OverviewPage({
       }
     >()
     for (const r of filtered) {
-      const mid = r.mother_topic_id ? `${r.live_name}::${r.mother_topic_id}` : `solo::${r.run_id}`
+      const mid =
+        r.mother_group_key || (r.mother_topic_id ? `${r.live_name}::${r.mother_topic_id}` : `solo::${r.run_id}`)
       let g = map.get(mid)
       if (!g) {
         g = {
@@ -638,9 +683,10 @@ export function OverviewPage({
 
   const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
-      flash('请先选择一场可用的直播文字稿')
+      setModalError('请先选择一场可用的直播文字稿')
       return
     }
+    setModalError(null)
     setAnalyzeError(null)
     try {
       const res = await api.analyzeLivestream(selectedTranscript, force)
@@ -659,7 +705,7 @@ export function OverviewPage({
         setModalStep('analyzing')
       }
     } catch (e) {
-      flash(e instanceof Error ? e.message : '启动直播分析失败')
+      setModalError(e instanceof Error ? e.message : '启动直播分析失败')
     }
   }
 
@@ -704,9 +750,10 @@ export function OverviewPage({
         duration_tier: topicSelections[t.topic_id]?.tier || 'short',
       }))
     if (items.length === 0) {
-      flash('请至少勾选 1 个原始母料')
+      setModalError('请至少勾选 1 个原始母料')
       return
     }
+    setModalError(null)
     const effectiveMerge = mergeTopicsMode && items.length >= 2
     setSubmittingBatch(true)
     try {
@@ -729,21 +776,30 @@ export function OverviewPage({
       )
       onRefresh()
     } catch (e) {
-      flash(e instanceof Error ? e.message : '提交写稿失败')
+      setModalError(e instanceof Error ? e.message : '提交写稿失败')
     } finally {
       setSubmittingBatch(false)
     }
   }
 
   const handleImportTranscript = async () => {
+    setModalError(null)
     const name = importName.trim() || (importFile?.name.replace(/\.[^.]+$/, '') ?? '')
     if (!name) {
-      flash('请先填写直播名称')
+      setModalError('请先填写直播场次名称')
       return
     }
     if (!importFile && !importText.trim()) {
-      flash('请上传直播文字稿（.txt/.srt/.md）或直播视频/音频（.mp4/.mov/.m4a/.mp3），或直接粘贴逐字稿内容')
+      setModalError('请上传直播文字稿（.txt/.srt/.md）或直播视频/音频（.mp4/.mov/.m4a/.mp3），或直接粘贴逐字稿内容')
       return
+    }
+    if (importFile) {
+      const m = importFile.name.toLowerCase().match(/\.[^.]+$/)
+      const ext = m ? m[0] : ''
+      if (ext && !ALLOWED_IMPORT_EXTS.has(ext)) {
+        setModalError(`暂不支持 ${ext} 格式文件，请上传 .txt/.srt/.md/.vtt 文字稿或 .mp4/.mov/.m4a/.mp3 音视频`)
+        return
+      }
     }
     setImportingLive(true)
     try {
@@ -751,6 +807,7 @@ export function OverviewPage({
       setImportName('')
       setImportText('')
       setImportFile(null)
+      setModalError(null)
       setCreateTab('select')
       if (res.kind === 'media') {
         if (res.reused && res.transcript) {
@@ -764,10 +821,11 @@ export function OverviewPage({
         const added = res.transcript
         setTranscripts((prev) => [added, ...prev.filter((t) => t.path !== added.path)])
         setSelectedTranscript(added.path)
-        flash(`已添加直播「${added.live_name}」（${added.lines} 行），点下方按钮即可让 AI 拆解原始母料`)
+        const renameNote = res.renamed_from ? `（原名已存在，为防覆盖自动保存为「${added.live_name}」）` : ''
+        flash(`已添加直播「${added.live_name}」（${added.lines} 行）${renameNote}，点下方按钮即可让 AI 拆解原始母料`)
       }
     } catch (e) {
-      flash(e instanceof Error ? e.message : '添加直播失败')
+      setModalError(e instanceof Error ? e.message : '添加直播失败')
     } finally {
       setImportingLive(false)
     }
@@ -840,36 +898,40 @@ export function OverviewPage({
       {/* Top Bar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/80 px-6 py-3.5 backdrop-blur-md">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-[17px] font-semibold tracking-[-0.02em] text-[#141416]">数字人口播</h1>
-          <div className="flex items-center gap-0.5 rounded-full bg-[#efeff2] p-1">
-            {tabs.map((t) => {
-              const active = tab === t.id
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setTab(t.id)}
-                  className={`relative flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
-                    active ? 'text-[#141416]' : 'text-[#71717a] hover:text-[#141416]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="overview-filter-pill"
-                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                      className="absolute inset-0 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
-                    />
-                  )}
-                  <span className="relative z-10">{t.label}</span>
-                  {t.count > 0 && (
-                    <span className={`relative z-10 font-mono text-[11px] ${active ? 'text-[#141416]/65' : 'text-[#a1a1aa]'}`}>
-                      {t.count}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
-          </div>
+          <h1 className="text-[17px] font-semibold tracking-[-0.02em] text-[#141416]">
+            {tab === 'archived' ? '历史归档' : '数字人口播'}
+          </h1>
+          {tab !== 'archived' && (
+            <div className="flex items-center gap-0.5 rounded-full bg-[#efeff2] p-1">
+              {tabs.map((t) => {
+                const active = tab === t.id
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTab(t.id)}
+                    className={`relative flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-colors ${
+                      active ? 'text-[#141416]' : 'text-[#71717a] hover:text-[#141416]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="overview-filter-pill"
+                        transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                        className="absolute inset-0 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
+                      />
+                    )}
+                    <span className="relative z-10">{t.label}</span>
+                    {t.count > 0 && (
+                      <span className={`relative z-10 font-mono text-[11px] ${active ? 'text-[#141416]/65' : 'text-[#a1a1aa]'}`}>
+                        {t.count}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -910,15 +972,42 @@ export function OverviewPage({
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -8 }}
-            className="mx-6 mt-3 flex items-center justify-between rounded-xl bg-[#161618] px-4 py-2.5 text-[12.5px] text-white"
+            className="relative z-[100] mx-6 mt-3 flex items-center justify-between rounded-xl bg-[#161618] px-4 py-2.5 text-[12.5px] text-white"
           >
             <span>{toast}</span>
-            <button type="button" onClick={() => setToast(null)} className="text-white/60 hover:text-white">
+            <button type="button" onClick={() => setToast(null)} className="cursor-pointer text-white/60 hover:text-white">
               <X className="size-3.5" />
             </button>
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Subtle First-Run Setup Readiness Banner (non-blocking, disappears once ready) */}
+      {onboarding?.needs_setup && tab !== 'archived' && onOpenSettings && (
+        <div className="mx-auto w-full max-w-[1040px] px-6 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200/80 bg-amber-50/75 px-4 py-2.5 text-[12.5px] text-amber-950">
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertCircle className="size-4 shrink-0 text-amber-700" />
+              <span>
+                开始制作前还需完成少量准备：
+                {(onboarding.missing_required_providers?.length || 0) > 0 &&
+                  `缺少 ${onboarding.missing_required_providers.length} 项必配 API 密钥`}
+                {(onboarding.missing_required_providers?.length || 0) > 0 && localEnv && !localEnv.whisper_ok && '，且 '}
+                {localEnv && !localEnv.whisper_ok && '离线语音模型尚未就绪'}
+                （设置页含一步步获取指引与免费验证）。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-3.5 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+            >
+              <Settings className="size-3.5" />
+              前往完成配置
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Active Livestream Creation Batch Banner */}
       {activeBatchJobs.length > 0 && tab !== 'archived' && (
@@ -1159,7 +1248,7 @@ export function OverviewPage({
                               ? `成片 ${run.versions[0].version}`
                               : null
                         const branchNo = run.variant_index || idx + 1
-                        const branchCode = `v${branchNo}`
+                        const branchCode = branchNo === 1 ? '主线' : `变体${branchNo}`
 
                         return (
                           <div key={run.run_id} className={`relative ${isMenuOpen ? 'z-30' : 'z-0'}`}>
@@ -1616,7 +1705,10 @@ export function OverviewPage({
                   <div className="mt-4 grid grid-cols-2 gap-1 rounded-xl bg-[#f2f2f4] p-1">
                     <button
                       type="button"
-                      onClick={() => setCreateTab('select')}
+                      onClick={() => {
+                        setCreateTab('select')
+                        setModalError(null)
+                      }}
                       className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
                         createTab === 'select' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
                       }`}
@@ -1625,7 +1717,10 @@ export function OverviewPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCreateTab('import')}
+                      onClick={() => {
+                        setCreateTab('import')
+                        setModalError(null)
+                      }}
                       className={`h-8 cursor-pointer rounded-lg text-[12.5px] font-medium transition ${
                         createTab === 'import' ? 'bg-white text-[#141416] shadow-xs' : 'text-[#71717a] hover:text-[#141416]'
                       }`}
@@ -1633,6 +1728,22 @@ export function OverviewPage({
                       + 添加新直播
                     </button>
                   </div>
+
+                  {modalError && (
+                    <div className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-[12px] text-red-700">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>{modalError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setModalError(null)}
+                        className="shrink-0 cursor-pointer text-red-500 hover:text-red-700"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </div>
+                  )}
 
                   {createTab === 'select' ? (
                     <>
@@ -1945,6 +2056,19 @@ export function OverviewPage({
                               className="hidden"
                               onChange={(e) => {
                                 const f = e.target.files?.[0] || null
+                                setModalError(null)
+                                if (f) {
+                                  const m = f.name.toLowerCase().match(/\.[^.]+$/)
+                                  const ext = m ? m[0] : ''
+                                  if (ext && !ALLOWED_IMPORT_EXTS.has(ext)) {
+                                    setImportFile(null)
+                                    setModalError(
+                                      `暂不支持 ${ext} 格式文件，请选择 .txt/.srt/.md/.vtt 文字稿或 .mp4/.mov/.m4a/.mp3 音视频`
+                                    )
+                                    e.target.value = ''
+                                    return
+                                  }
+                                }
                                 setImportFile(f)
                                 if (f && !importName.trim()) {
                                   setImportName(f.name.replace(/\.[^.]+$/, ''))
@@ -2464,6 +2588,21 @@ export function OverviewPage({
                   </AnimatePresence>
 
                   {/* Sticky Modal Footer */}
+                  {modalError && (
+                    <div className="mt-3 flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-[12px] text-red-700">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                        <span>{modalError}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setModalError(null)}
+                        className="shrink-0 cursor-pointer text-red-500 hover:text-red-700"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </div>
+                  )}
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
                     <div className="text-[12.5px] text-[#52525b]">
                       {mergeTopicsMode && selectedSummary.motherCount >= 2 ? (

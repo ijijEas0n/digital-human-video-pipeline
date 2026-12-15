@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Film, Image as ImageIcon, Loader2, Play, Search, Upload, X } from 'lucide-react'
+import { AlertCircle, Film, Image as ImageIcon, Loader2, Play, RefreshCw, Search, Upload, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import type { BrollCategory, BrollItem } from '../types'
@@ -11,6 +11,7 @@ export function BrollLibraryView() {
   const [items, setItems] = useState<BrollItem[]>([])
   const [categories, setCategories] = useState<BrollCategory[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [msg, setMsg] = useState<string | null>(null)
   const [previewItem, setPreviewItem] = useState<BrollItem | null>(null)
@@ -18,19 +19,32 @@ export function BrollLibraryView() {
 
   const load = () => {
     setLoading(true)
+    setLoadError(null)
     api
       .listBroll(kind, q, category)
       .then((r) => {
         setItems(r.items || [])
         setCategories(r.categories || [])
       })
-      .catch(() => {})
+      .catch((e) => {
+        setLoadError(e instanceof Error ? e.message : '加载素材库失败，请检查后端服务是否正常')
+      })
       .finally(() => setLoading(false))
   }
 
   useEffect(load, [kind, q, category])
 
+  useEffect(() => {
+    if (!previewItem) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewItem(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [previewItem])
+
   const totalAcrossCats = categories.reduce((sum, c) => sum + c.count, 0)
+  const hasActiveFilter = kind !== 'all' || category !== 'all' || q.trim().length > 0
 
   const handleUpload = async (file: File) => {
     setUploading(true)
@@ -89,8 +103,18 @@ export function BrollLibraryView() {
               value={q}
               onChange={(e) => setQ(e.target.value)}
               placeholder="搜索标签 / 学校 / 场景..."
-              className="h-9 w-56 rounded-full border border-black/[0.1] bg-white pr-3 pl-8.5 text-[12.5px] outline-none focus:border-[#161618]"
+              className="h-9 w-56 rounded-full border border-black/[0.1] bg-white pr-8 pl-8.5 text-[12.5px] outline-none focus:border-[#161618]"
             />
+            {q && (
+              <button
+                type="button"
+                aria-label="清空搜索词"
+                onClick={() => setQ('')}
+                className="absolute top-2 right-2.5 flex size-5 cursor-pointer items-center justify-center rounded-full text-[#9c9ca5] hover:bg-black/[0.06] hover:text-[#141416]"
+              >
+                <X className="size-3" />
+              </button>
+            )}
           </div>
           <input
             ref={fileRef}
@@ -106,6 +130,7 @@ export function BrollLibraryView() {
           <button
             type="button"
             disabled={uploading}
+            title="上传本地 .mp4/.mov 实拍视频或 .jpg/.png 高校实拍图，自动 AI 质检打标入库"
             onClick={() => fileRef.current?.click()}
             className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] disabled:opacity-50"
           >
@@ -166,11 +191,56 @@ export function BrollLibraryView() {
             <Loader2 className="mr-2 size-4 animate-spin" />
             正在加载素材库…
           </div>
-        ) : items.length === 0 ? (
+        ) : loadError ? (
           <div className="xm-surface-card mx-auto flex max-w-[460px] flex-col items-center justify-center px-6 py-16 text-center">
+            <AlertCircle className="size-8 text-red-500" />
+            <div className="mt-3 text-[14px] font-semibold text-[#161618]">加载素材库失败</div>
+            <p className="mt-1 text-[12.5px] text-[#71717a]">{loadError}</p>
+            <button
+              type="button"
+              onClick={load}
+              className="mt-4 flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+            >
+              <RefreshCw className="size-3.5" />
+              重试加载
+            </button>
+          </div>
+        ) : items.length === 0 ? (
+          <div className="xm-surface-card mx-auto flex max-w-[480px] flex-col items-center justify-center px-6 py-16 text-center">
             <ImageIcon className="size-8 text-[#a1a1aa]" />
-            <div className="mt-3 text-[14px] font-semibold text-[#161618]">当前筛选下暂无素材</div>
-            <p className="mt-1 text-[12.5px] text-[#71717a]">可以切换场景分类、清空搜索词，或点击右上角上传新素材</p>
+            <div className="mt-3 text-[14px] font-semibold text-[#161618]">
+              {hasActiveFilter ? '当前筛选下暂无匹配素材' : '素材库还没有空镜素材'}
+            </div>
+            <p className="mt-1 text-[12.5px] leading-relaxed text-[#71717a]">
+              {hasActiveFilter
+                ? '可以切换场景分类或清空搜索词重新查看全部素材'
+                : '请先导入交付方提供的授权素材包（含空镜与数字人底片），或点击右上角「上传入库」添加实拍视频 / 图片'}
+            </p>
+            <div className="mt-4 flex items-center gap-2">
+              {hasActiveFilter ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKind('all')
+                    setCategory('all')
+                    setQ('')
+                  }}
+                  className="flex h-8 cursor-pointer items-center rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+                >
+                  清空筛选
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileRef.current?.click()}
+                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30]"
+                >
+                  <Upload className="size-3.5" />
+                  上传第一条素材
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="mx-auto grid max-w-[1280px] grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
@@ -278,6 +348,7 @@ export function BrollLibraryView() {
                 {previewItem.type === 'video' && previewItem.media_url ? (
                   <video
                     src={previewItem.media_url}
+                    poster={previewItem.thumb_url}
                     controls
                     autoPlay
                     loop

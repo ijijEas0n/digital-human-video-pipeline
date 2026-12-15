@@ -128,6 +128,7 @@ export interface RunSummary {
   name: string
   batch: string
   live_name: string
+  mother_group_key?: string | null
   mother_topic_id?: string | null
   mother_title?: string | null
   variant_index?: number
@@ -424,13 +425,135 @@ export interface BrollCategory {
   count: number
 }
 
+export interface ProviderVerifyStatus {
+  status_code:
+    | 'ok'
+    | 'unconfigured'
+    | 'unverified'
+    | 'format_error'
+    | 'auth_failed'
+    | 'permission_denied'
+    | 'insufficient_balance'
+    | 'model_or_resource_unavailable'
+    | 'network_error'
+    | string
+  ok: boolean
+  message: string
+  next_step?: string
+  balance_cny?: number | null
+  balance_usd?: number | null
+  balance_coins?: number | null
+  saved_unverified?: boolean
+  has_previous_backup?: boolean
+  config_changed?: boolean
+  never_tested?: boolean
+  checked_at?: string | null
+}
+
+export interface MiniMaxVoiceItem {
+  voice_id: string
+  name: string
+  category: string
+}
+
 export interface ApiProviderStatus {
   id: string
+  name?: string
   label: string
   role: string
   env_key: string
   configured: boolean
   masked: string
+  source?: string
+  env_shadow_warning?: boolean
+  required?: boolean
+  requirement_badge?: string
+  can_switch_to_deepseek?: boolean
+  console_url?: string
+  billing_url?: string
+  click_steps?: string[]
+  copy_field?: string
+  not_this?: string
+  region_note?: string
+  placeholder?: string
+  key_type_label?: string
+  status?: ProviderVerifyStatus
+}
+
+export interface LipsyncProviderOption {
+  id: 'wavespeed' | 'runninghub'
+  name: string
+  summary: string
+  cost_hint: string
+}
+
+export interface LocalEnvSummary {
+  whisper_ok: boolean
+  whisper_state: string
+  whisper_detail: string
+  verified: boolean
+  verified_at?: string | null
+  avatar_base_count: number
+}
+
+export interface OnboardingSummary {
+  needs_setup: boolean
+  missing_required_providers: string[]
+  unverified_required_providers: string[]
+  failed_required_providers?: string[]
+  missing_avatar_bases?: boolean
+  migrated_from_runninghub?: boolean
+}
+
+export interface VerifyAndSaveResult extends ProviderVerifyStatus {
+  provider: string
+  saved: boolean
+  saved_unverified?: boolean
+  previous_preserved?: boolean
+  normalized_note?: string
+  voices?: MiniMaxVoiceItem[]
+  voice_found?: boolean
+  overview?: StudioConfigOverview
+}
+
+export interface PreflightItem {
+  code: string
+  title: string
+  detail: string
+  action?: 'settings' | 'env_repair' | 'broll' | 'none' | string
+  repair_target?: string
+  provider_id?: string
+}
+
+export interface PreflightResult {
+  ok: boolean
+  ready: boolean
+  task_kind: string
+  disk_free_gb: number
+  env_stamp_fresh: boolean
+  lipsync_provider: 'wavespeed' | 'runninghub' | string
+  blocking: PreflightItem[]
+  warnings: PreflightItem[]
+  summary_zh: string
+  estimate?: (ProductionEstimate & { lipsync_provider?: string }) | null
+}
+
+export interface EnvDoctorCheck {
+  name: string
+  label?: string
+  status: 'ok' | 'warn' | 'fail' | string
+  state?: string
+  detail: string
+  fix?: string
+  repair_action?: string
+}
+
+export interface EnvDoctorReport {
+  ok: boolean
+  version?: string
+  summary?: { ok: number; warn: number; fail: number; total: number }
+  checks: EnvDoctorCheck[]
+  platform?: Record<string, unknown>
 }
 
 export interface WriterModelPreset {
@@ -445,6 +568,9 @@ export interface StudioConfigOverview {
   standalone_mode?: boolean
   data_dir?: string
   voice_id?: string
+  lipsync_provider?: 'wavespeed' | 'runninghub' | string
+  lipsync_provider_source?: string
+  lipsync_options?: LipsyncProviderOption[]
   providers: ApiProviderStatus[]
   writer_presets: WriterModelPreset[]
   models: Record<string, { provider?: string; model?: string; fallback_provider?: string; fallback_model?: string }>
@@ -461,6 +587,8 @@ export interface StudioConfigOverview {
   subtitle_style: SubtitleStyle
   audio_mix: AudioMixSettings
   disclaimer: DisclaimerSettings
+  local_env?: LocalEnvSummary
+  onboarding?: OnboardingSummary
 }
 
 export interface TranscriptOption {

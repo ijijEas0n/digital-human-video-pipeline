@@ -9,11 +9,13 @@ import type {
   DerivativeAnglesResponse,
   DisclaimerSettings,
   DurationTier,
+  EnvDoctorReport,
   LivestreamPool,
   LocateResult,
   MaterialCapacityCheck,
   MediaTranscribeJob,
   MotherTopic,
+  PreflightResult,
   ProductionEstimate,
   ReworkItem,
   ReworkPlan,
@@ -28,6 +30,7 @@ import type {
   SuggestSelectionResponse,
   TranscriptOption,
   TranscriptPreview,
+  VerifyAndSaveResult,
 } from './types'
 
 export class ApiError extends Error {
@@ -176,6 +179,11 @@ export const api = {
       method: 'POST',
     }),
 
+  unlockScript: (runId: string) =>
+    req<{ ok: boolean; summary: RunSummary }>(`/api/video/runs/${encodeURIComponent(runId)}/script/unlock`, {
+      method: 'POST',
+    }),
+
   retryRun: (runId: string) =>
     req<{ ok: boolean; mode: string; job?: ActiveJobInfo; summary: RunSummary }>(
       `/api/video/runs/${encodeURIComponent(runId)}/retry`,
@@ -245,15 +253,20 @@ export const api = {
       }
     ),
 
-  approveExportVideo: (runId: string, version: string) =>
+  approveExportVideo: (runId: string, version: string, clearPendingDrafts = false) =>
     req<{ ok: boolean; approved_version: string; exported_path: string; summary: RunSummary }>(
       `/api/video/runs/${encodeURIComponent(runId)}/video/approve-export`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ version }),
+        body: JSON.stringify({ version, clear_pending_drafts: clearPendingDrafts }),
       }
     ),
+
+  reopenVideo: (runId: string) =>
+    req<{ ok: boolean; summary: RunSummary }>(`/api/video/runs/${encodeURIComponent(runId)}/video/reopen`, {
+      method: 'POST',
+    }),
 
   runApprovedAction: (runId: string, action: 'copy_clipboard' | 'reveal_finder', version?: string | null) =>
     req<{ ok: boolean; path: string }>(`/api/video/runs/${encodeURIComponent(runId)}/actions/${action}`, {
@@ -304,6 +317,7 @@ export const api = {
       ok: boolean
       kind?: 'text' | 'media'
       reused?: boolean
+      renamed_from?: string | null
       transcript?: TranscriptOption | null
       media_job?: MediaTranscribeJob
     }>('/api/video/transcripts/import', {
@@ -450,29 +464,91 @@ export const api = {
   getConfigOverview: () => req<StudioConfigOverview>('/api/video/config/overview'),
 
   updateApiKeys: (keys: Record<string, string>) =>
-    req<{ ok: boolean; updated: string[]; overview: StudioConfigOverview }>('/api/video/config/api-keys', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ keys }),
-    }),
+    req<{ ok: boolean; updated: string[]; notes?: Record<string, string>; overview: StudioConfigOverview }>(
+      '/api/video/config/api-keys',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys }),
+      }
+    ),
 
-  testApiProvider: (provider: string) =>
-    req<{ ok: boolean; provider: string; message: string; balance_cny?: number }>('/api/video/config/test-provider', {
+  verifyAndSaveApiKey: (payload: {
+    provider: string
+    api_key?: string | null
+    voice_id?: string | null
+    save_if_valid?: boolean
+    force_save_unverified?: boolean
+  }) =>
+    req<VerifyAndSaveResult>('/api/video/config/verify-and-save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify(payload),
+    }),
+
+  deleteApiKey: (providerId: string) =>
+    req<{ ok: boolean; removed: boolean; provider: string; overview: StudioConfigOverview }>(
+      `/api/video/config/api-keys/${encodeURIComponent(providerId)}`,
+      { method: 'DELETE' }
+    ),
+
+  restoreApiKey: (providerId: string) =>
+    req<{ ok: boolean; provider: string; restored_masked?: string; message: string; overview: StudioConfigOverview }>(
+      `/api/video/config/api-keys/${encodeURIComponent(providerId)}/restore`,
+      { method: 'POST' }
+    ),
+
+  testApiProvider: (provider: string, opts?: { candidateKey?: string; voiceId?: string }) =>
+    req<VerifyAndSaveResult>('/api/video/config/test-provider', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider,
+        ...(opts?.candidateKey ? { candidate_key: opts.candidateKey } : {}),
+        ...(opts?.voiceId ? { voice_id: opts.voiceId } : {}),
+      }),
     }),
 
   updateStudioConfig: (payload: {
     writer_provider?: string
     writer_model?: string
+    lipsync_provider?: 'wavespeed' | 'runninghub'
     export_dir?: string
     single_video_cap_cny?: number
     max_concurrent_jobs?: number
     voice_id?: string
   }) =>
-    req<{ ok: boolean; overview: StudioConfigOverview }>('/api/video/config/studio', {
+    req<{ ok: boolean; adjustments?: string[]; overview: StudioConfigOverview }>('/api/video/config/studio', {
       method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getEnvStatus: (opts?: { full?: boolean; checkNetwork?: boolean }) =>
+    req<EnvDoctorReport>(
+      `/api/video/env/status?full=${opts?.full ? '1' : '0'}&check_network=${opts?.checkNetwork ? '1' : '0'}`
+    ),
+
+  repairEnv: (target: 'whisper' | 'broll_paths' | 'full_verify' | 'ffmpeg') =>
+    req<{ ok: boolean; target: string; message: string; command?: string; overview?: StudioConfigOverview }>(
+      '/api/video/env/repair',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target }),
+      }
+    ),
+
+  runPreflight: (payload: {
+    task_kind: 'auto_produce' | 'script_gen' | 'livestream_transcribe' | 'rework'
+    run_id?: string
+    duration_tier?: DurationTier
+    needs_audio?: boolean
+    needs_lipsync?: boolean
+    needs_realign?: boolean
+  }) =>
+    req<PreflightResult>('/api/video/preflight', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),

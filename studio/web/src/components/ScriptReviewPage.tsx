@@ -13,8 +13,11 @@ import {
   Lock,
   RefreshCw,
   RotateCcw,
+  Settings,
+  ShieldCheck,
   Sparkles,
   Undo2,
+  Unlock,
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
@@ -23,10 +26,38 @@ import { DerivativeModal } from './DerivativeModal'
 import type {
   AIRewriteFullResult,
   AIRewriteSelectionResult,
+  PreflightResult,
   RunDetail,
   ScriptDoc,
   SelectionRewriteSuggestion,
 } from '../types'
+
+function formatLocalRevisionTime(raw?: string | null): string {
+  if (!raw) return ''
+  const dt = new Date(raw)
+  if (Number.isNaN(dt.getTime())) return raw
+  const mm = String(dt.getMonth() + 1).padStart(2, '0')
+  const dd = String(dt.getDate()).padStart(2, '0')
+  const hh = String(dt.getHours()).padStart(2, '0')
+  const mi = String(dt.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}`
+}
+
+function humanizeRevisionNote(note: string): string {
+  return (note || '').replace(/\bseg_0*(\d+)\b/gi, (_, num) => `第 ${Number(num)} 句`)
+}
+
+function extractErrorSegmentNumbers(msg: string | null): Set<number> {
+  const out = new Set<number>()
+  if (!msg) return out
+  for (const m of msg.matchAll(/第\s*(\d+)\s*句/g)) {
+    out.add(Number(m[1]))
+  }
+  for (const m of msg.matchAll(/\bseg_0*(\d+)\b/gi)) {
+    out.add(Number(m[1]))
+  }
+  return out
+}
 
 const LEGACY_PARA_GROUPS = [
   [0, 1, 2],
@@ -449,12 +480,23 @@ interface Props {
   detail: RunDetail
   siblingIds: string[]
   onBack: () => void
+  onOpenSettings?: (providerId?: string) => void
+  onOpenBroll?: () => void
   onSwitchRun: (runId: string) => void
   onApprovedLaunch?: (payload: { runId: string; title: string; title2?: string; nextRunId: string | null }) => void
   onSaved: () => void
 }
 
-export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onApprovedLaunch, onSaved }: Props) {
+export function ScriptReviewPage({
+  detail,
+  siblingIds,
+  onBack,
+  onOpenSettings,
+  onOpenBroll,
+  onSwitchRun,
+  onApprovedLaunch,
+  onSaved,
+}: Props) {
   const prefersReduced = useReducedMotion()
   const isReadOnly = detail.is_archived || detail.script_locked || ['producing', 'reworking', 'approved'].includes(detail.review_status)
 
@@ -494,10 +536,27 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
   const [hoveredSuggestion, setHoveredSuggestion] = useState<SelectionRewriteSuggestion | null>(null)
 
   const [approving, setApproving] = useState(false)
+  const [checkingPreflight, setCheckingPreflight] = useState(false)
+  const [preflightModal, setPreflightModal] = useState<PreflightResult | null>(null)
+  const [unlocking, setUnlocking] = useState(false)
   const [rejecting, setRejecting] = useState(false)
   const [derivOpen, setDerivOpen] = useState(false)
   const [pauseAfterAudio, setPauseAfterAudio] = useState(false)
   const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({})
+
+  const errorSegNums = useMemo(
+    () => (saveState === 'error' ? extractErrorSegmentNumbers(saveErrorMsg) : new Set<number>()),
+    [saveState, saveErrorMsg]
+  )
+
+  useEffect(() => {
+    if (!preflightModal) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !approving) setPreflightModal(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [preflightModal, approving])
 
   const saveTimerRef = useRef<number | null>(null)
   const savingPromiseRef = useRef<Promise<boolean> | null>(null)
@@ -887,25 +946,42 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
     flash('已采用全文修改并保存')
   }
 
-  const handleApproveAndProduce = async () => {
+  const handleOpenApproveConfirm = async () => {
     if (isReadOnly) return
     if (fullCandidate || selCandidate) {
       flash('请先处理当前未采用的 AI 修改候选，再点击通过')
       return
     }
-    setApproving(true)
+    setCheckingPreflight(true)
     try {
       const savedOk = await flushPendingSave()
       if (!savedOk) {
         flash('最新改动保存失败，已阻止进入制作，请先修复保存错误')
         return
       }
+      const pf = await api.runPreflight({
+        task_kind: 'auto_produce',
+        run_id: detail.run_id,
+      })
+      setPreflightModal(pf)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '制作前检查失败，请稍后重试')
+    } finally {
+      setCheckingPreflight(false)
+    }
+  }
+
+  const executeApproveAndProduce = async () => {
+    if (isReadOnly) return
+    setApproving(true)
+    try {
       const approveRes = await api.approveScript(detail.run_id, {
         expected_rev: latestRevRef.current,
         expected_hash: latestHashRef.current,
         pause_after_audio: pauseAfterAudio,
         budget_confirmed: !pauseAfterAudio,
       })
+      setPreflightModal(null)
       if (approveRes.pause_reason) {
         flash(approveRes.pause_reason)
       }
@@ -930,9 +1006,26 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
         onBack()
       }
     } catch (e) {
+      if (e instanceof ApiError && e.detail && typeof e.detail === 'object' && 'preflight' in e.detail) {
+        const pf = (e.detail as { preflight?: PreflightResult }).preflight
+        if (pf) setPreflightModal(pf)
+      }
       flash(e instanceof Error ? e.message : '启动制作失败')
     } finally {
       setApproving(false)
+    }
+  }
+
+  const handleUnlockScript = async () => {
+    setUnlocking(true)
+    try {
+      await api.unlockScript(detail.run_id)
+      flash('已解锁文案，现在可以继续修改并重新提交制作')
+      onSaved()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '解锁文案失败')
+    } finally {
+      setUnlocking(false)
     }
   }
 
@@ -1014,10 +1107,25 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
           )}
 
           {readOnlyReason && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#efeff2] px-2.5 py-1 text-[11.5px] font-medium text-[#52525b]">
-              <Lock className="size-3" />
-              {readOnlyReason}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#efeff2] px-2.5 py-1 text-[11.5px] font-medium text-[#52525b]">
+                <Lock className="size-3" />
+                {readOnlyReason}
+              </span>
+              {!detail.is_archived &&
+                detail.script_locked &&
+                (detail.review_status === 'failed' || detail.review_status === 'audio_review_pending') && (
+                  <button
+                    type="button"
+                    disabled={unlocking}
+                    onClick={handleUnlockScript}
+                    className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-black/[0.12] bg-white px-2.5 text-[11.5px] font-medium text-[#161618] hover:bg-[#f2f2f4] disabled:opacity-50"
+                  >
+                    {unlocking ? <Loader2 className="size-3 animate-spin" /> : <Unlock className="size-3" />}
+                    解锁编辑
+                  </button>
+                )}
+            </div>
           )}
         </div>
 
@@ -1057,29 +1165,31 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 AI 改全文
               </button>
 
-              {detail.estimate && (detail.duration_tier === 'medium' || detail.duration_tier === 'long' || detail.estimate.exceeds_single_cap) && (
-                <label
-                  title="勾选后，配音完成后将暂停让你试听确认，确认无误再扣费做人物口型"
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] text-[#52525b] hover:text-[#161618]"
-                >
-                  <input
-                    type="checkbox"
-                    checked={pauseAfterAudio}
-                    onChange={(e) => setPauseAfterAudio(e.target.checked)}
-                    className="size-3 accent-[#161618]"
-                  />
-                  <span>先配音试听</span>
-                </label>
-              )}
+              <label
+                title="勾选后，配音完成后将暂停让你试听确认，确认无误再扣费做人物口型"
+                className="flex cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] text-[#52525b] hover:text-[#161618]"
+              >
+                <input
+                  type="checkbox"
+                  checked={pauseAfterAudio}
+                  onChange={(e) => setPauseAfterAudio(e.target.checked)}
+                  className="size-3 accent-[#161618]"
+                />
+                <span>先配音试听</span>
+              </label>
 
               <button
                 type="button"
-                disabled={approving}
-                onClick={handleApproveAndProduce}
+                disabled={approving || checkingPreflight}
+                onClick={handleOpenApproveConfirm}
                 className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
               >
-                {approving ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
-                <span>通过并制作</span>
+                {approving || checkingPreflight ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Check className="size-3.5" />
+                )}
+                <span>{checkingPreflight ? '检查就绪…' : '通过并制作'}</span>
                 {detail.estimate && (
                   <span className="rounded-full bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white/90">
                     ~¥{detail.estimate.est_total_cny.toFixed(1)}
@@ -1448,9 +1558,17 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                                   )
                                   const hasSelDiff = selCandidate?.seg_idx === segIdx
                                   const badge = visualBadgeStyle(seg.visual_type)
+                                  const hasSegErr = errorSegNums.has(segIdx + 1)
 
                                   return (
-                                    <div key={seg.id} className="group relative flex items-start gap-3 rounded-xl px-2 py-1 transition hover:bg-[#f8f8f9]">
+                                    <div
+                                      key={seg.id}
+                                      className={`group relative flex items-start gap-3 rounded-xl px-2 py-1 transition ${
+                                        hasSegErr
+                                          ? 'bg-red-50/75 ring-1 ring-red-400/80'
+                                          : 'hover:bg-[#f8f8f9]'
+                                      }`}
+                                    >
                                       <div className="mt-1.5 flex w-11 shrink-0 items-center justify-end">
                                         <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}>
                                           {badge.label}
@@ -1705,9 +1823,13 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                     [...detail.script_revisions].reverse().map((r) => (
                       <div key={r.rev} className="rounded-xl bg-[#f8f8f9] p-3">
                         <div className="flex items-center justify-between font-medium text-[#161618]">
-                          <span>v{r.rev} · {r.note}</span>
+                          <span>
+                            v{r.rev} · {humanizeRevisionNote(r.note)}
+                          </span>
                         </div>
-                        <div className="mt-0.5 font-mono text-[10.5px] text-[#9c9ca5]">{r.saved_at}</div>
+                        <div className="mt-0.5 font-mono text-[10.5px] text-[#9c9ca5]">
+                          {formatLocalRevisionTime(r.saved_at)}
+                        </div>
                       </div>
                     ))
                   ) : (
@@ -1735,6 +1857,183 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
           onSaved()
         }}
       />
+
+      {/* Pre-Production Preflight & Cost Confirmation Modal (UX-05) */}
+      <AnimatePresence>
+        {preflightModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => !approving && setPreflightModal(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.16 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[520px] rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.28)]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className={`flex size-9 shrink-0 items-center justify-center rounded-xl ${
+                      preflightModal.ready ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'
+                    }`}
+                  >
+                    {preflightModal.ready ? <ShieldCheck className="size-5" /> : <AlertCircle className="size-5" />}
+                  </div>
+                  <div>
+                    <h3 className="text-[15.5px] font-semibold text-[#141416]">
+                      {preflightModal.ready ? '确认制作参数并启动' : '制作前检查未通过（尚未锁定或扣费）'}
+                    </h3>
+                    <p className="text-[12px] text-[#71717a]">{preflightModal.summary_zh}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={approving}
+                  onClick={() => setPreflightModal(null)}
+                  className="flex size-8 cursor-pointer items-center justify-center rounded-full text-[#71717a] hover:bg-[#f2f2f4]"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+
+              {/* Production Cost & Engine Summary */}
+              {(() => {
+                const est = preflightModal.estimate || detail.estimate
+                const lsName = preflightModal.lipsync_provider === 'runninghub' ? 'RunningHub' : 'WaveSpeedAI'
+                return (
+                  <div className="mt-4 rounded-2xl border border-black/[0.07] bg-[#fafafa] p-3.5 text-[12px] text-[#3f3f46]">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <span className="text-[#71717a]">人物口型引擎：</span>
+                        <span className="font-semibold text-[#141416]">{lsName}</span>
+                      </div>
+                      {est && (
+                        <>
+                          <div>
+                            <span className="text-[#71717a]">成片规格：</span>
+                            <span className="font-semibold text-[#141416]">
+                              {est.tier_label} · 约 {Math.round(est.est_duration_sec)} 秒
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#71717a]">预估总费用：</span>
+                            <span className="font-mono font-semibold text-[#141416]">
+                              约 ¥{est.est_total_cny.toFixed(2)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#71717a]">预计耗时：</span>
+                            <span className="font-mono font-medium text-[#141416]">约 {est.est_wall_min} 分钟</span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              })()}
+
+              {/* Blocking Items (if any) */}
+              {preflightModal.blocking.length > 0 && (
+                <div className="mt-3.5 space-y-2">
+                  {preflightModal.blocking.map((b) => (
+                    <div key={b.code} className="rounded-xl border border-red-200 bg-red-50/85 p-3 text-[12px]">
+                      <div className="font-semibold text-red-800">{b.title}</div>
+                      <div className="mt-0.5 text-red-700/90">{b.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Non-Blocking Warnings */}
+              {preflightModal.warnings.length > 0 && (
+                <div className="mt-3 space-y-1.5">
+                  {preflightModal.warnings.map((w) => (
+                    <div key={w.code} className="rounded-xl border border-amber-200/80 bg-amber-50/75 px-3 py-2 text-[11.5px] text-amber-900">
+                      <span className="font-semibold">{w.title}：</span>
+                      {w.detail}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Pause-after-audio option inside confirmation */}
+              {preflightModal.ready && (
+                <label className="mt-3.5 flex cursor-pointer items-start gap-2 rounded-xl border border-black/[0.07] bg-white px-3 py-2.5 text-[12px] text-[#3f3f46]">
+                  <input
+                    type="checkbox"
+                    checked={pauseAfterAudio}
+                    onChange={(e) => setPauseAfterAudio(e.target.checked)}
+                    className="mt-0.5 size-3.5 accent-[#161618]"
+                  />
+                  <span>
+                    <strong className="font-medium text-[#141416]">先配音试听再做口型</strong>
+                    <span className="block text-[11px] text-[#71717a]">
+                      勾选后将在 MiniMax 配音完成后暂停，等你试听确认无误再扣费做人物口型。
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={approving}
+                  onClick={() => setPreflightModal(null)}
+                  className="h-9 cursor-pointer rounded-full px-4 text-[12.5px] font-medium text-[#52525b] hover:bg-[#f2f2f4]"
+                >
+                  取消
+                </button>
+                {!preflightModal.ready ? (
+                  <>
+                    {preflightModal.blocking.some((b) => b.action === 'broll') && onOpenBroll && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreflightModal(null)
+                          onOpenBroll()
+                        }}
+                        className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.12] bg-white px-4 text-[12.5px] font-medium text-[#161618] hover:bg-[#f2f2f4]"
+                      >
+                        前往素材库
+                      </button>
+                    )}
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const firstPid = preflightModal.blocking.find((b) => b.provider_id)?.provider_id
+                          setPreflightModal(null)
+                          onOpenSettings(firstPid)
+                        }}
+                        className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[12.5px] font-medium text-white hover:bg-[#2c2c30]"
+                      >
+                        <Settings className="size-3.5" />
+                        前往设置补齐配置
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={approving}
+                    onClick={executeApproveAndProduce}
+                    className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-5 text-[12.5px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
+                  >
+                    {approving ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+                    {approving ? '正在启动…' : '确认并开始制作'}
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   )
 }

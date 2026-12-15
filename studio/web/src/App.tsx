@@ -8,7 +8,7 @@ import { ProductionLaunchStage } from './components/ProductionLaunchStage'
 import { ScriptReviewPage } from './components/ScriptReviewPage'
 import { SettingsView } from './components/SettingsView'
 import { VideoReviewPage } from './components/VideoReviewPage'
-import type { BatchJob, RunDetail, RunSummary } from './types'
+import type { BatchJob, RunDetail, RunSummary, StudioConfigOverview } from './types'
 
 type NavTab = 'production' | 'broll' | 'settings'
 type ViewMode =
@@ -17,17 +17,94 @@ type ViewMode =
   | { kind: 'launched'; runId: string; title: string; title2?: string; nextRunId: string | null }
   | { kind: 'video'; runId: string; version?: string | null }
 
+function parseHashRoute(hashStr: string): { navTab: NavTab; view: ViewMode } {
+  const clean = (hashStr || '').replace(/^#\/?/, '').trim()
+  if (!clean || clean === 'overview') return { navTab: 'production', view: { kind: 'overview' } }
+  if (clean === 'broll') return { navTab: 'broll', view: { kind: 'overview' } }
+  if (clean === 'settings') return { navTab: 'settings', view: { kind: 'overview' } }
+  const [pathPart, queryPart] = clean.split('?')
+  const parts = pathPart.split('/')
+  if (parts[0] === 'script' && parts[1]) {
+    return { navTab: 'production', view: { kind: 'script', runId: decodeURIComponent(parts.slice(1).join('/')) } }
+  }
+  if (parts[0] === 'video' && parts[1]) {
+    const qs = new URLSearchParams(queryPart || '')
+    return {
+      navTab: 'production',
+      view: { kind: 'video', runId: decodeURIComponent(parts.slice(1).join('/')), version: qs.get('v') || null },
+    }
+  }
+  return { navTab: 'production', view: { kind: 'overview' } }
+}
+
+function buildHashRoute(navTab: NavTab, view: ViewMode): string {
+  if (navTab === 'broll') return '#/broll'
+  if (navTab === 'settings') return '#/settings'
+  if (view.kind === 'script') return `#/script/${encodeURIComponent(view.runId)}`
+  if (view.kind === 'video') {
+    const q = view.version ? `?v=${encodeURIComponent(view.version)}` : ''
+    return `#/video/${encodeURIComponent(view.runId)}${q}`
+  }
+  return '#/overview'
+}
+
 export function App() {
-  const [navTab, setNavTab] = useState<NavTab>('production')
+  const initialRoute = useMemo(() => parseHashRoute(window.location.hash), [])
+  const [navTab, setNavTab] = useState<NavTab>(initialRoute.navTab)
   const [railExpanded, setRailExpanded] = useState(false)
-  const [view, setView] = useState<ViewMode>({ kind: 'overview' })
+  const [view, setView] = useState<ViewMode>(initialRoute.view)
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [archivedRuns, setArchivedRuns] = useState<RunSummary[]>([])
   const [batchJobs, setBatchJobs] = useState<BatchJob[]>([])
   const [loading, setLoading] = useState(true)
   const [activeDetail, setActiveDetail] = useState<RunDetail | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
+  const [configOverview, setConfigOverview] = useState<StudioConfigOverview | null>(null)
   const detailReqSeqRef = useRef(0)
+  const applyingHashRef = useRef(false)
+
+  const refreshConfigOverview = useCallback(async () => {
+    try {
+      const ov = await api.getConfigOverview()
+      setConfigOverview(ov)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  const [focusProvider, setFocusProvider] = useState<string | null>(null)
+  const openSettings = useCallback((providerId?: string) => {
+    setFocusProvider(providerId || null)
+    setNavTab('settings')
+  }, [])
+
+  useEffect(() => {
+    refreshConfigOverview()
+  }, [refreshConfigOverview])
+
+  useEffect(() => {
+    const onHashChange = () => {
+      applyingHashRef.current = true
+      const parsed = parseHashRoute(window.location.hash)
+      setNavTab(parsed.navTab)
+      setView(parsed.view)
+      window.setTimeout(() => {
+        applyingHashRef.current = false
+      }, 0)
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [])
+
+  useEffect(() => {
+    if (applyingHashRef.current) return
+    // Do not push transient launched state into hash so Back returns cleanly to overview
+    if (navTab === 'production' && view.kind === 'launched') return
+    const nextHash = buildHashRoute(navTab, view)
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash
+    }
+  }, [navTab, view])
 
   const refreshRuns = useCallback(async () => {
     try {
@@ -181,7 +258,15 @@ export function App() {
                         className="absolute inset-0 rounded-[14px] bg-white shadow-[0_2px_10px_-4px_rgba(0,0,0,0.12)]"
                       />
                     )}
-                    <Icon className="relative z-10 size-[18px] shrink-0" />
+                    <div className="relative z-10">
+                      <Icon className="size-[18px] shrink-0" />
+                      {item.id === 'settings' && configOverview?.onboarding?.needs_setup && (
+                        <span
+                          title="有必配项待完成"
+                          className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 ring-2 ring-[#f4f4f5]"
+                        />
+                      )}
+                    </div>
                     <span className={`relative z-10 font-medium ${railExpanded ? 'text-[13px]' : 'text-[11px]'}`}>
                       {item.label}
                     </span>
@@ -224,7 +309,11 @@ export function App() {
               transition={{ duration: 0.14 }}
               className="h-full w-full"
             >
-              <SettingsView />
+              <SettingsView
+                focusProvider={focusProvider}
+                onClearFocus={() => setFocusProvider(null)}
+                onConfigChanged={refreshConfigOverview}
+              />
             </motion.div>
           ) : view.kind === 'overview' ? (
             <motion.div
@@ -239,6 +328,9 @@ export function App() {
                 archivedRuns={archivedRuns}
                 batchJobs={batchJobs}
                 loading={loading}
+                onboarding={configOverview?.onboarding}
+                localEnv={configOverview?.local_env}
+                onOpenSettings={openSettings}
                 onOpenScript={(runId) => setView({ kind: 'script', runId })}
                 onOpenVideo={(runId) => setView({ kind: 'video', runId, version: null })}
                 onOpenLaunched={(run) => {
@@ -263,6 +355,8 @@ export function App() {
                 setView({ kind: 'overview' })
                 refreshRuns()
               }}
+              onOpenSettings={openSettings}
+              onOpenBroll={() => setNavTab('broll')}
               onSwitchRun={(runId) => setView({ kind: 'script', runId })}
               onApprovedLaunch={(payload) => {
                 refreshRuns()
@@ -290,6 +384,11 @@ export function App() {
               remainingPendingCount={runs.filter((r) => r.review_status === 'script_pending' && r.run_id !== view.runId).length}
               onNextScript={(nextId) => setView({ kind: 'script', runId: nextId })}
               onOpenVideo={(rid) => setView({ kind: 'video', runId: rid, version: null })}
+              onOpenSettings={openSettings}
+              onUnlockToScript={(rid) => {
+                refreshRuns()
+                setView({ kind: 'script', runId: rid })
+              }}
               onBackOverview={() => {
                 setView({ kind: 'overview' })
                 refreshRuns()
@@ -300,10 +399,14 @@ export function App() {
               key={`video-${activeDetail.run_id}`}
               detail={activeDetail}
               siblingIds={videoSiblings}
+              nextPendingVideoId={
+                runs.find((r) => r.review_status === 'video_pending' && r.run_id !== activeDetail.run_id)?.run_id || null
+              }
               onBack={() => {
                 setView({ kind: 'overview' })
                 refreshRuns()
               }}
+              onOpenSettings={openSettings}
               onSwitchRun={(runId) => setView({ kind: 'video', runId, version: null })}
               onSwitchVersion={(ver) => setView({ kind: 'video', runId: view.runId, version: ver })}
               onUpdated={() => {

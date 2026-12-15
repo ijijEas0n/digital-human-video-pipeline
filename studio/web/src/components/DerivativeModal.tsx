@@ -77,6 +77,15 @@ export function DerivativeModal({
     }
   }, [open, runId])
 
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [open, submitting, onClose])
+
   const allDisplayAngles = useMemo(() => {
     const unusedFromServer = angles.filter((a) => !a.used)
     const usedFromServer = angles.filter((a) => a.used)

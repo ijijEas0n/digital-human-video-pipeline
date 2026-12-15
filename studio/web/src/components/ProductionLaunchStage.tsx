@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertCircle, ArrowRight, Check, Clapperboard, LayoutList, Loader2, RotateCcw, Sparkles } from 'lucide-react'
+import { AlertCircle, ArrowRight, Check, Clapperboard, LayoutList, Loader2, RotateCcw, Settings, Sparkles, Unlock } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
 import { api } from '../api'
 import type { RunSummary } from '../types'
@@ -13,6 +13,8 @@ interface Props {
   remainingPendingCount: number
   onNextScript: (runId: string) => void
   onOpenVideo: (runId: string) => void
+  onOpenSettings?: () => void
+  onUnlockToScript?: (runId: string) => void
   onBackOverview: () => void
 }
 
@@ -65,11 +67,14 @@ export function ProductionLaunchStage({
   remainingPendingCount,
   onNextScript,
   onOpenVideo,
+  onOpenSettings,
+  onUnlockToScript,
   onBackOverview,
 }: Props) {
   const prefersReduced = useReducedMotion()
   const { activeIdx, isDone, isFailed, isAudioPaused, label } = resolveStepIndex(liveRun)
   const [retrying, setRetrying] = useState(false)
+  const [unlocking, setUnlocking] = useState(false)
   const [retryErr, setRetryErr] = useState<string | null>(null)
 
   const handleRetry = async () => {
@@ -81,6 +86,19 @@ export function ProductionLaunchStage({
       setRetryErr(e instanceof Error ? e.message : '重试启动失败')
     } finally {
       setRetrying(false)
+    }
+  }
+
+  const handleUnlockAndEdit = async () => {
+    setUnlocking(true)
+    setRetryErr(null)
+    try {
+      await api.unlockScript(runId)
+      onUnlockToScript?.(runId)
+    } catch (e) {
+      setRetryErr(e instanceof Error ? e.message : '解锁文案失败')
+    } finally {
+      setUnlocking(false)
     }
   }
 
@@ -235,7 +253,13 @@ export function ProductionLaunchStage({
           transition={{ duration: 0.3, delay: 0.4 }}
           className="mt-5 text-[12.5px] text-[#71717a]"
         >
-          后台会全自动跑完配音、配镜、对口型与合成；你现在就可以继续审下一篇，绝不会打断制作。
+          {isFailed
+            ? '制作已安全暂停，已完成的步骤结果会自动保留不重复扣费。你可以检查配置、解锁回去改文案，或从断点继续重试。'
+            : isAudioPaused
+              ? '配音已完成，尚未产生对口型费用。请先试听确认音质与断句，满意后再点击继续生成人物口型与成片。'
+              : isDone
+                ? '成片与全片音画校验已全部完成，点击下方按钮立即进入成片审核。'
+                : '后台会全自动跑完配音、配镜、对口型与合成；你现在就可以继续审下一篇，绝不会打断制作。'}
         </motion.p>
 
         {/* Big Clear Action Buttons */}
@@ -264,15 +288,38 @@ export function ProductionLaunchStage({
               <ArrowRight className="size-4" />
             </button>
           ) : isFailed ? (
-            <button
-              type="button"
-              disabled={retrying}
-              onClick={handleRetry}
-              className="flex h-11 cursor-pointer items-center gap-2 rounded-full bg-[#161618] px-6 text-[14px] font-medium text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
-            >
-              {retrying ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-              {retrying ? '正在从断点重启…' : '从断点重试'}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={retrying || unlocking}
+                onClick={handleRetry}
+                className="flex h-11 cursor-pointer items-center gap-2 rounded-full bg-[#161618] px-6 text-[14px] font-medium text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
+              >
+                {retrying ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
+                {retrying ? '正在从断点重启…' : '从断点重试'}
+              </button>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="flex h-11 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.12] bg-white px-5 text-[13.5px] font-medium text-[#161618] transition hover:bg-[#f2f2f4]"
+                >
+                  <Settings className="size-4" />
+                  前往设置检查密钥
+                </button>
+              )}
+              {onUnlockToScript && (
+                <button
+                  type="button"
+                  disabled={unlocking || retrying}
+                  onClick={handleUnlockAndEdit}
+                  className="flex h-11 cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.12] bg-white px-5 text-[13.5px] font-medium text-[#161618] transition hover:bg-[#f2f2f4] disabled:opacity-50"
+                >
+                  {unlocking ? <Loader2 className="size-4 animate-spin" /> : <Unlock className="size-4" />}
+                  解锁回去改文案
+                </button>
+              )}
+            </>
           ) : nextRunId ? (
             <button
               type="button"

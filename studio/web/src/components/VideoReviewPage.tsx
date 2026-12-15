@@ -12,6 +12,7 @@ import {
   Loader2,
   MessageSquarePlus,
   PenLine,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -37,10 +38,32 @@ import type {
 interface Props {
   detail: RunDetail
   siblingIds: string[]
+  nextPendingVideoId?: string | null
   onBack: () => void
+  onOpenSettings?: (providerId?: string) => void
   onSwitchRun: (runId: string) => void
   onSwitchVersion: (ver: string) => void
   onUpdated: () => void
+}
+
+function humanizeAudioHint(raw: string): { label: string; paraIdx: number | null } {
+  const pm = raw.match(/para_0*(\d+)/i)
+  const paraIdx = pm ? Number(pm[1]) : null
+  const prefix = paraIdx ? `第 ${paraIdx} 段：` : ''
+  if (/low=/i.test(raw) || /rms/i.test(raw) || /偏轻|偏弱|低频/.test(raw)) {
+    return { label: `${prefix}声音低频略轻，建议点此试听确认`, paraIdx }
+  }
+  if (/clip|peak|爆音|削波/i.test(raw)) {
+    return { label: `${prefix}音量峰值偏高，建议点此试听确认`, paraIdx }
+  }
+  if (/pace|speed|语速|偏快|偏慢/i.test(raw)) {
+    return { label: `${prefix}语速节奏略有波动，建议试听确认`, paraIdx }
+  }
+  if (/pause|silence|停顿/i.test(raw)) {
+    return { label: `${prefix}句间停顿略长，建议试听确认`, paraIdx }
+  }
+  const clean = raw.replace(/\bpara_0*(\d+)\s*[:：]?\s*/i, '')
+  return { label: `${prefix}${clean}`, paraIdx }
 }
 
 function fmtTime(sec: number): string {
@@ -53,13 +76,16 @@ function fmtTime(sec: number): string {
 export function VideoReviewPage({
   detail,
   siblingIds,
+  nextPendingVideoId,
   onBack,
+  onOpenSettings,
   onSwitchRun,
   onSwitchVersion,
   onUpdated,
 }: Props) {
   const [continuingAudio, setContinuingAudio] = useState(false)
   const [rerollingParaIdx, setRerollingParaIdx] = useState<number | null>(null)
+  const [preflightBlock, setPreflightBlock] = useState<{ message: string; providerId?: string } | null>(null)
   const isAudioReviewPending = detail.review_status === 'audio_review_pending'
 
   const chapterJumps = useMemo(() => {
@@ -206,6 +232,22 @@ export function VideoReviewPage({
     extra?: string
   } | null>(null)
   const [approvingExport, setApprovingExport] = useState(false)
+  const [exportDraftConfirmOpen, setExportDraftConfirmOpen] = useState(false)
+  const [reopening, setReopening] = useState(false)
+  const [hintsOpen, setHintsOpen] = useState(false)
+
+  useEffect(() => {
+    if (!exportDraftConfirmOpen && !hintsOpen && !composerOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (exportDraftConfirmOpen && !approvingExport) setExportDraftConfirmOpen(false)
+        else if (hintsOpen) setHintsOpen(false)
+        else if (composerOpen && !atPickerOpen) setComposerOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [exportDraftConfirmOpen, approvingExport, hintsOpen, composerOpen, atPickerOpen])
 
   const draftSyncTimerRef = useRef<number | null>(null)
 
@@ -813,6 +855,7 @@ export function VideoReviewPage({
     }
 
     setCompiling(true)
+    setPreflightBlock(null)
     try {
       const res = await api.compileRework(detail.run_id, {
         note: txt,
@@ -827,6 +870,21 @@ export function VideoReviewPage({
       setAtPickerOpen(false)
       setComposerOpen(false)
     } catch (e) {
+      if (e instanceof ApiError && e.status === 422 && e.detail && typeof e.detail === 'object') {
+        const d = e.detail as {
+          code?: string
+          message?: string
+          preflight?: { blocking?: Array<{ provider_id?: string }> }
+        }
+        if (d.code === 'PREFLIGHT_BLOCKED') {
+          const firstPid = d.preflight?.blocking?.find((b) => b.provider_id)?.provider_id
+          setPreflightBlock({
+            message: d.message || '智能返工解析前检查未通过，请先在设置中完成必要配置',
+            providerId: firstPid,
+          })
+          return
+        }
+      }
       flash(e instanceof Error ? e.message : '解析失败，请直接点选快捷标签')
     } finally {
       setCompiling(false)
@@ -996,6 +1054,7 @@ export function VideoReviewPage({
     }
     setSubmittingRework(true)
     setConfirmModal(null)
+    setPreflightBlock(null)
     try {
       await api.submitRework(detail.run_id, {
         version: activeVer,
@@ -1007,6 +1066,14 @@ export function VideoReviewPage({
       flash('已提交集中返工，完成后将生成新版本供审核对比')
       onUpdated()
     } catch (e) {
+      if (e instanceof ApiError && e.status === 422 && e.detail && typeof e.detail === 'object') {
+        const d = e.detail as { code?: string; message?: string; preflight?: { blocking?: Array<{ provider_id?: string }> } }
+        if (d.code === 'PREFLIGHT_BLOCKED') {
+          const firstPid = d.preflight?.blocking?.find((b) => b.provider_id)?.provider_id
+          setPreflightBlock({ message: d.message || '返工前检查未通过，请先在设置中完成必要配置', providerId: firstPid })
+          return
+        }
+      }
       if (e instanceof ApiError && e.status === 409 && e.detail && typeof e.detail === 'object') {
         const d = e.detail as { code?: string; message?: string }
         if (d.code === 'HAS_UNSUPPORTED_ITEMS') {
@@ -1030,20 +1097,47 @@ export function VideoReviewPage({
     }
   }
 
-  const handleApproveAndExport = async () => {
+  const executeApproveAndExport = async (clearPendingDrafts = false) => {
     if (isReadOnlyArchive) {
       flash('历史归档样本不可执行正式审批导出')
       return
     }
     setApprovingExport(true)
     try {
-      const res = await api.approveExportVideo(detail.run_id, activeVer)
+      const res = await api.approveExportVideo(detail.run_id, activeVer, clearPendingDrafts)
+      setExportDraftConfirmOpen(false)
+      if (clearPendingDrafts) setReworkItems([])
       flash(`已通过 ${res.approved_version} 并导出到：${res.exported_path}`)
       onUpdated()
     } catch (e) {
       flash(e instanceof Error ? e.message : '导出失败')
     } finally {
       setApprovingExport(false)
+    }
+  }
+
+  const handleApproveAndExport = () => {
+    if (isReadOnlyArchive) {
+      flash('历史归档样本不可执行正式审批导出')
+      return
+    }
+    if (reworkItems.length > 0) {
+      setExportDraftConfirmOpen(true)
+      return
+    }
+    void executeApproveAndExport(false)
+  }
+
+  const handleReopenVideo = async () => {
+    setReopening(true)
+    try {
+      await api.reopenVideo(detail.run_id)
+      flash('已撤回通过状态，现在可以继续标记返工或重新导出')
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '撤回通过失败')
+    } finally {
+      setReopening(false)
     }
   }
 
@@ -1103,6 +1197,32 @@ export function VideoReviewPage({
       className="flex h-full flex-col"
     >
       {/* Top Bar */}
+      {preflightBlock && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-6 py-2.5 text-[12.5px] text-red-800">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="size-4 shrink-0 text-red-600" />
+            <span>{preflightBlock.message}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={() => onOpenSettings(preflightBlock.providerId)}
+                className="cursor-pointer rounded-full bg-[#161618] px-3 py-1 text-[11.5px] font-medium text-white hover:bg-[#2c2c30]"
+              >
+                前往设置补齐 →
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setPreflightBlock(null)}
+              className="cursor-pointer rounded-full border border-red-200 bg-white px-2.5 py-1 text-[11.5px] text-red-700 hover:bg-red-100"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.055] bg-white/85 px-6 py-3 backdrop-blur-md">
         <div className="flex items-center gap-3">
           <button
@@ -1170,11 +1290,22 @@ export function VideoReviewPage({
           )}
 
           {isApproved ? (
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="inline-flex h-[34px] items-center gap-1 rounded-full bg-emerald-50 px-3 text-[12px] font-medium text-emerald-700">
                 <Check className="size-3.5" />
                 已通过 v{detail.approved_video_version || 1}
               </span>
+              {!isReadOnlyArchive && (
+                <button
+                  type="button"
+                  disabled={reopening}
+                  onClick={handleReopenVideo}
+                  className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 text-[12px] text-[#52525b] hover:bg-[#f4f4f6] hover:text-[#161618] disabled:opacity-45"
+                >
+                  {reopening ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+                  撤回通过继续返工
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleApprovedUtil('reveal_finder')}
@@ -1191,6 +1322,16 @@ export function VideoReviewPage({
                 <Copy className="size-3.5" />
                 复制到剪贴板
               </button>
+              {nextPendingVideoId && (
+                <button
+                  type="button"
+                  onClick={() => onSwitchRun(nextPendingVideoId)}
+                  className="flex h-[34px] cursor-pointer items-center gap-1 rounded-full border border-[#161618] bg-white px-3 text-[12px] font-medium text-[#161618] hover:bg-[#161618] hover:text-white"
+                >
+                  继续审下一条
+                  <ChevronRight className="size-3.5" />
+                </button>
+              )}
             </div>
           ) : (
             <button
@@ -1286,12 +1427,20 @@ export function VideoReviewPage({
       <div className="flex-1 overflow-y-auto px-6 py-5 md:overflow-hidden">
         <div className="mx-auto grid h-full max-w-[1180px] grid-cols-1 gap-5 md:grid-cols-[316px_minmax(0,1fr)] lg:grid-cols-[348px_minmax(0,1fr)]">
           {/* Left: Vertical 9:16 Video Player + Lightweight Issue Marker Strip */}
-          <section className="xm-surface-card flex min-h-0 flex-col items-center justify-between overflow-y-auto p-4">
-            <div className={`relative flex w-full items-center justify-center transition-all ${tunerOpen ? 'min-h-[260px] shrink-0' : 'min-h-0 flex-1'}`}>
+          <section
+            className={`xm-surface-card flex min-h-0 flex-col items-center overflow-y-auto p-4 ${
+              tunerOpen ? 'justify-start' : 'justify-between'
+            }`}
+          >
+            <div
+              className={`relative flex w-full items-center justify-center transition-all ${
+                tunerOpen ? 'shrink-0' : 'min-h-0 flex-1'
+              }`}
+            >
               <div
                 ref={previewBoxRef}
                 className={`relative flex aspect-[9/16] max-w-full items-center justify-center overflow-hidden rounded-[16px] bg-[#111113] shadow-[0_10px_28px_-12px_rgba(0,0,0,0.35)] transition-all ${
-                  tunerOpen ? 'h-[370px]' : 'h-full max-h-[580px]'
+                  tunerOpen ? 'h-[min(286px,36vh)]' : 'h-full max-h-[580px]'
                 }`}
               >
                 {detail.active_video_file ? (
@@ -1346,17 +1495,12 @@ export function VideoReviewPage({
                 {/* 1:1 WYSIWYG Subtitle Position / Font / Size Preview Overlay */}
                 {styleOpen && !audioOnly && (
                   <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                    <div className="absolute top-2 inset-x-0 flex justify-center">
-                      <span className="rounded-full bg-black/75 px-2.5 py-0.5 text-[10px] font-medium text-amber-200 backdrop-blur-sm">
-                        新样式位置预览 · 点下方「¥0 重渲本条」后替换画面原字幕
-                      </span>
-                    </div>
                     <div
                       className="absolute inset-x-0 border-t border-dashed border-amber-300/60"
                       style={{ top: `${(1624 / 1920) * 100}%` }}
                     >
                       {styleTab === 'disclaimer' ? (
-                        <div className="mt-1 px-2 text-center leading-tight">
+                        <div className="mt-0.5 px-2 text-center leading-tight">
                           {discEnabled ? (
                             parseDiscLines().map((ln, idx) => (
                               <div
@@ -1368,15 +1512,17 @@ export function VideoReviewPage({
                               </div>
                             ))
                           ) : (
-                            <span className="inline-block rounded bg-black/75 px-1.5 py-0.5 text-[9.5px] text-emerald-300">
+                            <span className="inline-block rounded bg-black/75 px-1.5 py-0.5 text-[9px] text-emerald-300">
                               底部声明已关闭 · 重渲后彻底去掉
                             </span>
                           )}
                         </div>
                       ) : (
-                        <span className="ml-1.5 rounded bg-black/55 px-1 text-[9px] text-amber-200/90">
-                          底部声明线
-                        </span>
+                        <div className="flex justify-end pr-1.5">
+                          <span className="-mt-3.5 rounded bg-black/60 px-1 text-[8.5px] text-amber-200/90">
+                            底部声明线
+                          </span>
+                        </div>
                       )}
                     </div>
                     <div
@@ -1509,7 +1655,7 @@ export function VideoReviewPage({
                   setStyleOpen((v) => !v)
                   setMixOpen(false)
                 }}
-                title="调整字幕上下位置、字体与字号"
+                title="调整字幕上下位置、字体与底部 AI 声明小字"
                 className={`flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11.5px] font-medium transition ${
                   styleOpen
                     ? 'border-[#161618] bg-[#161618] text-white'
@@ -1517,7 +1663,7 @@ export function VideoReviewPage({
                 }`}
               >
                 <Type className="size-3.5" />
-                字幕
+                字幕/声明
               </button>
 
               <button
@@ -1848,13 +1994,57 @@ export function VideoReviewPage({
                 <span className="font-mono text-[11px] text-[#9c9ca5]">{activeVer}</span>
               </div>
               {softHints.length > 0 && (
-                <span
-                  title={softHints.join('\n')}
-                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800"
-                >
-                  <AlertCircle className="size-3" />
-                  {softHints.length} 处听感提醒
-                </span>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setHintsOpen((v) => !v)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
+                  >
+                    <AlertCircle className="size-3" />
+                    {softHints.length} 处听感提醒
+                  </button>
+                  {hintsOpen && (
+                    <div className="absolute top-7 right-0 z-30 w-72 rounded-2xl border border-black/[0.08] bg-white p-3 shadow-xl">
+                      <div className="mb-1.5 flex items-center justify-between text-[11.5px] font-semibold text-[#141416]">
+                        <span>听感自检提醒（点击可跳转试听）</span>
+                        <button
+                          type="button"
+                          onClick={() => setHintsOpen(false)}
+                          className="cursor-pointer text-[#71717a] hover:text-[#141416]"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
+                      <div className="space-y-1">
+                        {softHints.map((raw, idx) => {
+                          const h = humanizeAudioHint(raw)
+                          const paraObj =
+                            h.paraIdx && detail.voice_meta?.paragraphs
+                              ? detail.voice_meta.paragraphs[h.paraIdx - 1]
+                              : null
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                if (paraObj) seekTo(paraObj.start)
+                                setHintsOpen(false)
+                              }}
+                              className="flex w-full cursor-pointer items-start justify-between gap-2 rounded-xl bg-[#fafafa] px-2.5 py-1.5 text-left text-[11.5px] text-[#3f3f46] hover:bg-amber-50 hover:text-amber-950"
+                            >
+                              <span>{h.label}</span>
+                              {paraObj && (
+                                <span className="shrink-0 font-mono text-[10.5px] text-[#71717a]">
+                                  {fmtTime(paraObj.start)}
+                                </span>
+                              )}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 
@@ -2732,6 +2922,61 @@ export function VideoReviewPage({
           </section>
         </div>
       </div>
+
+      {/* Export Gate Modal when Pending Rework Drafts Exist (UX-06) */}
+      <AnimatePresence>
+        {exportDraftConfirmOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => !approvingExport && setExportDraftConfirmOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.16 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[440px] rounded-[22px] border border-black/[0.08] bg-white p-6 shadow-2xl"
+            >
+              <div className="flex items-start gap-3">
+                <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-700">
+                  <AlertCircle className="size-5" />
+                </div>
+                <div>
+                  <h3 className="text-[15px] font-semibold text-[#141416]">
+                    还有 {reworkItems.length} 条未提交的返工草稿
+                  </h3>
+                  <p className="mt-1 text-[12.5px] leading-relaxed text-[#52525b]">
+                    直接通过并导出当前 <strong>{activeVer}</strong> 不会包含草稿箱里未提交的修改；确认导出后将自动清空这些未提交草稿。
+                  </p>
+                </div>
+              </div>
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={approvingExport}
+                  onClick={() => setExportDraftConfirmOpen(false)}
+                  className="h-9 cursor-pointer rounded-full border border-black/[0.12] bg-white px-4 text-[12.5px] font-medium text-[#161618] hover:bg-[#f2f2f4]"
+                >
+                  返回提交返工
+                </button>
+                <button
+                  type="button"
+                  disabled={approvingExport}
+                  onClick={() => executeApproveAndExport(true)}
+                  className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
+                >
+                  {approvingExport && <Loader2 className="size-3.5 animate-spin" />}
+                  忽略草稿，导出 {activeVer}
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   )
 }
