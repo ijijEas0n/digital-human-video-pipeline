@@ -516,10 +516,18 @@ def test_server_api_capacity_estimate_and_audio_review_gate(tmp_path: pathlib.Pa
     runs_root.mkdir()
     monkeypatch.setattr(srv, "RUNS_ROOT", runs_root)
     monkeypatch.setattr(srv, "JOB_MANAGER", srv.StudioJobManager(runs_root))
+    monkeypatch.setenv("STUDIO_TRANSCRIPT_ROOTS", str(tmp_path))
 
-    # Prepare transcript + medium run
+    # Prepare transcript inside allowed root + medium run
     tr = tmp_path / "demo_live.txt"
     tr.write_text("\n".join(f"L{i} 北航计算机学院复试考核真实细则与科研论文准备建议。" for i in range(1, 150)), encoding="utf-8")
+
+    # Stub preflight for this mocked audio-review-gate plumbing test (separate tests verify real preflight blocking!)
+    monkeypatch.setattr(
+        srv,
+        "check_task_preflight",
+        lambda *a, **kw: {"ok": True, "ready": True, "blocking": [], "warnings": []},
+    )
 
     run_dir = runs_root / "b1" / "med_01"
     run_dir.mkdir(parents=True)

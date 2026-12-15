@@ -1,118 +1,62 @@
-# 数字人口播成片流水线（Digital Human Video Pipeline）
+# 数字人口播工作台（Digital Human Video Studio V1.1）
 
-面向保研 / 教育咨询垂类矩阵号的**竖屏数字人口播混剪批量生产体系**：基于真实主播直播转写提炼口播文案，结合近麦干声克隆 + FredTalk 清透播客母带、**4:6 固定结构稀疏对口型**、防重实拍空镜调度、竖屏品牌包装与 0 dB 无损混音避让 BGM，端到端产出可直接发布的 `1080×1920` 成片。
+面向保研 / 教育咨询垂类的**竖屏数字人口播成片独立工作台**：支持从直播文字稿或直播录屏音视频离线自动转写出发，经 AI 母料拆解、多角度衍生创作、人工审稿与成片审核双闸门、清透播客母带配音、离线词级字幕对齐、防重实拍空镜与结构化信息卡编排、稀疏锚点对口型与本地 0 dB 无损混音渲染，稳定产出可直接发布的 `1080×1920` **短（~75s）/ 中（2–3分）/ 长（4–6分）** 数字人口播成片。
 
----
-
-## 当前里程碑：v4 单条成片与清透播客声音标准已验收定版（2026-12-03）
-
-经过 `v1 → v4` 迭代与实测排雷，画面结构、清透播客声音标准与混音渲染链路均已锁定：
-
-| 指标 | v4 实测验收结果 | 说明 |
-|---|---|---|
-| 成片规格 | `1080×1920` / `25fps` / H.264 + AAC | `77.64s`，`41.94 MB`，音画同步差 `0.016s` |
-| 音色与母带 | `baoyan_xuejie_clean_v4` + FredTalk 清透母带 | 短视频贴麦干声重克、**严禁开 `voice_modify`**、语速 `1.08–1.10x`、`-14 LUFS` |
-| 混音验收 | RMS `-16.07 dB` / Peak `-0.94 dB` / `clips=0` | 修复 `render.py` 单声道转立体声 `-3dB` 衰减 bug（0dB 等增益展开）+ `-32dB` 侧链避让 BGM |
-| 画面比例 | 正文 **人像 35% : 空镜 65%（≈ 4:6）** | 固定 5 锚点短露脸（开场 + 3 论点 + 收尾），16 镜全屏直切零重复，底片轮换 |
-| 字幕对齐 | `faster-whisper small`（本地离线） | **~8.5s** 完成词级对齐，45 条字幕全部 ≤14 字、零重叠 |
-| 对口型策略 | RunningHub LatentSync 1.6（**稀疏 5 锚点**） | 仅处理 5 个露脸窗，单条花费 **~¥0.88**；支持单段局部补丁返工（仅 **¥0.22**） |
-| 本地渲染 | [pipeline/render/render.py](pipeline/render/render.py) | M5 实测 **33.9 fps**，77s 成片渲染仅需 **57s** |
-| 单条直接成本 | **≈ ¥1.03 / 条** | MiniMax 配音（~¥0.15）+ RunningHub 稀疏对口型（~¥0.88）+ 本地零成本渲染 |
+> **免命令行客户交付**：内置 [AGENTS.md](AGENTS.md) 运维规范与 [docs/CUSTOMER_AGENT_PROMPT.md](docs/CUSTOMER_AGENT_PROMPT.md) 提示词模板，非技术客户只需把仓库链接和提示词交给自己的 AI Agent，即可自动完成全新独立部署、无损升级、回滚与故障自检。
 
 ---
 
-## 批量化生产怎么跑（两段式防翻车架构）
+## V1.1.0 核心能力与实测基线
 
-为了防止批量生产中偶发的 TTS 抽风（假音劈叉/错读数字）导致对口型返工，批量化采用**两段式门控**：
+| 维度 | V1.1.0 实现与验收标准 |
+| --- | --- |
+| **三档时长成片** | **短片（~75s）**、**中视频（2–3 分钟，含信息卡与章节条）**、**长口播（4–6 分钟，分段并行渲染 + 多章导航）**，单条均输出 `1080×1920` / `25fps` / H.264 + AAC |
+| **双对口型引擎** | 支持在网页「设置」一键切换 **WaveSpeedAI**（默认推荐·几乎免排队，短片总费约 ¥2.5–2.7、中片约 ¥3.6–4.4、长片约 ¥7.5）与 **RunningHub**（低成本/V1.0 老客户兼容，短片约 ¥1.1–1.3；老客户升级自动保留） |
+| **音频与成片红线** | 近麦干声克隆 + FredTalk 清透母带（严禁 `voice_modify`）、`pan=stereo\|c0=c0\|c1=c0` 零衰减展开、`-32 dB` 侧链避让 BGM、实测 RMS `-15.5 ~ -15.2 dB` / 零削波 / 音画同步差 `0.000s` |
+| **新手 API 引导与安全** | 五家服务商（Atlas Cloud / DeepSeek / MiniMax 国内站 / WaveSpeedAI / RunningHub）均提供官方直达链接、3 步操作指引、防填错提示与 **「内存中免费验证通过后再保存」**（原子 `0600` 写入，失败绝不覆盖有效旧密钥） |
+| **本机能力实测门禁** | 安装与升级前自动执行真实 `faster-whisper small` 离线中文推理与 FFmpeg/简体中文字体/信息卡渲染实测；支持一键修复损坏模型缓存与生产前免费预检（未就绪提前拦截，绝不先锁稿或误扣费） |
+| **直播自动转录与多轮返工** | 支持上传 `.txt/.srt/.md/.vtt` 或 `.mp4/.mov/.m4a/.mp3` 自动离线转录去重；成片审核支持 `@` 精准改词、3 级改动范围选择、局部低成本返工、字幕/底部 AI 声明/双轨实时混音 ¥0 重渲与失败自动回滚 |
+| **程序与数据分离 + 无损升级** | 独立安装于 `~/DigitalHumanStudio/`（`app/` 程序与 `data/` 客户数据彻底分离），强制 `.sha256` 校验、全任务活跃拦截、`0600` 无密钥元数据备份、候选 venv 隔离与事务级失败回滚 |
 
-1. **Phase A（全批配音 + 自动音频体检｜10 条约 2 分钟 / ¥1.5）**：
-   - 批量生成 `script.json` → 过发音词典（`985→九八五` 等）→ MiniMax + FredTalk 母带 → 离线 Whisper 回译校字 + 高频尖峰/响度自动扫描 → 人工 2 分钟快速过审声音（不满意单段秒重抽）。
-2. **Phase B（无人值守防重调度 + 对口型 + 渲染｜10 条约 65 分钟 / ¥8.8）**：
-   - 底片轮换（`base01~06`）+ 空镜冷却防重（`broll_usage.json`，连续 3 条不撞主镜）→ RunningHub 2 并发稀疏对口型（断点续跑 + 预算熔断）→ `render.py` 批量渲染 → 自动质检并生成一屏审片页 `batch_review.html`。
-
-> 详细方法论、每个阶段实际运行的脚本/API/输入输出清单见：
-> - **`pipeline/v4/` 使用手册与工作台对接协议**：[docs/pipeline_v4_usage.md](docs/pipeline_v4_usage.md)
-> - 批量化架构与执行清单：[成片流水线规划.md](成片流水线规划.md)
-> - 声音克隆、母带与混音定版标准：[docs/audio_standard.md](docs/audio_standard.md)
-
----
-
-## 2D 可视化流水线工作台（`studio/`）
-
-复用极简黑白灰 Craft 悬浮框架，将 6 步生产流水线以 **2D 点阵节点矩阵** 呈现，每个节点可点击进入右侧抽屉直接编辑、试听、换镜、单段重算和验收（所有接口统一走 `/api/video/*`，可直接并入上层主工作台）：
-
-```bash
-# 一键启动后端 (:8790) + 前端 (:5174)
-bash studio/start.sh
-# 打开 http://127.0.0.1:5174
-```
-
-- **2D 流水线画布**：每条视频一行，横向箭头串联 `01 选题 → 02 稿件 → 03 配音 → 04 空镜 → 05 对口型 → 06 成片`，实时展示状态、关键指标与累计费用；
-- **复用素材库**：缩略图浏览与搜索，支持上传新视频/图片自动走 `deepseek-flash` 看图体检打标入库；
-- **直播选题矿**：选择直播转写 `normalized.txt` 一键挖选题，勾选推入流水线。
+> **平台实测边界说明**：V1.1.0 已在 **Apple Silicon (arm64) macOS** 上完成独立安装、离线 Whisper 推理、本地渲染与 `v1.0.1 → v1.1.0` 升级回滚实机验收；Intel Mac 与较旧 macOS 遵循标准 Python 3.11–3.12 预编译轮子与 Homebrew FFmpeg 路径，但本版本尚未在物理 Intel Mac 上做实机验证。
 
 ---
 
-## 仓库目录结构
+## 快速入口
+
+- **客户 / AI Agent 首次安装与日常运维**：见 [AGENTS.md](AGENTS.md) 与 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **复制给客户 AI Agent 的安装 / 升级提示词**：见 [docs/CUSTOMER_AGENT_PROMPT.md](docs/CUSTOMER_AGENT_PROMPT.md)
+- **客户图文使用指南**：见 [docs/CUSTOMER_GUIDE.pdf](docs/CUSTOMER_GUIDE.pdf)（源文件 [docs/customer_guide.html](docs/customer_guide.html)）
+- **音频与成片质量红线标准**：见 [docs/audio_standard.md](docs/audio_standard.md)
+- **开发模式本地启动**（仅面向仓库开发者）：
+  ```bash
+  bash studio/start.sh
+  # 后端 API :8790 + 前端开发服 :5174（独立 Release 包内置预构建前端，单端口 :8790 运行）
+  ```
+
+---
+
+## 仓库核心目录
 
 ```text
 .
-├── README.md                            # 项目总览与 v4 定版指标
-├── 成片流水线规划.md                      # v1→v4 复盘、两段式批量化架构与实际运行清单
-├── configs/
-│   ├── account_baoyan.json              # 账号模板配置（底片轮换池/空镜库/BGM/4:6结构/禁词）
-│   ├── script_examples.json             # 金牌口播范文库（4 篇 Few-Shot 标杆稿，可持续沉淀）
-│   └── voice_preset.json                # 定版 v4 清透播客声音、母带滤镜、混音与发音规范
-├── docs/
-│   ├── pipeline_v4_usage.md             # v4 批量流水线使用手册与工作台 state.json 协议
-│   ├── audio_standard.md                # v4 声音克隆/清透母带/0dB混音标准与排雷记录
-│   ├── avatar_base_clips.md             # 数字人底片筛选与声音采集记录
-│   ├── broll_library.md                 # 高校实拍 + AI 补位空镜库建设报告
-│   ├── format_notes.md                  # 参考样片结构与节奏拆解
-│   └── render_spec.md                   # render.py 渲染器与 timeline.json 协议说明
-├── batches/
-│   └── zb7_batch01/                     # 首批待产选题库与已写好的前 3 条 4:6 标准口播稿
-│       ├── 选题审核表.md
-│       └── 前三条口播稿审核.md
-├── studio/                              # ★ 2D 节点流水线可视化工作台（FastAPI :8790 + React :5174）
-│   ├── server.py                        # /api/video/* 后端服务、异步任务队列、媒体流与缩略图缓存
-│   ├── start.sh                         # 一键后台启动脚本
-│   └── web/                             # React 19 + Tailwind v4 Monochrome Craft 前端
+├── VERSION                              # 当前版本号（1.1.0）
+├── AGENTS.md                            # 客户 AI Agent 运维与升级标准 SOP
+├── deploy/                              # 独立安装、启动/停止、能力自检、无损升级与白名单打包
+│   ├── _env.sh                          # 统一 PATH 与无 python3 路径 bootstrap
+│   ├── install.sh                       # 独立安装（Python 3.11–3.12 隔离 venv + 离线模型 + 能力门禁）
+│   ├── start.sh / stop.sh               # 安全启停与全任务拦截
+│   ├── doctor.py                        # 分层诊断（--fast / --full / --runtime-gate / --repair）
+│   ├── update.py                        # 免 403 拉取、SHA256 校验、事务升级与完整回滚
+│   ├── migrate_data.py                  # 无损数据迁移（保留 RunningHub、抢救金牌范文、收紧备份权限）
+│   ├── build_release_bundle.sh          # 严格白名单 Release 打包与零泄露审计门禁
+│   └── fixtures/selftest_zh.wav         # 离线 Whisper 中文推理自检样本
+├── studio/                              # 工作台后端（FastAPI :8790）与极简前端（React 19 + Tailwind v4）
 ├── pipeline/
-│   ├── render/
-│   │   └── render.py                    # 竖屏包装渲染器（已修复连续空镜透脸与单声道 -3dB bug）
-│   ├── v4/                              # ★ 正式 v4 批量化 & 工作台友好状态机流水线
-│   │   ├── common.py                    # 配置加载、state.json 状态机、TTS 规范化、声学体检
-│   │   ├── deepseek_client.py           # DeepSeek API 客户端（全链路默认 deepseek-flash 文本+看图）
-│   │   ├── step_script_gen.py           # Step 1-2：直播挖选题 + 三段式防 AI 味 4:6 出稿器
-│   │   ├── step_audio.py                # Phase A：MiniMax + FredTalk 母带 + Whisper + 音频体检
-│   │   ├── whisper_align.py             # 离线 faster-whisper small 词级字幕对齐 worker
-│   │   ├── broll_manager.py             # 素材库整合 + deepseek-flash 看图体检入库 + 跨视频防重调度
-│   │   ├── step_lipsync.py              # Phase B-1：底片轮换 + 稀疏 5 锚点对口型 + 单段补丁
-│   │   ├── step_render.py               # Phase B-2：0dB 混音渲染 + 自动验收 + 12 帧接触表
-│   │   ├── review_builder.py            # 生成一屏静态批量审片页 batch_review.html
-│   │   ├── import_md_batch.py           # Markdown 审定稿件批量转 script.json
-│   │   ├── run_one.py                   # 单条按步骤/Phase/单段补丁统一 CLI
-│   │   └── run_batch.py                 # 批量两段式调度（断点续跑 + 预算熔断 + 审片页）
-│   └── v3/                              # 早期单条原型脚本（留档参考）
-├── scripts/
-│   ├── scan_clean_segments.py           # 直播原片正脸干净片段扫描
-│   └── remove_title.py                  # 底片顶部原字幕去除
-└── examples/
-    └── v3_sample/                       # 首条成片完整数据样本（script/timeline/verify）
+│   ├── render/                          # 1080×1920 竖屏包装、简体中文字体动态发现与结构化信息卡渲染
+│   └── v4/                              # 核心生产、返工、离线对齐、环境就绪与服务商核验模块
+├── configs/                             # 账号结构模板、金牌范文基准、红线音频规范与工作台默认配置
+├── scripts/                             # 授权素材包导出/导入（asset_pack.py）、MiniMax 音色克隆等工具
+├── docs/                                # 部署手册、客户指南 PDF、Agent 提示词与音频/渲染规范
+└── tests/                               # 自动化回归测试套件（V1.0 部署 / V5 多时长 / 返工 / V1.1 加固）
 ```
-
-> 注：视频底片、空镜素材库、BGM、字体、模型权重及成片 MP4 体积较大且含业务素材，均通过 `.gitignore` 排除在仓库外，存放于本地 `~/dsh_cache/` 与 `~/Desktop/数字人底片_去字/`。
-
----
-
-## 本地运行依赖与密钥
-
-- **Python 环境**：
-  - 主渲染/调度环境：`~/dsh_cache/.venv`（OpenCV、Pillow、NumPy、MediaPipe 等）
-  - 语音对齐环境：`~/dsh_cache/.venv_audio`（`faster-whisper`，离线加载本地 `small` 权重）
-- **外部工具**：`ffmpeg` / `ffprobe`、`curl`
-- **密钥配置（不入库）**：
-  - `~/.config/minimax/.env` → `MINIMAX_API_KEY`
-  - `~/.config/runninghub/.env` → `RUNNINGHUB_API_KEY`
-  - 自动出稿将接入 DeepSeek API Key
