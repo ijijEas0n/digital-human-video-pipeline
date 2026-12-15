@@ -29,10 +29,12 @@ from .step_lipsync import run_lipsync_step
 from .step_render import run_render_step
 from .step_script_gen import (
     _extract_transcript_excerpt,
+    extract_merged_evidence,
     generate_script_three_stage,
     mine_topics_from_transcript,
 )
-from .runtime_paths import get_pools_dir
+from .script_structure import get_tier_spec, normalize_duration_tier
+from .runtime_paths import get_pools_dir, get_runs_root
 from .studio_config import get_transcript_roots, load_studio_settings
 from .version_store import snapshot_current_to_version
 
@@ -147,10 +149,71 @@ def save_cached_derivative_angles(
     return p
 
 
-def _validate_transcript_path(transcript_path: pathlib.Path) -> pathlib.Path:
-    tpath = transcript_path.resolve()
+def list_registered_transcript_paths(runs_root: pathlib.Path | None = None) -> set[pathlib.Path]:
+    """Return resolved transcript paths already trusted via existing pools or run history.
+
+    This guarantees historical tasks and cached mother-topic pools continue working
+    seamlessly even after external personal paths are removed from default transcript_roots,
+    without modifying any stored path hashes or breaking mother-topic grouping.
+    """
+    registered: set[pathlib.Path] = set()
+    pdir = _pools_dir()
+    if pdir.is_dir():
+        for pf in pdir.glob("*.json"):
+            try:
+                doc = json.loads(pf.read_text(encoding="utf-8"))
+                raw_tp = doc.get("transcript_path") if isinstance(doc, dict) else None
+                if raw_tp:
+                    tp = pathlib.Path(str(raw_tp)).expanduser().resolve()
+                    if tp.is_file():
+                        registered.add(tp)
+            except Exception:
+                continue
+
+    rroot = (runs_root or get_runs_root()).resolve()
+    if rroot.is_dir():
+        for sp in rroot.rglob("state.json"):
+            try:
+                st = read_state_readonly(sp.parent) or {}
+                src = st.get("source") or {}
+                raw_tp = src.get("transcript_path")
+                if raw_tp:
+                    tp = pathlib.Path(str(raw_tp)).expanduser().resolve()
+                    if tp.is_file():
+                        registered.add(tp)
+            except Exception:
+                continue
+    return registered
+
+
+def is_allowed_transcript_path(
+    transcript_path: pathlib.Path,
+    runs_root: pathlib.Path | None = None,
+) -> bool:
+    """Check whether transcript_path is an existing file inside allowed roots or registered history."""
+    try:
+        tpath = transcript_path.expanduser().resolve()
+    except Exception:
+        return False
+    if not tpath.is_file():
+        return False
     roots = [r.resolve() for r in get_transcript_roots()]
-    if not tpath.is_file() or not any(str(tpath).startswith(str(r)) for r in roots):
+    for r in roots:
+        try:
+            if tpath.is_relative_to(r):
+                return True
+        except Exception:
+            if str(tpath).startswith(str(r)):
+                return True
+    return tpath in list_registered_transcript_paths(runs_root=runs_root)
+
+
+def _validate_transcript_path(
+    transcript_path: pathlib.Path,
+    runs_root: pathlib.Path | None = None,
+) -> pathlib.Path:
+    tpath = transcript_path.expanduser().resolve()
+    if not is_allowed_transcript_path(tpath, runs_root=runs_root):
         raise ValueError("所选直播文字稿不在允许的本地目录中或文件不存在")
     if len(tpath.read_text(encoding="utf-8", errors="ignore").strip()) < 200:
         raise ValueError("所选直播文字稿内容过短，无法提取有效原话依据")
@@ -294,6 +357,8 @@ class StudioJobManager:
         run_dir: pathlib.Path,
         idempotency_key: str,
         force: bool = False,
+        pause_after_audio: bool = False,
+        resume_from_audio: bool = False,
     ) -> dict[str, Any]:
         """Submit background auto-produce job (only after script review approval & lock!)."""
         st = read_state_readonly(run_dir)
@@ -317,7 +382,9 @@ class StudioJobManager:
                 "run_id": run_id,
                 "status": "queued",
                 "stage": "queued",
-                "progress_label": "排队等待制作",
+                "progress_label": "排队等待继续制作" if resume_from_audio else "排队等待制作",
+                "pause_after_audio": bool(pause_after_audio),
+                "resume_from_audio": bool(resume_from_audio),
                 "pid": os.getpid(),
                 "idempotency_key": idempotency_key,
                 "started_at": utc_now_iso(),
@@ -351,16 +418,41 @@ class StudioJobManager:
             with self._sem:
                 profile = load_profile()
                 try:
-                    _set_run_stage("audio", "正在配音与音频质检")
-                    run_audio_step(run_dir, profile, force=force, auto_heal=True)
+                    if not resume_from_audio:
+                        _set_run_stage("audio", "正在配音与音频质检")
+                        run_audio_step(run_dir, profile, force=force, auto_heal=True)
 
-                    _set_run_stage("broll", "正在匹配实拍画面")
+                    if pause_after_audio and not resume_from_audio:
+                        def _pause_mut(s: dict[str, Any]) -> None:
+                            s["review_status"] = "audio_review_pending"
+                            s["active_job"] = None
+                            s["error_info"] = None
+
+                        update_state_atomic(run_dir, _pause_mut)
+                        self._update_job(
+                            job_id,
+                            status="done",
+                            stage="audio_review_pending",
+                            progress_label="配音与质检已完成，等待试听确认后继续做口型",
+                            finished_at=utc_now_iso(),
+                        )
+                        return
+
+                    _set_run_stage("broll", "正在匹配实拍画面与信息卡轨道")
                     run_broll_step(run_dir, profile, commit_usage=True, force=force)
 
-                    _set_run_stage("lipsync", "正在生成人物露脸口型")
-                    run_lipsync_step(run_dir, profile, force=force)
+                    def _on_lipsync_prog(done_n: int, total_n: int, seg_id: str | None) -> None:
+                        lbl = (
+                            f"正在生成人物露脸口型（{done_n}/{total_n} 段）"
+                            if total_n > 0
+                            else "正在生成人物露脸口型"
+                        )
+                        _set_run_stage("lipsync", lbl)
 
-                    _set_run_stage("render", "正在合成成片并做全片校验")
+                    _set_run_stage("lipsync", "正在生成人物露脸口型")
+                    run_lipsync_step(run_dir, profile, force=force, progress_cb=_on_lipsync_prog)
+
+                    _set_run_stage("render", "正在分段并行合成成片并做全片校验")
                     verify = run_render_step(run_dir, profile, export_dir=None, force=True)
                     if not verify.get("pass"):
                         raise RuntimeError(f"全片校验未通过：{'; '.join(verify.get('hard_warnings') or [])}")
@@ -564,7 +656,7 @@ class StudioJobManager:
         idempotency_key: str,
     ) -> dict[str, Any]:
         """Analyze a livestream transcript adaptively into a persistent mother-topic pool (no script writing yet)."""
-        tpath = _validate_transcript_path(transcript_path)
+        tpath = _validate_transcript_path(transcript_path, runs_root=self.runs_root)
 
         with self._lock:
             # Reuse in-flight analyze job for the same transcript
@@ -698,67 +790,118 @@ class StudioJobManager:
         selected_items: list[dict[str, Any]] | None = None,
         existing_angles_by_topic: dict[str, list[str]] | None = None,
         existing_max_variant_by_topic: dict[str, int] | None = None,
+        duration_tier: str = "short",
+        merge_mode: bool = False,
+        merge_title: str | None = None,
     ) -> dict[str, Any]:
-        """Generate scripts into review queue from user-picked mother topics or chosen derivative angles."""
-        tpath = _validate_transcript_path(transcript_path)
+        """Generate scripts (short/medium/long, single or multi-mother merged) into review queue."""
+        tpath = _validate_transcript_path(transcript_path, runs_root=self.runs_root)
+        tier = normalize_duration_tier(duration_tier)
 
-        # Normalize user-picked mother topics & explicitly chosen derivative angles (or legacy count fallback)
+        # Normalize user-picked mother topics & explicitly chosen derivative angles (or merged long-form topic)
         expanded_plan: list[dict[str, Any]] | None = None
         if selected_items is not None:
-            expanded_plan = []
-            for idx, item in enumerate(selected_items, start=1):
-                if not isinstance(item, dict):
-                    continue
-                topic_data = item.get("topic") if isinstance(item.get("topic"), dict) else item
-                custom_angle = str(item.get("custom_angle") or "").strip()
-                mother_id = str(topic_data.get("topic_id") or f"topic_{idx:02d}").strip()
-                prior_angles = list((existing_angles_by_topic or {}).get(mother_id) or [])
-                prior_count = len(prior_angles)
-                prior_max_var = int((existing_max_variant_by_topic or {}).get(mother_id) or prior_count)
-                base_variant = max(prior_count, prior_max_var)
+            if merge_mode and len(selected_items) >= 2:
+                raw_topics = [
+                    (it.get("topic") if isinstance(it.get("topic"), dict) else it)
+                    for it in selected_items
+                    if isinstance(it, dict)
+                ]
+                _, merged_ranges, _ = extract_merged_evidence(tpath, raw_topics)
+                mother_ids = [str(t.get("topic_id") or f"topic_{i:02d}").strip() for i, t in enumerate(raw_topics, start=1)]
+                mother_names = [
+                    str(t.get("topic_name") or f"{t.get('title_line1', '')} {t.get('title_line2', '')}".strip() or mid)
+                    for t, mid in zip(raw_topics, mother_ids)
+                ]
+                merged_points: list[str] = []
+                for t in raw_topics:
+                    for cp in (t.get("core_points") or []):
+                        s_cp = str(cp).strip()
+                        if s_cp and s_cp not in merged_points:
+                            merged_points.append(s_cp)
+                joined_name = (merge_title or "").strip() or " + ".join(mother_names[:3])
+                if len(mother_names) > 3 and not merge_title:
+                    joined_name += f" 等{len(mother_names)}个母料"
+                merged_topic = {
+                    "topic_id": "merged_" + "_".join(mother_ids[:3])[:28],
+                    "topic_name": joined_name[:40],
+                    "title_line1": str(raw_topics[0].get("title_line1") or joined_name[:11]),
+                    "title_line2": str(raw_topics[0].get("title_line2") or "深度拆解完整路径"),
+                    "hook": str(raw_topics[0].get("hook") or ""),
+                    "core_points": merged_points[:12],
+                    "audience": str(raw_topics[0].get("audience") or ""),
+                    "line_ranges": [list(p) for p in merged_ranges],
+                    "merged_mother_ids": mother_ids,
+                    "merged_mother_titles": mother_names,
+                }
+                expanded_plan = [{
+                    "topic": merged_topic,
+                    "mother_topic_id": merged_topic["topic_id"],
+                    "variant_index": 1,
+                    "is_multi_variant": False,
+                    "angle_name": "多母料专题合写",
+                    "angle_desc": "",
+                    "duration_tier": tier,
+                    "merged_mothers": [{"topic_id": mid, "title": mtitle} for mid, mtitle in zip(mother_ids, mother_names)],
+                }]
+            else:
+                expanded_plan = []
+                for idx, item in enumerate(selected_items, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    topic_data = item.get("topic") if isinstance(item.get("topic"), dict) else item
+                    item_tier = normalize_duration_tier(item.get("duration_tier") or tier)
+                    custom_angle = str(item.get("custom_angle") or "").strip()
+                    mother_id = str(topic_data.get("topic_id") or f"topic_{idx:02d}").strip()
+                    prior_angles = list((existing_angles_by_topic or {}).get(mother_id) or [])
+                    prior_count = len(prior_angles)
+                    prior_max_var = int((existing_max_variant_by_topic or {}).get(mother_id) or prior_count)
+                    base_variant = max(prior_count, prior_max_var)
 
-                raw_selected_angles = item.get("selected_angles")
-                if isinstance(raw_selected_angles, list) and len(raw_selected_angles) > 0:
-                    for v_i, ang in enumerate(raw_selected_angles[:12]):
-                        if not isinstance(ang, dict):
-                            continue
-                        angle_name = str(ang.get("name") or "").strip()
-                        if not angle_name:
-                            continue
-                        angle_desc = str(ang.get("description") or "").strip()
-                        hook_preview = str(ang.get("hook_preview") or "").strip()
-                        if not angle_desc:
-                            angle_desc = (
-                                f"严格围绕「{angle_name}」这一差异化切入视角重组直播原话，"
-                                "更换全新标题与前3秒钩子，严禁与已有分档撞稿。"
-                            )
-                        parts = [angle_desc]
-                        if hook_preview:
-                            parts.append(f"参考开场切口：{hook_preview}")
-                        if custom_angle:
-                            parts.append(f"额外侧重：{custom_angle}")
-                        expanded_plan.append({
-                            "topic": topic_data,
-                            "mother_topic_id": mother_id,
-                            "variant_index": base_variant + v_i + 1,
-                            "is_multi_variant": True,
-                            "angle_name": angle_name,
-                            "angle_desc": "；".join(parts),
-                        })
-                else:
-                    cnt = max(1, min(12, int(item.get("count") or 1)))
-                    for v_i in range(cnt):
-                        global_var_idx = base_variant + v_i  # 0-based total variant index for this mother topic
-                        angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
-                        full_angle_desc = f"{angle_desc}（额外侧重：{custom_angle}）" if custom_angle else angle_desc
-                        expanded_plan.append({
-                            "topic": topic_data,
-                            "mother_topic_id": mother_id,
-                            "variant_index": global_var_idx + 1,
-                            "is_multi_variant": cnt > 1 or prior_count > 0,
-                            "angle_name": angle_name,
-                            "angle_desc": full_angle_desc,
-                        })
+                    raw_selected_angles = item.get("selected_angles")
+                    if isinstance(raw_selected_angles, list) and len(raw_selected_angles) > 0:
+                        for v_i, ang in enumerate(raw_selected_angles[:12]):
+                            if not isinstance(ang, dict):
+                                continue
+                            angle_name = str(ang.get("name") or "").strip()
+                            if not angle_name:
+                                continue
+                            angle_desc = str(ang.get("description") or "").strip()
+                            hook_preview = str(ang.get("hook_preview") or "").strip()
+                            if not angle_desc:
+                                angle_desc = (
+                                    f"严格围绕「{angle_name}」这一差异化切入视角重组直播原话，"
+                                    "更换全新标题与前3秒钩子，严禁与已有分档撞稿。"
+                                )
+                            parts = [angle_desc]
+                            if hook_preview:
+                                parts.append(f"参考开场切口：{hook_preview}")
+                            if custom_angle:
+                                parts.append(f"额外侧重：{custom_angle}")
+                            expanded_plan.append({
+                                "topic": topic_data,
+                                "mother_topic_id": mother_id,
+                                "variant_index": base_variant + v_i + 1,
+                                "is_multi_variant": True,
+                                "angle_name": angle_name,
+                                "angle_desc": "；".join(parts),
+                                "duration_tier": item_tier,
+                            })
+                    else:
+                        cnt = max(1, min(12, int(item.get("count") or 1)))
+                        for v_i in range(cnt):
+                            global_var_idx = base_variant + v_i
+                            angle_name, angle_desc = VARIANT_ANGLES[global_var_idx % len(VARIANT_ANGLES)]
+                            full_angle_desc = f"{angle_desc}（额外侧重：{custom_angle}）" if custom_angle else angle_desc
+                            expanded_plan.append({
+                                "topic": topic_data,
+                                "mother_topic_id": mother_id,
+                                "variant_index": global_var_idx + 1,
+                                "is_multi_variant": cnt > 1 or prior_count > 0,
+                                "angle_name": angle_name,
+                                "angle_desc": full_angle_desc,
+                                "duration_tier": item_tier,
+                            })
             if not expanded_plan:
                 raise ValueError("请至少勾选 1 个切入角度或原始母料再开始写稿")
             effective_total = len(expanded_plan)
@@ -848,6 +991,8 @@ class StudioJobManager:
                         is_multi = bool(w["is_multi_variant"])
                         angle_name = str(w.get("angle_name") or "")
                         angle_desc = str(w.get("angle_desc") or "")
+                        item_tier = normalize_duration_tier(w.get("duration_tier") or tier)
+                        tier_label = get_tier_spec(item_tier, profile)["label"]
 
                         base_slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", str(mother_id or f"topic_{idx:02d}")).strip("_")
                         base_slug = re.sub(r"_+", "_", base_slug)[:24].strip("_") or f"topic_{idx:02d}"
@@ -871,17 +1016,21 @@ class StudioJobManager:
                             "transcript_path": str(tpath),
                             "live_name": tpath.parent.name,
                             "batch_id": batch_id,
+                            "duration_tier": item_tier,
                             "line_ranges": [list(p) for p in valid_pairs],
                             "mother_topic_id": mother_id,
                             "mother_title": mother_title,
+                            "merged_mothers": w.get("merged_mothers") or [],
                             "variant_index": var_idx,
                             "variant_angle": angle_name if is_multi else None,
                         }
                         brief = f"{t.get('title_line1', '')} / {t.get('title_line2', '')}\n钩子：{t.get('hook', '')}\n要点：{'；'.join(t.get('core_points') or [])}"
                         topic_obj = {
                             "topic_id": run_dir.name,
+                            "duration_tier": item_tier,
                             "mother_topic_id": mother_id,
                             "mother_title": mother_title,
+                            "merged_mothers": w.get("merged_mothers") or [],
                             "variant_index": var_idx,
                             "variant_angle": angle_name if is_multi else None,
                             "title_line1": t.get("title_line1", ""),
@@ -903,7 +1052,7 @@ class StudioJobManager:
                             source=source_meta,
                             is_archived=False,
                         )
-                        angle_hint = f"（第 {var_idx} 创·{angle_name}）" if is_multi else ""
+                        angle_hint = f"（第 {var_idx} 创·{angle_name}）" if is_multi else f"（{tier_label}）"
                         self._update_job(
                             job_id,
                             stage="writing",
@@ -911,7 +1060,6 @@ class StudioJobManager:
                         )
 
                         if len(evidence.strip()) < 30:
-                            # Never fabricate evidence!
                             def _no_ev(s: dict[str, Any]) -> None:
                                 s["review_status"] = "failed"
                                 s["error_info"] = {
@@ -937,6 +1085,7 @@ class StudioJobManager:
                                 profile=profile,
                                 variation_directive=(f"{angle_name}：{angle_desc}" if is_multi else None),
                                 existing_angles=(prior_list if prior_list else None),
+                                duration_tier=item_tier,
                             )
                             # Record newly generated angle so subsequent derivatives of the same mother topic diverge cleanly
                             gen_t = script.get("title_recommended") or {}

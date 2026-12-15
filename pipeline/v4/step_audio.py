@@ -27,6 +27,7 @@ from .common import (
     validate_script_dict,
 )
 from .runtime_paths import get_hf_cache_dir, require_provider_key
+from .script_structure import resolve_script_structure
 from .studio_config import load_studio_settings
 
 WHISPER_ALIGN_SCRIPT = pathlib.Path(__file__).resolve().parent / "whisper_align.py"
@@ -327,6 +328,21 @@ def build_audio_qa(run_dir: pathlib.Path, voice_meta: dict[str, Any], aligned: d
             "status": "fail" if p_hard else ("soft_warn" if p_soft else "ok"),
         })
 
+    # Cross-paragraph loudness consistency check for multi-paragraph / long videos (soft hint only)
+    for idx in range(1, len(para_results)):
+        prev_p = para_results[idx - 1]
+        cur_p = para_results[idx]
+        prev_rms = float((prev_p.get("metrics") or {}).get("rms_db", -15.5))
+        cur_rms = float((cur_p.get("metrics") or {}).get("rms_db", -15.5))
+        diff_db = abs(cur_rms - prev_rms)
+        if diff_db > 1.8:
+            hint = f"{cur_p['para_id']}: 与上段响度差异偏大 (Δ{diff_db:.1f}dB: {prev_rms}dB → {cur_rms}dB，建议成片复核衔接)"
+            soft_hints.append(hint)
+            cur_p["soft_hints"].append(hint)
+            cur_p["warnings"].append(hint)
+            if cur_p["status"] == "ok":
+                cur_p["status"] = "soft_warn"
+
     voice_metrics = analyze_wav_metrics(run_dir / "voice.wav")
     if voice_metrics.get("clips", 0) > 0:
         hard_defects.append(f"voice.wav: 全片配音削波 clips={voice_metrics['clips']}")
@@ -386,7 +402,8 @@ def run_audio_step(
     pron_map = dict(voice_preset.get("tts_pronunciation_map", {}))
     if pron_overrides:
         pron_map.update(pron_overrides)
-    para_specs = profile["structure"]["paragraphs"]
+    struct_resolved = resolve_script_structure(script, profile)
+    para_specs = struct_resolved["paragraphs"]
     seg_by_id = {s["id"]: s for s in script["segments"]}
     para_gap_sec = float(voice_preset.get("para_gap_sec", 0.16))
     script_hash = compute_script_hash(script)
@@ -435,6 +452,7 @@ def run_audio_step(
         def _assemble_and_align(target_synth: set[int]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
             nonlocal cum_chars
             records = []
+            n_paras = len(para_texts)
             for idx, p in enumerate(para_texts, start=1):
                 pid = p["para_id"]
                 raw_wav = segs_dir / f"{pid}_raw.wav"
@@ -443,7 +461,7 @@ def run_audio_step(
                 if need_synth:
                     rec = synth_paragraph_minimax(api_key, voice_preset, p["tts_text"], float(p["speed"]), raw_wav, mas_wav)
                     cum_chars += rec["usage_characters"]
-                    print(f"  [TTS {idx}/5] {pid} (sp={p['speed']}): {rec['duration']:.2f}s ({rec['usage_characters']} chars)", flush=True)
+                    print(f"  [TTS {idx}/{n_paras}] {pid} (sp={p['speed']}): {rec['duration']:.2f}s ({rec['usage_characters']} chars)", flush=True)
                 else:
                     with wave.open(str(mas_wav), "rb") as wf:
                         wch, wsw, wrate, wnf = wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()
@@ -456,10 +474,10 @@ def run_audio_step(
                         "duration": round(wnf / float(wrate), 4),
                         "usage_characters": 0,
                     }
-                    print(f"  [TTS {idx}/5] {pid} reused ({rec['duration']:.2f}s)", flush=True)
+                    print(f"  [TTS {idx}/{n_paras}] {pid} reused ({rec['duration']:.2f}s)", flush=True)
 
                 # Deterministic time-lock when re-rolling paragraph(s) on an existing timeline
-                if lock_downstream and (idx in target_synth) and prev_meta and idx < len(para_texts):
+                if lock_downstream and (idx in target_synth) and prev_meta and idx < len(para_texts) and idx < len(prev_meta.get("paragraphs") or []):
                     next_start_sec = float(prev_meta["paragraphs"][idx]["start"])
                     cur_start_sec = float(prev_meta["paragraphs"][idx - 1]["start"])
                     slot_frames = int(round((next_start_sec - cur_start_sec) * rec["framerate"]))
@@ -495,6 +513,7 @@ def run_audio_step(
                     en = cur_frame / float(sr)
                     para_timeline.append({
                         "para_id": rec["para_id"],
+                        "chapter_id": rec.get("chapter_id"),
                         "seg_ids": rec["seg_ids"],
                         "speed": rec["speed"],
                         "start": round(st, 4),
@@ -507,7 +526,7 @@ def run_audio_step(
                         gf = default_gap_frames
                         pid_cur = rec["para_id"]
                         tl_cur = time_lock_reports.get(pid_cur)
-                        if lock_downstream and prev_meta and (tl_cur is None or tl_cur.get("locked")):
+                        if lock_downstream and prev_meta and (i + 1) < len(prev_meta.get("paragraphs") or []) and (tl_cur is None or tl_cur.get("locked")):
                             target_next = int(round(float(prev_meta["paragraphs"][i + 1]["start"]) * sr))
                             if target_next - cur_frame >= int(0.06 * sr):
                                 gf = target_next - cur_frame
@@ -518,6 +537,7 @@ def run_audio_step(
             vmeta = {
                 "voice_wav": str(voice_wav),
                 "script_hash": script_hash,
+                "duration_tier": struct_resolved["duration_tier"],
                 "total_duration": round(total_dur, 4),
                 "para_gap_sec": para_gap_sec,
                 "total_usage_characters": cum_chars,
@@ -537,12 +557,23 @@ def run_audio_step(
             env.setdefault("HF_HUB_OFFLINE", "1")
             env.pop("ALL_PROXY", None)
             env.pop("all_proxy", None)
-            subprocess.run([whisper_py, "-u", str(WHISPER_ALIGN_SCRIPT), "--run-dir", str(run_dir)], check=True, env=env)
+            whisper_cmd = [whisper_py, "-u", str(WHISPER_ALIGN_SCRIPT), "--run-dir", str(run_dir)]
+            # Incremental per-paragraph Whisper alignment for fast rework on long videos when prior cache exists
+            if (
+                target_synth
+                and len(target_synth) < len(para_texts)
+                and aligned_path.is_file()
+                and (run_dir / "whisper_words.json").is_file()
+                and prev_meta is not None
+                and len(prev_meta.get("paragraphs") or []) == len(para_texts)
+            ):
+                whisper_cmd += ["--only-paras", ",".join(str(i) for i in sorted(target_synth))]
+            subprocess.run(whisper_cmd, check=True, env=env)
             aligned_doc = json.loads(aligned_path.read_text(encoding="utf-8"))
             qa_doc = build_audio_qa(run_dir, vmeta, aligned_doc)
             return vmeta, aligned_doc, qa_doc
 
-        initial_targets = reroll_set if reroll_set else ({1, 2, 3, 4, 5} if force else set())
+        initial_targets = reroll_set if reroll_set else (set(range(1, len(para_texts) + 1)) if force else set())
         voice_meta, aligned, qa = _assemble_and_align(initial_targets)
 
         # Bounded auto-heal ONLY for objective hard defects (never on soft sibilant hints!)
@@ -594,6 +625,57 @@ def run_audio_step(
     except Exception as e:
         set_step_status(run_dir, "audio", "failed", error=str(e))
         raise
+
+
+def prepare_seamless_bgm(
+    bgm_path: str | pathlib.Path,
+    target_dur: float,
+    out_wav: pathlib.Path,
+    crossfade_sec: float = 2.5,
+) -> pathlib.Path:
+    """Extend a short BGM track (e.g. 96s bgm_soft.wav) seamlessly via acrossfade so long videos have zero jump cuts."""
+    src = pathlib.Path(bgm_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"BGM not found: {src}")
+    probe_out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(src),
+        ],
+        text=True,
+    ).strip()
+    bgm_dur = float(probe_out or 0.0)
+    need_dur = float(target_dur) + 2.5
+    if bgm_dur <= 0.0 or bgm_dur >= need_dur:
+        return src
+
+    cf = min(float(crossfade_sec), max(0.5, bgm_dur * 0.12))
+    eff_step = max(1.0, bgm_dur - cf)
+    repeats = max(2, int((need_dur - cf) // eff_step) + 2)
+    repeats = min(repeats, 20)
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error"]
+    for _ in range(repeats):
+        cmd += ["-i", str(src)]
+    fc_parts: list[str] = []
+    for i in range(repeats):
+        fc_parts.append(f"[{i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[b{i}]")
+    prev = "[b0]"
+    for i in range(1, repeats):
+        nxt = f"[m{i}]"
+        fc_parts.append(f"{prev}[b{i}]acrossfade=d={cf:.2f}:c1=tri:c2=tri{nxt}")
+        prev = nxt
+    fade_start = max(0.0, float(target_dur) - 1.5)
+    fc_parts.append(f"{prev}atrim=0:{need_dur:.3f},afade=t=out:st={fade_start:.3f}:d=1.5[bout]")
+    cmd += [
+        "-filter_complex", ";".join(fc_parts),
+        "-map", "[bout]",
+        "-c:a", "pcm_s16le", "-ar", "44100", "-ac", "2",
+        str(out_wav),
+    ]
+    subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+    return out_wav
 
 
 def main() -> None:

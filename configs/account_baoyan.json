@@ -15,6 +15,14 @@
     "venv_main_python": "auto",
     "venv_audio_python": "auto"
   },
+  "avatar_base_pool": [
+    {"file": "base01_1028_clean.mp4", "start": 2.0, "dur": 108.0},
+    {"file": "base02_710_clean.mp4", "start": 1.0, "dur": 52.0},
+    {"file": "base03_959_clean.mp4", "start": 1.0, "dur": 41.0},
+    {"file": "base04_235_clean.mp4", "start": 2.5, "dur": 34.5},
+    {"file": "base05_588_clean.mp4", "start": 1.0, "dur": 30.0},
+    {"file": "base06_1466_clean.mp4", "start": 1.0, "dur": 43.0}
+  ],
   "avatar_rotation_pairs": [
     {
       "id": "rot_01",
@@ -78,6 +86,13 @@
     ],
     "cta_text": "点击左下角关注",
     "default_tagline": "Baoyan / 985 / Research / Planning"
+  },
+  "lipsync_provider": "wavespeed",
+  "wavespeed": {
+    "model": "wavespeed-ai/latentsync",
+    "price_per_sec_usd": 0.01,
+    "max_concurrent": 3,
+    "usd_to_cny": 7.25
   },
   "runninghub": {
     "webapp_id": "1979966169551638530",

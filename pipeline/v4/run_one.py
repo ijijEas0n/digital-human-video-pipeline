@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 
 from .broll_manager import run_broll_step
 from .common import init_or_load_state, load_profile
+from .script_structure import resolve_script_structure
 from .step_audio import run_audio_step
-from .step_lipsync import build_rotated_avatar_base, run_lipsync_step
+from .step_lipsync import build_preview_avatar_manifest, run_lipsync_step
 from .step_render import run_render_step
 
 
@@ -34,16 +36,19 @@ def main() -> None:
     init_or_load_state(run_dir, topic_id=run_dir.name, profile_id=profile["account_id"])
     export_dir = pathlib.Path(args.export_dir).expanduser().resolve() if args.export_dir else None
 
-    # Special fast patch mode: re-roll 1 paragraph, keep downstream frame-locked, re-sync only its 1 anchor, re-render!
+    # Special fast patch mode: re-roll 1 paragraph, keep downstream frame-locked, re-sync only its anchor(s), re-render!
     if args.patch_para is not None:
         para_idx = args.patch_para
-        anchor_segs = profile["structure"]["avatar_segs"]
-        if not (1 <= para_idx <= len(anchor_segs)):
-            raise ValueError(f"--patch-para must be 1..{len(anchor_segs)}")
-        target_seg = anchor_segs[para_idx - 1]
-        print(f"[patch-para] Re-rolling para_0{para_idx} & patching single anchor {target_seg}...", flush=True)
+        script = json.loads((run_dir / "script.json").read_text(encoding="utf-8"))
+        st = resolve_script_structure(script, profile)
+        n_paras = len(st["paragraphs"])
+        if not (1 <= para_idx <= n_paras):
+            raise ValueError(f"--patch-para must be 1..{n_paras}")
+        target_segs = list(st["para_to_anchors"].get(para_idx) or [])
+        print(f"[patch-para] Re-rolling para_{para_idx:02d} & patching anchors {target_segs}...", flush=True)
         run_audio_step(run_dir, profile, reroll_para=para_idx, lock_downstream=True, dry_run=args.dry_run)
-        run_lipsync_step(run_dir, profile, patch_seg=target_seg, dry_run=args.dry_run)
+        if target_segs:
+            run_lipsync_step(run_dir, profile, patch_segs=target_segs, dry_run=args.dry_run)
         if not args.dry_run:
             run_render_step(run_dir, profile, export_dir=export_dir, force=True)
         return
@@ -55,7 +60,7 @@ def main() -> None:
         run_broll_step(run_dir, profile, commit_usage=not args.dry_run, force=args.force)
     if step == "preview":
         if not args.dry_run:
-            build_rotated_avatar_base(run_dir, profile, rotation_idx=args.rotation_idx, force=args.force)
+            build_preview_avatar_manifest(run_dir, profile, rotation_idx=args.rotation_idx, force=args.force)
             run_render_step(run_dir, profile, preview_no_lipsync=True, export_dir=export_dir, force=True)
         return
     if step in ("lipsync", "phase-b", "all"):

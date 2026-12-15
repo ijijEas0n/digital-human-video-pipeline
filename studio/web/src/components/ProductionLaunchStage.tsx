@@ -24,12 +24,15 @@ const PIPELINE_STEPS = [
   { key: 'render', label: '合成校验' },
 ] as const
 
-function resolveStepIndex(run?: RunSummary): { activeIdx: number; isDone: boolean; isFailed: boolean; label: string } {
+function resolveStepIndex(run?: RunSummary): { activeIdx: number; isDone: boolean; isFailed: boolean; isAudioPaused: boolean; label: string } {
   if (!run) {
-    return { activeIdx: 1, isDone: false, isFailed: false, label: '已提交后台制作队列，正在准备配音…' }
+    return { activeIdx: 1, isDone: false, isFailed: false, isAudioPaused: false, label: '已提交后台制作队列，正在准备配音…' }
+  }
+  if (run.review_status === 'audio_review_pending') {
+    return { activeIdx: 2, isDone: false, isFailed: false, isAudioPaused: true, label: '配音与质检已完成，请试听确认后再继续做口型与成片' }
   }
   if (run.review_status === 'video_pending' || run.review_status === 'approved') {
-    return { activeIdx: 5, isDone: true, isFailed: false, label: '成片已制作完成并通过全片校验' }
+    return { activeIdx: 5, isDone: true, isFailed: false, isAudioPaused: false, label: '成片已制作完成并通过全片校验' }
   }
   if (run.review_status === 'failed') {
     const errStage = run.error_info?.stage || ''
@@ -39,17 +42,18 @@ function resolveStepIndex(run?: RunSummary): { activeIdx: number; isDone: boolea
       activeIdx: failedIdx,
       isDone: false,
       isFailed: true,
+      isAudioPaused: false,
       label: run.error_info?.message_zh || '制作出现异常，可点击下方重试继续',
     }
   }
   const stage = run.active_job?.stage || 'audio'
   const progressLabel = run.active_job?.progress_label || '后台正在自动制作中…'
-  if (stage === 'queued') return { activeIdx: 1, isDone: false, isFailed: false, label: '已加入制作队列，排队自动开始…' }
-  if (stage === 'audio') return { activeIdx: 1, isDone: false, isFailed: false, label: progressLabel }
-  if (stage === 'broll') return { activeIdx: 2, isDone: false, isFailed: false, label: progressLabel }
-  if (stage === 'lipsync') return { activeIdx: 3, isDone: false, isFailed: false, label: progressLabel }
-  if (stage === 'render') return { activeIdx: 4, isDone: false, isFailed: false, label: progressLabel }
-  return { activeIdx: 1, isDone: false, isFailed: false, label: progressLabel }
+  if (stage === 'queued') return { activeIdx: 1, isDone: false, isFailed: false, isAudioPaused: false, label: '已加入制作队列，排队自动开始…' }
+  if (stage === 'audio') return { activeIdx: 1, isDone: false, isFailed: false, isAudioPaused: false, label: progressLabel }
+  if (stage === 'broll') return { activeIdx: 2, isDone: false, isFailed: false, isAudioPaused: false, label: progressLabel }
+  if (stage === 'lipsync') return { activeIdx: 3, isDone: false, isFailed: false, isAudioPaused: false, label: progressLabel }
+  if (stage === 'render') return { activeIdx: 4, isDone: false, isFailed: false, isAudioPaused: false, label: progressLabel }
+  return { activeIdx: 1, isDone: false, isFailed: false, isAudioPaused: false, label: progressLabel }
 }
 
 export function ProductionLaunchStage({
@@ -64,7 +68,7 @@ export function ProductionLaunchStage({
   onBackOverview,
 }: Props) {
   const prefersReduced = useReducedMotion()
-  const { activeIdx, isDone, isFailed, label } = resolveStepIndex(liveRun)
+  const { activeIdx, isDone, isFailed, isAudioPaused, label } = resolveStepIndex(liveRun)
   const [retrying, setRetrying] = useState(false)
   const [retryErr, setRetryErr] = useState<string | null>(null)
 
@@ -248,6 +252,15 @@ export function ProductionLaunchStage({
               className="flex h-11 cursor-pointer items-center gap-2 rounded-full bg-[#161618] px-6 text-[14px] font-medium text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
             >
               查看刚生成的成片
+              <ArrowRight className="size-4" />
+            </button>
+          ) : isAudioPaused ? (
+            <button
+              type="button"
+              onClick={() => onOpenVideo(runId)}
+              className="flex h-11 cursor-pointer items-center gap-2 rounded-full bg-[#161618] px-6 text-[14px] font-medium text-white shadow-[0_8px_22px_-8px_rgba(0,0,0,0.38)] transition hover:bg-[#2c2c30] active:scale-[0.98]"
+            >
+              去试听配音并继续制作
               <ArrowRight className="size-4" />
             </button>
           ) : isFailed ? (

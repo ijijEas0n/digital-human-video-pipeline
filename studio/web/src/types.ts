@@ -2,10 +2,76 @@ export type ReviewStatus =
   | 'script_pending'
   | 'script_rejected'
   | 'producing'
+  | 'audio_review_pending'
   | 'video_pending'
   | 'reworking'
   | 'approved'
   | 'failed'
+
+export type DurationTier = 'short' | 'medium' | 'long'
+
+export interface CardSpec {
+  template: 'bullet_points' | 'compare_table' | 'metric_callout' | 'timeline_steps'
+  kicker?: string
+  heading?: string
+  items?: string[]
+  columns?: string[]
+  rows?: string[][]
+  metric?: string
+  subtext?: string
+  note?: string
+  steps?: Array<{ stage: string; detail: string }>
+}
+
+export interface ScriptChapter {
+  chapter_id: string
+  label: string
+  title?: string
+  para_ids?: string[]
+}
+
+export interface ScriptParagraph {
+  para_id: string
+  chapter_id?: string | null
+  seg_ids: string[]
+  speed?: number
+}
+
+export interface MaterialCapacityCheck {
+  target_tier: DurationTier
+  target_label: string
+  evidence_chars: number
+  core_points_count: number
+  min_source_chars: number
+  recommended_source_chars: number
+  status: 'sufficient' | 'tight' | 'insufficient'
+  recommended_tier: DurationTier
+  recommended_label: string
+  message: string
+  mother_count?: number
+}
+
+export interface ProductionEstimate {
+  duration_tier: DurationTier
+  tier_label: string
+  spoken_chars: number
+  seg_count: number
+  para_count: number
+  chapter_count: number
+  anchor_count: number
+  pip_count: number
+  info_card_count: number
+  broll_seg_count: number
+  est_duration_sec: number
+  est_lipsync_sec: number
+  est_avatar_ratio: number
+  est_tts_cny: number
+  est_lipsync_cny: number
+  est_total_cny: number
+  est_wall_min: number
+  single_video_cap_cny: number
+  exceeds_single_cap: boolean
+}
 
 export interface VideoVersion {
   version: string
@@ -82,6 +148,10 @@ export interface RunSummary {
   exported_path?: string | null
   spoken_chars: number
   duration_sec: number
+  duration_tier?: DurationTier
+  chapter_count?: number
+  seg_count?: number
+  info_card_count?: number
   versions: VideoVersion[]
   has_cover: boolean
   cover_url: string | null
@@ -120,17 +190,25 @@ export interface BatchJob {
 
 export interface ScriptSegment {
   id: string
+  chapter_id?: string | null
   text: string
   guide_text?: string | null
-  visual_type: 'avatar' | 'broll_full'
+  visual_type: 'avatar' | 'avatar_pip' | 'broll_full' | 'info_card' | 'cta'
   broll_tags?: string[]
+  card_spec?: CardSpec | null
   highlight?: string[]
   est_duration_sec?: number
 }
 
 export interface ScriptDoc {
+  schema_version?: string
+  duration_tier?: DurationTier
+  target_duration_sec?: number
+  title_hold_sec?: number | null
   title_recommended: { id?: string; line1: string; line2: string }
   tagline?: string
+  chapters?: ScriptChapter[]
+  paragraphs?: ScriptParagraph[]
   segments: ScriptSegment[]
   tts_text_full?: string
 }
@@ -181,12 +259,15 @@ export interface BrollShotDetail {
   tags?: string[]
 }
 
+export type TextEditScope = 'subtitle_only' | 'subtitle_audio' | 'subtitle_audio_lipsync'
+
 export interface ReworkItem {
   id: string
   kind: 'executable' | 'unsupported' | 'need_clarification'
   time_sec?: number | null
   seg_id?: string | null
   action?: string
+  scope_missing?: boolean
   label: string
   params?: Record<string, unknown>
   scope_desc?: string
@@ -206,8 +287,11 @@ export interface ReworkItem {
 
 export interface ReworkPlan {
   executable_items: ReworkItem[]
+  pending_scope_items?: ReworkItem[]
   unsupported_items: ReworkItem[]
   clarification_items: ReworkItem[]
+  missing_scope_count?: number
+  missing_scope_ids?: string[]
   merged_summary: {
     edit_title?: { line1: string; line2: string } | null
     swap_broll_shots: number[]
@@ -231,6 +315,7 @@ export interface ScriptRevisionEntry {
 }
 
 export interface RunDetail extends RunSummary {
+  estimate?: ProductionEstimate | null
   active_version: string | null
   active_video_file: string | null
   active_voice_file: string | null
@@ -387,6 +472,41 @@ export interface TranscriptOption {
   pool_topic_count?: number | null
   analyzed_at?: string | null
   analyzing?: boolean
+  is_managed?: boolean
+  linked_run_count?: number
+  source_media_name?: string | null
+  source_media_size_bytes?: number
+  source_media_exists?: boolean
+  can_delete_media?: boolean
+  can_delete_transcript?: boolean
+  transcribed_at?: string | null
+}
+
+export interface MediaTranscribeJob {
+  media_fp: string
+  media_path: string
+  media_name: string
+  live_name: string
+  size_bytes: number
+  status: 'pending' | 'queued' | 'transcribing' | 'transcribed' | 'failed'
+  percent: number
+  processed_sec: number
+  duration_sec: number
+  lines: number
+  transcript_path?: string | null
+  transcribed_at?: string | null
+  error?: string | null
+}
+
+export interface TranscriptPreview {
+  ok: boolean
+  transcript: string
+  live_name: string
+  total_lines: number
+  non_empty_lines: number
+  total_chars: number
+  lines: string[]
+  truncated: boolean
 }
 
 export interface MotherTopic {
@@ -461,10 +581,14 @@ export interface LocateResult {
   seg_id?: string
   seg_text?: string
   para_idx?: number
+  chapter_id?: string | null
   sub_idx?: number | null
   sub_text?: string
   shot_idx?: number | null
+  shot_detail?: BrollShotDetail | null
   is_avatar?: boolean
+  is_info_card?: boolean
+  card_spec?: CardSpec | null
   is_lipsync_anchor?: boolean
   applicable_quick_actions?: string[]
 }
@@ -499,6 +623,7 @@ export interface DerivativeAnglesResponse {
   cached: boolean
   source: string
   warning?: string | null
+  capacity_by_tier?: Partial<Record<DurationTier, MaterialCapacityCheck>>
 }
 
 export interface SelectedDerivativeAngle {

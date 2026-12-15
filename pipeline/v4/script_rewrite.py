@@ -18,7 +18,8 @@ from .common import (
     validate_script_dict,
 )
 from .deepseek_client import chat_json, chat_json_provider
-from .step_script_gen import _check_script_quality, _format_examples_for_prompt, _load_gold_examples
+from .script_structure import resolve_script_structure
+from .step_script_gen import _check_script_quality, _format_examples_for_prompt, _load_gold_examples, _sanitize_card_spec
 from .studio_config import load_studio_settings
 
 
@@ -26,37 +27,40 @@ def recompute_script_derived_fields(script: dict[str, Any], profile: dict[str, A
     """Recompute tts_text_full, prune stale highlights, enforce visual_type metadata consistency."""
     out = copy.deepcopy(script)
     segs = out.get("segments") or []
-    avatar_ids = set(profile["structure"]["avatar_segs"]) | {profile["structure"]["cta_seg"]}
-    cta_seg = profile["structure"]["cta_seg"]
+    st = resolve_script_structure(out, profile)
+    cta_seg = st["cta_seg"]
+    avatar_ids = set(st["avatar_segs"]) | ({cta_seg} if cta_seg else set())
     for s in segs:
         txt = str(s.get("text") or "").strip()
         s["text"] = txt
-        # Prune highlight keywords that no longer exist in updated text
         raw_hl = s.get("highlight") or []
         s["highlight"] = [kw for kw in raw_hl if isinstance(kw, str) and kw and kw in txt]
-        # Recalculate rough spoken duration estimate (~5.6 chars/sec)
         n_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", txt))
         s["est_duration_sec"] = round(max(1.5, n_chars / 5.6), 1)
-        # Ensure guide_text only stays if CTA or present/explicit
         if s.get("id") == cta_seg and not s.get("guide_text"):
             s["guide_text"] = profile.get("packaging", {}).get("cta_text", "点击左下角关注")
-        if s.get("id") in avatar_ids:
+        if s.get("visual_type") == "info_card":
+            s["card_spec"] = _sanitize_card_spec(s.get("card_spec"), fallback_text=txt)
+            s["broll_tags"] = []
+        elif s.get("id") in avatar_ids and s.get("visual_type") != "avatar_pip":
             s.setdefault("broll_tags", [])
     out["tts_text_full"] = "".join(str(s.get("text", "")) for s in segs)
     return out
 
 
 def validate_editable_script(script: dict[str, Any], profile: dict[str, Any], strict_ai_rules: bool = False) -> list[str]:
-    """Validate script contract (strict_ai_rules enforces 4:6 + clichés + length window for AI candidates)."""
+    """Validate script contract (strict_ai_rules enforces clichés + length window + structure for AI candidates)."""
     if strict_ai_rules:
         return _check_script_quality(script, profile)
     errs = validate_script_dict(script, profile)
-    avatar_ids = set(profile["structure"]["avatar_segs"]) | {profile["structure"]["cta_seg"]}
-    for s in script.get("segments") or []:
-        sid = s.get("id")
-        want = "avatar" if sid in avatar_ids else "broll_full"
-        if s.get("visual_type") != want:
-            errs.append(f"{sid} 画面类型必须保持为 '{want}'（当前为 '{s.get('visual_type')}'）")
+    st = resolve_script_structure(script, profile)
+    if st["is_legacy_v4"]:
+        avatar_ids = set(profile["structure"]["avatar_segs"]) | {profile["structure"]["cta_seg"]}
+        for s in script.get("segments") or []:
+            sid = s.get("id")
+            want = "avatar" if sid in avatar_ids else "broll_full"
+            if s.get("visual_type") != want:
+                errs.append(f"{sid} 画面类型必须保持为 '{want}'（当前为 '{s.get('visual_type')}'）")
     return errs
 
 
@@ -189,13 +193,19 @@ def rewrite_full_script_candidate(
     quotes_text = format_source_quotes_text(source_quotes)
     total_cost = 0.0
 
-    prompt = f"""你是工科保研短视频口播编辑。请按用户的【修改要求】改写下面这篇 14 句 4:6 口播稿。
+    st = resolve_script_structure(script, profile)
+    tier_spec = st["tier_spec"]
+    n_segs = len(script.get("segments") or [])
+    s_min, s_max = tier_spec["strict_chars_range"]
+    cta_id = st["cta_seg"] or f"seg_{n_segs:02d}"
+
+    prompt = f"""你是工科保研短视频/中长视频口播编辑。请按用户的【修改要求】改写下面这篇 {n_segs} 句（{tier_spec['label']}）口播稿。
 
 【硬性规范（必须 100% 满足）】
-1. 必须保留精确 14 句（`seg_01` 到 `seg_14`），且每句 `visual_type` 必须与原稿完全一致（`seg_01,04,07,10,13,14` 为 `avatar`，其余 8 句为 `broll_full`）；
+1. 必须保留精确 {n_segs} 句（`seg_01` 到 `seg_{n_segs:02d}`），并保留原有的 `paragraphs`、`chapters`（如有）及每句原有的 `visual_type`；
 2. 保持平静、克制、高信息密度的学姐口播感，绝不车轱辘重复、不硬套模板，严禁电报碎句、伪口语口头禅、公文套话、直播引流词（保研辅导/后台私信/打公屏）及绝对化违禁词；
-3. 全篇有效字数严格控制在 350–455 字，**严禁编造或补充【直播原话】与【当前稿件】之外的时间阶段、院校层级、数字或案例**；
-4. 同步更新 `title_recommended`、`highlight`、`broll_tags` 与 `guide_text`（`seg_14` 保持引导关注）；
+3. 全篇有效字数严格控制在 {s_min}–{s_max} 字，**严禁编造或补充【直播原话】与【当前稿件】之外的时间阶段、院校层级、数字或案例**；
+4. 同步更新 `title_recommended`、`highlight`、`broll_tags`、`card_spec`（如为信息卡句）与 `guide_text`（`{cta_id}` 保持引导关注）；
 5. 严格输出完整纯 JSON（不要额外解释）。
 
 【标杆范文语气参考】

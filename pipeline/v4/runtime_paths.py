@@ -12,6 +12,7 @@ PROVIDER_ENV_KEYS: dict[str, str] = {
     "atlascloud": "ATLASCLOUD_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
     "minimax": "MINIMAX_API_KEY",
+    "wavespeed": "WAVESPEED_API_KEY",
     "runninghub": "RUNNINGHUB_API_KEY",
 }
 

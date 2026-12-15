@@ -8,8 +8,13 @@ import type {
   BrollItem,
   DerivativeAnglesResponse,
   DisclaimerSettings,
+  DurationTier,
   LivestreamPool,
   LocateResult,
+  MaterialCapacityCheck,
+  MediaTranscribeJob,
+  MotherTopic,
+  ProductionEstimate,
   ReworkItem,
   ReworkPlan,
   RunDetail,
@@ -20,6 +25,7 @@ import type {
   StudioConfigOverview,
   SubtitleStyle,
   TranscriptOption,
+  TranscriptPreview,
 } from './types'
 
 export class ApiError extends Error {
@@ -101,14 +107,49 @@ export const api = {
       body: JSON.stringify({ mode: 'full', ...body }),
     }),
 
-  approveScript: (runId: string, body: { expected_rev: number; expected_hash?: string | null }) =>
-    req<{ ok: boolean; approved_script_rev: number; job: ActiveJobInfo | null; summary: RunSummary }>(
-      `/api/video/runs/${encodeURIComponent(runId)}/script/approve`,
+  getRunEstimate: (runId: string) =>
+    req<ProductionEstimate>(`/api/video/runs/${encodeURIComponent(runId)}/estimate`),
+
+  approveScript: (
+    runId: string,
+    body: {
+      expected_rev: number
+      expected_hash?: string | null
+      pause_after_audio?: boolean
+      budget_confirmed?: boolean
+    }
+  ) =>
+    req<{
+      ok: boolean
+      approved_script_rev: number
+      estimate?: ProductionEstimate
+      paused_after_audio?: boolean
+      pause_reason?: string | null
+      job: ActiveJobInfo | null
+      summary: RunSummary
+    }>(`/api/video/runs/${encodeURIComponent(runId)}/script/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, start_produce: true }),
+    }),
+
+  rerollAudioPara: (
+    runId: string,
+    body: { para_idx: number; speed_tier?: 'slow' | 'normal' | 'fast'; pron_overrides?: Record<string, string> }
+  ) =>
+    req<{ ok: boolean; audio_qa: unknown; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/audio/reroll-para`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...body, start_produce: true }),
+        body: JSON.stringify(body),
       }
+    ),
+
+  confirmAudioContinue: (runId: string) =>
+    req<{ ok: boolean; job: ActiveJobInfo | null; summary: RunSummary }>(
+      `/api/video/runs/${encodeURIComponent(runId)}/audio/confirm-continue`,
+      { method: 'POST' }
     ),
 
   rejectScript: (runId: string) =>
@@ -139,7 +180,17 @@ export const api = {
       body: JSON.stringify({ time_sec: timeSec, version }),
     }),
 
-  compileRework: (runId: string, body: { note: string; time_sec: number | null; version?: string | null }) =>
+  compileRework: (
+    runId: string,
+    body: {
+      note: string
+      time_sec: number | null
+      seg_id?: string | null
+      version?: string | null
+      require_scope?: boolean
+      locked_mentions?: Array<{ text: string; edit_scope: string }>
+    }
+  ) =>
     req<{ items: ReworkItem[]; est_cost_cny: number }>(
       `/api/video/runs/${encodeURIComponent(runId)}/rework/compile`,
       {
@@ -192,15 +243,51 @@ export const api = {
       body: JSON.stringify({ version }),
     }),
 
-  listTranscripts: () =>
-    req<{ transcripts: TranscriptOption[]; batch_jobs: BatchJob[] }>('/api/video/transcripts'),
+  listTranscripts: (autoTranscribe = true) =>
+    req<{ transcripts: TranscriptOption[]; media_jobs?: MediaTranscribeJob[]; batch_jobs: BatchJob[] }>(
+      `/api/video/transcripts?auto_transcribe=${autoTranscribe ? '1' : '0'}`
+    ),
+
+  previewTranscript: (transcript: string, limit = 160) =>
+    req<TranscriptPreview>(
+      `/api/video/transcripts/preview?transcript=${encodeURIComponent(transcript)}&limit=${limit}`
+    ),
+
+  triggerTranscribe: (payload: { mediaPath?: string; retryFailed?: boolean }) =>
+    req<{ ok: boolean; queued: MediaTranscribeJob[]; media_jobs: MediaTranscribeJob[] }>(
+      '/api/video/transcripts/transcribe',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          media_path: payload.mediaPath || null,
+          retry_failed: Boolean(payload.retryFailed),
+        }),
+      }
+    ),
+
+  cleanupTranscript: (transcript: string, mode: 'media_only' | 'transcript_and_pool') =>
+    req<{ ok: boolean; mode: string; freed_bytes: number; deleted_path: string; message: string }>(
+      '/api/video/transcripts/cleanup',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript, mode }),
+      }
+    ),
 
   importTranscript: async (payload: { liveName: string; content?: string; file?: File | null }) => {
     const fd = new FormData()
     fd.append('live_name', payload.liveName)
     if (payload.content) fd.append('content', payload.content)
     if (payload.file) fd.append('file', payload.file)
-    return req<{ ok: boolean; transcript: TranscriptOption }>('/api/video/transcripts/import', {
+    return req<{
+      ok: boolean
+      kind?: 'text' | 'media'
+      reused?: boolean
+      transcript?: TranscriptOption | null
+      media_job?: MediaTranscribeJob
+    }>('/api/video/transcripts/import', {
       method: 'POST',
       body: fd,
     })
@@ -226,19 +313,30 @@ export const api = {
       }
     ),
 
+  checkLivestreamCapacity: (transcript: string, topics: MotherTopic[], durationTier: DurationTier) =>
+    req<MaterialCapacityCheck>('/api/video/livestreams/check-capacity', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transcript, topics, duration_tier: durationTier }),
+    }),
+
   createLivestreamBatch: (
     transcript: string,
     numTopics: number,
-    selectedItems?: SelectedMotherItem[]
+    selectedItems?: SelectedMotherItem[],
+    opts?: { durationTier?: DurationTier; mergeMode?: boolean; mergeTitle?: string }
   ) =>
     req<{ ok: boolean; job: BatchJob }>('/api/video/livestreams/create-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        selectedItems
-          ? { transcript, num_topics: numTopics, selected_items: selectedItems }
-          : { transcript, num_topics: numTopics }
-      ),
+      body: JSON.stringify({
+        transcript,
+        num_topics: numTopics,
+        ...(selectedItems ? { selected_items: selectedItems } : {}),
+        duration_tier: opts?.durationTier || 'short',
+        merge_mode: Boolean(opts?.mergeMode),
+        ...(opts?.mergeTitle ? { merge_title: opts.mergeTitle } : {}),
+      }),
     }),
 
   getDerivativeAngles: (runId: string, opts?: { refresh?: boolean; append?: boolean }) => {
@@ -253,13 +351,14 @@ export const api = {
 
   createDerivatives: (
     runId: string,
-    payload: { angles: SelectedDerivativeAngle[]; customAngle?: string }
+    payload: { angles: SelectedDerivativeAngle[]; customAngle?: string; durationTier?: DurationTier }
   ) =>
     req<{
       ok: boolean
       mother_topic_id: string
       existing_count: number
       creating_count: number
+      duration_tier?: DurationTier
       selected_angles: string[]
       job: BatchJob
     }>(`/api/video/runs/${encodeURIComponent(runId)}/derivatives`, {
@@ -268,6 +367,7 @@ export const api = {
       body: JSON.stringify({
         angles: payload.angles,
         custom_angle: payload.customAngle || null,
+        duration_tier: payload.durationTier || 'short',
       }),
     }),
 

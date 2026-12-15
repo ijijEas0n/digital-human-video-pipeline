@@ -28,11 +28,15 @@ import { DerivativeModal } from './DerivativeModal'
 import type {
   ActiveJobInfo,
   BatchJob,
+  DurationTier,
   LivestreamPool,
+  MaterialCapacityCheck,
+  MediaTranscribeJob,
   MotherTopic,
   ReviewStatus,
   RunSummary,
   TranscriptOption,
+  TranscriptPreview,
 } from '../types'
 
 type FilterTab = 'all' | 'script_pending' | 'producing' | 'video_pending' | 'approved' | 'failed' | 'archived'
@@ -62,6 +66,8 @@ function getStageProgress(status: ReviewStatus, hasVideo: boolean): {
       return { completed: 0, activeIdx: 0, isRunning: false, isFailed: false }
     case 'producing':
       return { completed: 1, activeIdx: 1, isRunning: true, isFailed: false }
+    case 'audio_review_pending':
+      return { completed: 1, activeIdx: 1, isRunning: false, isFailed: false }
     case 'reworking':
       return { completed: 2, activeIdx: 2, isRunning: true, isFailed: false }
     case 'video_pending':
@@ -77,6 +83,8 @@ function primaryCtaLabel(status: ReviewStatus): string {
   switch (status) {
     case 'script_pending':
       return '审核文案'
+    case 'audio_review_pending':
+      return '试听配音'
     case 'producing':
     case 'reworking':
       return '查看进度'
@@ -100,14 +108,17 @@ function isRunWritingScript(run: RunSummary): boolean {
 }
 
 function statusMetaLabel(run: RunSummary): string {
-  if (isRunWritingScript(run)) return '正在写稿…'
-  if (run.review_status === 'producing') return run.active_job?.progress_label || '正在制作'
+  const tierPrefix =
+    run.duration_tier === 'long' ? '长口播 · ' : run.duration_tier === 'medium' ? '中视频 · ' : ''
+  if (isRunWritingScript(run)) return `${tierPrefix}正在写稿…`
+  if (run.review_status === 'audio_review_pending') return `${tierPrefix}配音待试听确认`
+  if (run.review_status === 'producing') return run.active_job?.progress_label || `${tierPrefix}正在制作`
   if (run.review_status === 'reworking') return run.active_job?.progress_label || '正在返工'
   if (run.review_status === 'failed') return '制作异常'
-  if (run.review_status === 'approved') return `已通过 · v${run.approved_video_version || run.video_version || 1}`
-  if (run.review_status === 'video_pending') return '待审成片'
+  if (run.review_status === 'approved') return `${tierPrefix}已通过 · v${run.approved_video_version || run.video_version || 1}`
+  if (run.review_status === 'video_pending') return `${tierPrefix}待审成片`
   if (run.review_status === 'script_rejected') return '已放弃'
-  return '待审文案'
+  return `${tierPrefix}待审文案`
 }
 
 export function OverviewPage({
@@ -128,7 +139,13 @@ export function OverviewPage({
   const [createTab, setCreateTab] = useState<'select' | 'import'>('select')
   const [modalStep, setModalStep] = useState<'pick_live' | 'analyzing' | 'pick_topics'>('pick_live')
   const [transcripts, setTranscripts] = useState<TranscriptOption[]>([])
+  const [mediaJobs, setMediaJobs] = useState<MediaTranscribeJob[]>([])
   const [selectedTranscript, setSelectedTranscript] = useState('')
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewData, setPreviewData] = useState<TranscriptPreview | null>(null)
+  const [cleanupConfirmMode, setCleanupConfirmMode] = useState<'media_only' | 'transcript_and_pool' | null>(null)
+  const [cleaningBusy, setCleaningBusy] = useState(false)
   const [currentPool, setCurrentPool] = useState<LivestreamPool | null>(null)
   const [loadingPool, setLoadingPool] = useState(false)
   const [analyzeJob, setAnalyzeJob] = useState<ActiveJobInfo | null>(null)
@@ -138,6 +155,9 @@ export function OverviewPage({
   const [topicSelections, setTopicSelections] = useState<Record<string, { checked: boolean; count: number }>>({})
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null)
   const [submittingBatch, setSubmittingBatch] = useState(false)
+  const [selectedTier, setSelectedTier] = useState<DurationTier>('short')
+  const [mergeTopicsMode, setMergeTopicsMode] = useState(false)
+  const [capacityCheck, setCapacityCheck] = useState<MaterialCapacityCheck | null>(null)
   const [importName, setImportName] = useState('')
   const [importText, setImportText] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
@@ -188,28 +208,107 @@ export function OverviewPage({
     })
   }
 
-  const refreshTranscripts = async (preferPath?: string) => {
+  const refreshTranscripts = async (preferPath?: string, autoTranscribe = true) => {
     try {
-      const r = await api.listTranscripts()
+      const r = await api.listTranscripts(autoTranscribe)
       const list = r.transcripts || []
       setTranscripts(list)
+      setMediaJobs(r.media_jobs || [])
       if (preferPath) {
         setSelectedTranscript(preferPath)
-      } else if (!selectedTranscript) {
+      } else if (!selectedTranscript || !list.some((t) => t.path === selectedTranscript)) {
         const firstValid = list.find((t) => t.valid)
-        if (firstValid) setSelectedTranscript(firstValid.path)
+        setSelectedTranscript(firstValid ? firstValid.path : '')
       }
     } catch {
       /* ignore */
     }
   }
 
+  const activeMediaJobs = useMemo(
+    () => mediaJobs.filter((m) => m.status === 'pending' || m.status === 'queued' || m.status === 'transcribing'),
+    [mediaJobs]
+  )
+  const failedMediaJobs = useMemo(() => mediaJobs.filter((m) => m.status === 'failed'), [mediaJobs])
+  const selectedTranscriptObj = useMemo(
+    () => transcripts.find((t) => t.path === selectedTranscript) || null,
+    [transcripts, selectedTranscript]
+  )
+
   useEffect(() => {
     if (!createOpen) return
     setModalStep('pick_live')
     setAnalyzeError(null)
-    refreshTranscripts()
+    setPreviewOpen(false)
+    setPreviewData(null)
+    setCleanupConfirmMode(null)
+    refreshTranscripts(undefined, true)
   }, [createOpen])
+
+  useEffect(() => {
+    setPreviewOpen(false)
+    setPreviewData(null)
+    setCleanupConfirmMode(null)
+  }, [selectedTranscript])
+
+  useEffect(() => {
+    if (!createOpen || activeMediaJobs.length === 0) return
+    const iv = window.setInterval(() => {
+      refreshTranscripts(undefined, false)
+    }, 2500)
+    return () => window.clearInterval(iv)
+  }, [createOpen, activeMediaJobs.length])
+
+  const handleTogglePreview = async () => {
+    if (!selectedTranscript) return
+    if (previewOpen) {
+      setPreviewOpen(false)
+      return
+    }
+    setPreviewOpen(true)
+    if (previewData && previewData.transcript === selectedTranscript) return
+    setPreviewLoading(true)
+    try {
+      const res = await api.previewTranscript(selectedTranscript, 120)
+      setPreviewData(res)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '读取文字稿预览失败')
+      setPreviewOpen(false)
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
+
+  const handleCleanupSelected = async (mode: 'media_only' | 'transcript_and_pool') => {
+    if (!selectedTranscript) return
+    setCleaningBusy(true)
+    try {
+      const res = await api.cleanupTranscript(selectedTranscript, mode)
+      setCleanupConfirmMode(null)
+      flash(res.message || '清理完成')
+      if (mode === 'transcript_and_pool') {
+        setSelectedTranscript('')
+        setCurrentPool(null)
+        setPreviewOpen(false)
+        setPreviewData(null)
+      }
+      await refreshTranscripts(undefined, false)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '清理失败')
+    } finally {
+      setCleaningBusy(false)
+    }
+  }
+
+  const handleRetryMediaTranscribe = async (mediaPath?: string) => {
+    try {
+      await api.triggerTranscribe({ mediaPath, retryFailed: true })
+      flash('已重新加入离线转录队列')
+      await refreshTranscripts(undefined, false)
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '触发转录失败')
+    }
+  }
 
   // Load cached mother-topic pool whenever selected livestream changes
   useEffect(() => {
@@ -309,7 +408,9 @@ export function OverviewPage({
     () => ({
       all: runs.length,
       script_pending: runs.filter((r) => r.review_status === 'script_pending').length,
-      producing: runs.filter((r) => r.review_status === 'producing' || r.review_status === 'reworking').length,
+      producing: runs.filter(
+        (r) => r.review_status === 'producing' || r.review_status === 'reworking' || r.review_status === 'audio_review_pending'
+      ).length,
       video_pending: runs.filter((r) => r.review_status === 'video_pending').length,
       approved: runs.filter((r) => r.review_status === 'approved').length,
       failed: runs.filter((r) => r.review_status === 'failed').length,
@@ -322,7 +423,9 @@ export function OverviewPage({
     if (tab === 'archived') return archivedRuns
     if (tab === 'all') return runs
     if (tab === 'producing') {
-      return runs.filter((r) => r.review_status === 'producing' || r.review_status === 'reworking')
+      return runs.filter(
+        (r) => r.review_status === 'producing' || r.review_status === 'reworking' || r.review_status === 'audio_review_pending'
+      )
     }
     return runs.filter((r) => r.review_status === tab)
   }, [runs, archivedRuns, tab])
@@ -416,7 +519,7 @@ export function OverviewPage({
       setExpandedRunId((cur) => (cur === run.run_id ? null : run.run_id))
       return
     }
-    if (run.review_status === 'video_pending' || run.review_status === 'approved') {
+    if (run.review_status === 'video_pending' || run.review_status === 'approved' || run.review_status === 'audio_review_pending') {
       onOpenVideo(run.run_id)
       return
     }
@@ -441,15 +544,45 @@ export function OverviewPage({
     [modalStep, liveTopics, currentPool]
   )
 
-  const selectedSummary = useMemo(() => {
-    let motherCount = 0
-    for (const t of displayedTopics) {
-      if (topicSelections[t.topic_id]?.checked) {
-        motherCount += 1
-      }
+  const selectedTopicsList = useMemo(
+    () => displayedTopics.filter((t) => topicSelections[t.topic_id]?.checked),
+    [displayedTopics, topicSelections]
+  )
+
+  const selectedSummary = useMemo(
+    () => ({ motherCount: selectedTopicsList.length }),
+    [selectedTopicsList]
+  )
+
+  useEffect(() => {
+    if (selectedTopicsList.length < 2 && mergeTopicsMode) {
+      setMergeTopicsMode(false)
     }
-    return { motherCount }
-  }, [displayedTopics, topicSelections])
+  }, [selectedTopicsList.length, mergeTopicsMode])
+
+  useEffect(() => {
+    if (!createOpen || modalStep !== 'pick_topics' || !selectedTranscript || selectedTopicsList.length === 0) {
+      setCapacityCheck(null)
+      return
+    }
+    if (selectedTier === 'short' && !mergeTopicsMode) {
+      setCapacityCheck(null)
+      return
+    }
+    let cancelled = false
+    const checkList = mergeTopicsMode ? selectedTopicsList : [selectedTopicsList[0]]
+    api
+      .checkLivestreamCapacity(selectedTranscript, checkList, selectedTier)
+      .then((res) => {
+        if (!cancelled) setCapacityCheck(res)
+      })
+      .catch(() => {
+        if (!cancelled) setCapacityCheck(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [createOpen, modalStep, selectedTranscript, selectedTopicsList, selectedTier, mergeTopicsMode])
 
   const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
@@ -512,12 +645,21 @@ export function OverviewPage({
       flash('请至少勾选 1 个原始母料')
       return
     }
+    const effectiveMerge = mergeTopicsMode && items.length >= 2
     setSubmittingBatch(true)
     try {
-      await api.createLivestreamBatch(selectedTranscript, items.length, items)
+      await api.createLivestreamBatch(selectedTranscript, effectiveMerge ? 1 : items.length, items, {
+        durationTier: selectedTier,
+        mergeMode: effectiveMerge,
+      })
       setCreateOpen(false)
       setTab('all')
-      flash(`已开始生成 ${items.length} 篇第一版文案，进面板看稿后可随时挑选不同角度继续二创`)
+      const tierTxt = selectedTier === 'long' ? '长口播(4–6分)' : selectedTier === 'medium' ? '中视频(2–3分)' : '短片(~75秒)'
+      flash(
+        effectiveMerge
+          ? `已开始将 ${items.length} 个母料合写为 1 篇「${tierTxt}」专题稿`
+          : `已开始生成 ${items.length} 篇「${tierTxt}」文案，进面板看稿后可随时挑角度二创`
+      )
       onRefresh()
     } catch (e) {
       flash(e instanceof Error ? e.message : '提交写稿失败')
@@ -533,20 +675,30 @@ export function OverviewPage({
       return
     }
     if (!importFile && !importText.trim()) {
-      flash('请上传直播文字稿文件（.txt/.srt/.md）或直接粘贴逐字稿内容')
+      flash('请上传直播文字稿（.txt/.srt/.md）或直播视频/音频（.mp4/.mov/.m4a/.mp3），或直接粘贴逐字稿内容')
       return
     }
     setImportingLive(true)
     try {
       const res = await api.importTranscript({ liveName: name, content: importText, file: importFile })
-      const added = res.transcript
-      setTranscripts((prev) => [added, ...prev.filter((t) => t.path !== added.path)])
-      setSelectedTranscript(added.path)
       setImportName('')
       setImportText('')
       setImportFile(null)
       setCreateTab('select')
-      flash(`已添加直播「${added.live_name}」（${added.lines} 行），点下方按钮即可让 AI 拆解原始母料`)
+      if (res.kind === 'media') {
+        if (res.reused && res.transcript) {
+          await refreshTranscripts(res.transcript.path, false)
+          flash(`检测到同内容已转过，直接复用「${res.transcript.live_name}」（${res.transcript.lines} 行，无需重转）`)
+        } else {
+          await refreshTranscripts(undefined, false)
+          flash(`已开始离线自动转录「${name}」，完成后会自动加入列表`)
+        }
+      } else if (res.transcript) {
+        const added = res.transcript
+        setTranscripts((prev) => [added, ...prev.filter((t) => t.path !== added.path)])
+        setSelectedTranscript(added.path)
+        flash(`已添加直播「${added.live_name}」（${added.lines} 行），点下方按钮即可让 AI 拆解原始母料`)
+      }
     } catch (e) {
       flash(e instanceof Error ? e.message : '添加直播失败')
     } finally {
@@ -1419,10 +1571,24 @@ export function OverviewPage({
                     <>
                       <div className="mt-5 space-y-4">
                         <div>
-                          <label className="mb-1.5 block text-[12px] font-medium text-[#52525b]">选择直播场次</label>
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <label className="text-[12px] font-medium text-[#52525b]">选择直播场次</label>
+                            {selectedTranscript && (
+                              <button
+                                type="button"
+                                onClick={handleTogglePreview}
+                                className="flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium text-[#52525b] hover:bg-[#f2f2f4] hover:text-[#141416]"
+                              >
+                                <FileText className="size-3" />
+                                {previewOpen ? '收起原稿' : '查看原稿'}
+                              </button>
+                            )}
+                          </div>
                           {transcripts.length === 0 ? (
                             <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
-                              暂无直播文稿，请切到「+ 添加新直播」上传或粘贴逐字稿
+                              {activeMediaJobs.length > 0
+                                ? '正在后台自动转录本地直播视频，转好后将自动出现在这里…'
+                                : '暂无直播文稿，请切到「+ 添加新直播」上传文字稿或 MP4 录屏'}
                             </div>
                           ) : (
                             <select
@@ -1439,6 +1605,99 @@ export function OverviewPage({
                             </select>
                           )}
                         </div>
+
+                        {previewOpen && (
+                          <div className="rounded-xl border border-black/[0.08] bg-[#fafafa] p-3">
+                            {previewLoading ? (
+                              <div className="flex items-center gap-2 text-[12px] text-[#71717a]">
+                                <Loader2 className="size-3.5 animate-spin" />
+                                正在读取直播原稿…
+                              </div>
+                            ) : previewData ? (
+                              <>
+                                <div className="mb-2 flex items-center justify-between text-[11.5px] text-[#71717a]">
+                                  <span className="font-medium text-[#3f3f46]">{previewData.live_name}</span>
+                                  <span>
+                                    共 {previewData.non_empty_lines} 行 · {previewData.total_chars.toLocaleString()} 字
+                                    {previewData.truncated ? `（预览前 ${previewData.lines.length} 行）` : ''}
+                                  </span>
+                                </div>
+                                <div className="max-h-44 space-y-1 overflow-y-auto pr-1 text-[12px] leading-relaxed text-[#3f3f46]">
+                                  {previewData.lines.map((ln, idx) => (
+                                    <p key={idx} className="flex gap-2">
+                                      <span className="w-6 shrink-0 text-right font-mono text-[10.5px] text-[#a1a1aa]">
+                                        {idx + 1}
+                                      </span>
+                                      <span className="min-w-0 flex-1">{ln}</span>
+                                    </p>
+                                  ))}
+                                </div>
+                              </>
+                            ) : null}
+                          </div>
+                        )}
+
+                        {(activeMediaJobs.length > 0 || failedMediaJobs.length > 0) && (
+                          <div className="rounded-xl border border-black/[0.08] bg-[#f8f8f9] px-3.5 py-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5 text-[12px] font-medium text-[#141416]">
+                                {activeMediaJobs.length > 0 ? (
+                                  <Loader2 className="size-3.5 animate-spin text-[#161618]" />
+                                ) : (
+                                  <AlertCircle className="size-3.5 text-[#dc2626]" />
+                                )}
+                                {activeMediaJobs.length > 0
+                                  ? `离线自动转录中（剩余 ${activeMediaJobs.length} 个视频，转过自动缓存不重转）`
+                                  : `${failedMediaJobs.length} 个视频转录失败`}
+                              </span>
+                              {failedMediaJobs.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRetryMediaTranscribe()}
+                                  className="cursor-pointer rounded-full px-2 py-0.5 text-[11px] font-medium text-[#141416] hover:bg-black/[0.06]"
+                                >
+                                  重试失败项
+                                </button>
+                              )}
+                            </div>
+                            <div className="mt-2 space-y-2">
+                              {[...activeMediaJobs, ...failedMediaJobs].slice(0, 4).map((m) => (
+                                <div key={m.media_fp} className="text-[11.5px]">
+                                  <div className="flex items-center justify-between gap-2 text-[#52525b]">
+                                    <span className="truncate font-medium text-[#141416]">{m.media_name}</span>
+                                    <span className="shrink-0 font-mono text-[11px] text-[#71717a]">
+                                      {m.status === 'transcribing'
+                                        ? `${m.percent}% · ${m.lines} 行`
+                                        : m.status === 'queued' || m.status === 'pending'
+                                          ? '排队中'
+                                          : '失败'}
+                                    </span>
+                                  </div>
+                                  {m.status === 'transcribing' && (
+                                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-black/[0.08]">
+                                      <div
+                                        className="h-full rounded-full bg-[#161618] transition-all duration-300"
+                                        style={{ width: `${Math.max(4, m.percent)}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                  {m.status === 'failed' && m.error && (
+                                    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#dc2626]">
+                                      <span className="truncate">{m.error}</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRetryMediaTranscribe(m.media_path)}
+                                        className="shrink-0 cursor-pointer underline"
+                                      >
+                                        重试
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
 
                         {loadingPool ? (
                           <div className="flex items-center gap-2 rounded-xl border border-black/[0.06] bg-[#f8f8f9] px-3.5 py-3 text-[12.5px] text-[#71717a]">
@@ -1472,6 +1731,86 @@ export function OverviewPage({
                             </p>
                           </div>
                         )}
+
+                        {selectedTranscriptObj &&
+                          (selectedTranscriptObj.can_delete_media ||
+                            selectedTranscriptObj.can_delete_transcript ||
+                            (selectedTranscriptObj.linked_run_count ?? 0) > 0) && (
+                            <div className="rounded-xl border border-black/[0.07] bg-[#fafafa] px-3.5 py-2.5 text-[11.5px] text-[#71717a]">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span>
+                                  {(selectedTranscriptObj.linked_run_count ?? 0) > 0
+                                    ? `已关联 ${selectedTranscriptObj.linked_run_count} 篇文案，文字稿受保护不乱删`
+                                    : selectedTranscriptObj.is_managed
+                                      ? '本地已归档文字稿，可按需手动清理'
+                                      : '历史外部目录文字稿（受保护只读）'}
+                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {selectedTranscriptObj.can_delete_media &&
+                                    (cleanupConfirmMode === 'media_only' ? (
+                                      <span className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={cleaningBusy}
+                                          onClick={() => handleCleanupSelected('media_only')}
+                                          className="cursor-pointer rounded-full bg-[#dc2626] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#b91c1c] disabled:opacity-50"
+                                        >
+                                          {cleaningBusy ? '清理中…' : '确认删源视频'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setCleanupConfirmMode(null)}
+                                          className="cursor-pointer rounded-full px-2 py-0.5 text-[11px] text-[#52525b] hover:bg-black/[0.06]"
+                                        >
+                                          取消
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setCleanupConfirmMode('media_only')}
+                                        className="flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#52525b] hover:border-[#dc2626]/40 hover:text-[#dc2626]"
+                                      >
+                                        <Trash2 className="size-3" />
+                                        清理源视频
+                                        {selectedTranscriptObj.source_media_size_bytes
+                                          ? ` (${(selectedTranscriptObj.source_media_size_bytes / 1024 ** 3).toFixed(2)} GB)`
+                                          : ''}
+                                      </button>
+                                    ))}
+                                  {selectedTranscriptObj.can_delete_transcript &&
+                                    (cleanupConfirmMode === 'transcript_and_pool' ? (
+                                      <span className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={cleaningBusy}
+                                          onClick={() => handleCleanupSelected('transcript_and_pool')}
+                                          className="cursor-pointer rounded-full bg-[#dc2626] px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-[#b91c1c] disabled:opacity-50"
+                                        >
+                                          {cleaningBusy ? '清理中…' : '确认删文字稿'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setCleanupConfirmMode(null)}
+                                          className="cursor-pointer rounded-full px-2 py-0.5 text-[11px] text-[#52525b] hover:bg-black/[0.06]"
+                                        >
+                                          取消
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setCleanupConfirmMode('transcript_and_pool')}
+                                        className="flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] font-medium text-[#52525b] hover:border-[#dc2626]/40 hover:text-[#dc2626]"
+                                      >
+                                        <Trash2 className="size-3" />
+                                        清理文字稿
+                                      </button>
+                                    ))}
+                                </div>
+                              </div>
+                            </div>
+                          )}
                       </div>
 
                       <div className="mt-6 flex items-center justify-end gap-2">
@@ -1519,21 +1858,23 @@ export function OverviewPage({
 
                         <div>
                           <label className="mb-1 block text-[12px] font-medium text-[#52525b]">
-                            上传直播逐字稿 / 字幕文件（支持 .txt / .srt / .md）
+                            上传直播文字稿或录屏音视频（支持 .txt/.srt/.md 与 .mp4/.mov/.m4a/.mp3 自动离线转录）
                           </label>
                           <label className="flex cursor-pointer items-center justify-between rounded-xl border border-dashed border-black/[0.18] bg-[#f8f8f9] px-3.5 py-2.5 text-[12.5px] text-[#52525b] transition hover:border-[#161618] hover:bg-white">
                             <span className="flex items-center gap-2 truncate">
                               <Upload className="size-4 shrink-0 text-[#71717a]" />
-                              {importFile ? importFile.name : '点击选择本地文字稿或 SRT 字幕文件…'}
+                              {importFile ? importFile.name : '点击选择本地文字稿、SRT 或直播视频/音频文件…'}
                             </span>
                             {importFile && (
                               <span className="ml-2 shrink-0 font-mono text-[11px] text-[#71717a]">
-                                {(importFile.size / 1024).toFixed(1)} KB
+                                {importFile.size >= 1024 * 1024
+                                  ? `${(importFile.size / (1024 * 1024)).toFixed(1)} MB`
+                                  : `${(importFile.size / 1024).toFixed(1)} KB`}
                               </span>
                             )}
                             <input
                               type="file"
-                              accept=".txt,.srt,.md,.vtt,text/plain"
+                              accept=".txt,.srt,.md,.vtt,.mp4,.mov,.mkv,.m4a,.mp3,.wav,.aac,.flac,.webm,text/plain,video/*,audio/*"
                               className="hidden"
                               onChange={(e) => {
                                 const f = e.target.files?.[0] || null
@@ -1820,11 +2161,85 @@ export function OverviewPage({
                     )}
                   </div>
 
+                  {/* Duration Tier & Multi-Mother Merge Controls */}
+                  <div className="mt-4 space-y-2.5 rounded-2xl border border-black/[0.07] bg-[#f8f8fa] px-4 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[12px] font-medium text-[#52525b]">目标时长档位</span>
+                        <div className="flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-white p-0.5 text-[11.5px]">
+                          {(
+                            [
+                              { id: 'short', label: '短片 ~75s' },
+                              { id: 'medium', label: '中视频 2–3分' },
+                              { id: 'long', label: '长口播 4–6分' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setSelectedTier(opt.id)}
+                              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition ${
+                                selectedTier === opt.id
+                                  ? 'bg-[#161618] text-white'
+                                  : 'text-[#52525b] hover:text-[#141416]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {selectedSummary.motherCount >= 2 && (
+                        <label className="flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-[#141416]">
+                          <input
+                            type="checkbox"
+                            checked={mergeTopicsMode}
+                            onChange={(e) => setMergeTopicsMode(e.target.checked)}
+                            className="size-3.5 accent-[#161618]"
+                          />
+                          <span>合并已选 {selectedSummary.motherCount} 个母料写 1 篇深度专题</span>
+                        </label>
+                      )}
+                    </div>
+
+                    {capacityCheck && (
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
+                          capacityCheck.status === 'sufficient'
+                            ? 'bg-emerald-50 text-emerald-800'
+                            : capacityCheck.status === 'tight'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-red-50 text-red-700'
+                        }`}
+                      >
+                        <span>{capacityCheck.message}</span>
+                        {capacityCheck.status !== 'sufficient' && capacityCheck.recommended_tier !== selectedTier && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTier(capacityCheck.recommended_tier)}
+                            className="shrink-0 cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 font-medium text-[#161618] shadow-xs hover:bg-white"
+                          >
+                            改选{capacityCheck.recommended_label}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Sticky Modal Footer */}
-                  <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.06] pt-4">
                     <div className="text-[12.5px] text-[#52525b]">
-                      已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 生成第一版文案
-                      <span className="ml-1.5 text-[11.5px] text-[#71717a]">（进面板后可随时挑角度二创）</span>
+                      {mergeTopicsMode && selectedSummary.motherCount >= 2 ? (
+                        <>
+                          合并 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 → 生成{' '}
+                          <span className="font-semibold text-[#141416]">1 篇深度长专题</span>
+                        </>
+                      ) : (
+                        <>
+                          已选 <span className="font-semibold text-[#141416]">{selectedSummary.motherCount}</span> 个母料 · 生成第一版文案
+                        </>
+                      )}
                     </div>
                     <div className="flex items-center gap-2">
                       <button
@@ -1843,7 +2258,9 @@ export function OverviewPage({
                         {(modalStep === 'analyzing' || submittingBatch) && <Loader2 className="size-3.5 animate-spin" />}
                         {modalStep === 'analyzing'
                           ? `拆解中（已出 ${liveTopics.length} 个）`
-                          : `生成第一版文案（${selectedSummary.motherCount} 篇）`}
+                          : mergeTopicsMode && selectedSummary.motherCount >= 2
+                            ? `合并生成 1 篇专题稿`
+                            : `生成第一版文案（${selectedSummary.motherCount} 篇）`}
                       </button>
                     </div>
                   </div>

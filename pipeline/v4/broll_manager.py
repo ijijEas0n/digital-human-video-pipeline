@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .common import load_profile, set_step_status, utc_now_iso
+from .script_structure import resolve_script_structure
 
 # 10 visually vetted HD Mixkit real-footage clips from v4 (zero western faces / foreign landmarks)
 VETTED_FRESH_METADATA = {
@@ -247,10 +248,16 @@ def _extract_query_terms(seg: dict[str, Any]) -> set[str]:
 
 
 def _render_broll_preview_grid(selected: list[dict[str, Any]], out_jpg: pathlib.Path) -> None:
-    cols, rows = 4, 4
+    if not selected:
+        grid = np.zeros((342, 270 * 4, 3), dtype=np.uint8)
+        cv2.imwrite(str(out_jpg), grid, [cv2.IMWRITE_JPEG_QUALITY, 86])
+        return
+    shown = selected[:24]
+    cols = 4
+    rows = max(1, (len(shown) + cols - 1) // cols)
     cw, ch = 270, 342
     grid = np.zeros((rows * ch, cols * cw, 3), dtype=np.uint8)
-    for k, shot in enumerate(selected[:16]):
+    for k, shot in enumerate(shown):
         src = shot["src"]
         frame = None
         if src.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
@@ -267,8 +274,9 @@ def _render_broll_preview_grid(selected: list[dict[str, Any]], out_jpg: pathlib.
             frame = np.zeros((ch, cw, 3), dtype=np.uint8)
         thumb = cv2.resize(frame, (cw, ch), interpolation=cv2.INTER_AREA)
         cv2.rectangle(thumb, (0, 0), (cw, 36), (0, 0, 0), -1)
-        label = f"{shot['seg_id']} | {shot['asset_id'][:18]}"
-        cv2.putText(thumb, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 235, 255), 1, cv2.LINE_AA)
+        prefix = "PIP " if shot.get("visual_type") == "broll_pip" else ""
+        label = f"{prefix}{shot['seg_id']} | {shot['asset_id'][:15]}"
+        cv2.putText(thumb, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 235, 255), 1, cv2.LINE_AA)
         r, c = divmod(k, cols)
         grid[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw] = thumb
     cv2.imwrite(str(out_jpg), grid, [cv2.IMWRITE_JPEG_QUALITY, 86])
@@ -309,89 +317,150 @@ def run_broll_step(
             and x.get("type") in ("video", "photo")
             and pathlib.Path(x["file"]).is_file()
         ]
-        if len(pool) < 16:
-            raise RuntimeError(f"B-roll pool too small ({len(pool)} < 16). Run merge-fresh or ingest assets first.")
+        if not pool:
+            # Fallback to any existing video/photo in index so long videos never hard-crash on sparse libraries
+            pool = [x for x in items if x.get("type") in ("video", "photo") and pathlib.Path(x["file"]).is_file()]
+        if not pool:
+            raise RuntimeError("B-roll pool is empty (0 existing files). Run merge-fresh or ingest assets first.")
 
         ledger = load_usage_ledger(profile)
         cooldown_n = int(profile["structure"].get("broll_cooldown_videos", 3))
         recent_entries = [h for h in ledger.get("history", []) if h.get("topic_id") != run_dir.name][-cooldown_n:]
         recent_penalty: dict[str, float] = {}
         for recency_idx, h in enumerate(recent_entries):
-            # More recent -> stronger penalty (guarantees 0 overlap across N consecutive videos while pool >= 16*N)
             pen = 25.0 + 10.0 * recency_idx
             for aid in h.get("asset_ids", []):
                 recent_penalty[aid] = max(recent_penalty.get(aid, 0.0), pen)
 
-        struct = profile["structure"]
-        broll_segs = list(struct["broll_segs"])
-        shots_per_seg = int(struct.get("shots_per_broll_seg", 2))
-        avatar_set = set(struct["avatar_segs"]) | {struct["cta_seg"]}
-        seg_order = [f"seg_{i:02d}" for i in range(1, 15)]
+        st = resolve_script_structure(script, profile)
+        broll_set = set(st["broll_segs"])
+        pip_set = set(st["pip_segs"])
+        info_card_set = set(st["info_card_segs"])
+        avatar_set = set(st["avatar_segs"]) | ({st["cta_seg"]} if st["cta_seg"] else set())
+        default_shots_per_seg = int(st["tier_spec"].get("shots_per_broll_seg", profile["structure"].get("shots_per_broll_seg", 2)))
+        seg_order = list(st["seg_ids"])
         seg_by_id = {s["id"]: s for s in script["segments"]}
 
-        used_in_video: set[str] = set()
-        visuals = []
-        chosen_details = []
+        # Track per-asset usage count and last-used timestamp inside this video for graceful long-video fallback
+        used_count_in_video: dict[str, int] = {}
+        last_used_t_in_video: dict[str, float] = {}
+        visuals: list[dict[str, Any]] = []
+        chosen_details: list[dict[str, Any]] = []
         photo_motion_idx = 0
         video_count = 0
+        reuse_fallback_count = 0
+
+        # Dynamic video quota (~60-70% of planned shots)
+        est_total_shots = len(broll_set) * default_shots_per_seg + len(pip_set)
+        target_video_quota = max(6, int(round(est_total_shots * 0.68)))
+
+        def _pick_candidates(q_terms: set[str], count: int, cur_t: float) -> list[dict[str, Any]]:
+            nonlocal reuse_fallback_count
+            picks: list[dict[str, Any]] = []
+            picked_here: set[str] = set()
+            for _ in range(count):
+                # Level 1/2: unused in current video first (recent cooldown applied via score penalty)
+                unused = [c for c in pool if used_count_in_video.get(c["id"], 0) == 0 and c["id"] not in picked_here]
+                if unused:
+                    candidates = unused
+                    is_reuse = False
+                else:
+                    # Level 3 fallback: allow reuse for ultra-long videos, prioritizing assets unused for >= 90s
+                    candidates = [c for c in pool if c["id"] not in picked_here] or list(pool)
+                    is_reuse = True
+
+                scored = []
+                for cand in candidates:
+                    cid = cand["id"]
+                    c_tags = set(cand.get("tags") or [])
+                    desc = str(cand.get("description", "")) + " " + str(cand.get("school", ""))
+                    tag_hits = len(q_terms & c_tags)
+                    desc_hits = sum(1 for qt in q_terms if qt in desc)
+                    type_bonus = 2.2 if (cand["type"] == "video" and video_count < target_video_quota) else (0.8 if cand["type"] == "photo" else 0.3)
+                    fresh_bonus = 0.6 if cid.startswith("fresh_") else 0.0
+                    score = tag_hits * 3.0 + desc_hits * 1.5 + type_bonus + fresh_bonus + float(cand.get("quality_score", 4)) * 0.2
+                    score -= recent_penalty.get(cid, 0.0)
+                    if is_reuse:
+                        u_cnt = used_count_in_video.get(cid, 0)
+                        gap_sec = cur_t - last_used_t_in_video.get(cid, -999.0)
+                        # Strongly penalize recent repeats (<90s) and higher repeat counts
+                        score -= u_cnt * 40.0
+                        if gap_sec < 90.0:
+                            score -= (90.0 - gap_sec) * 0.8
+                    scored.append((score, cand))
+
+                scored.sort(key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
+                best = scored[0][1]
+                if is_reuse:
+                    reuse_fallback_count += 1
+                picked_here.add(best["id"])
+                picks.append(best)
+            return picks
 
         for idx, sid in enumerate(seg_order):
-            if sid not in broll_segs:
+            if sid not in broll_set and sid not in pip_set:
                 continue
             seg = seg_by_id[sid]
             q_terms = _extract_query_terms(seg)
             t0 = float(seg_timings[sid]["start"])
             t1 = float(seg_timings[sid]["end"])
-            if idx + 1 < len(seg_order):
+            is_pip = sid in pip_set
+
+            if not is_pip and idx + 1 < len(seg_order):
                 next_sid = seg_order[idx + 1]
                 next_start = float(seg_timings[next_sid]["start"])
-                if next_sid not in avatar_set and next_start > t1:
+                if next_sid not in avatar_set and next_sid not in info_card_set and next_start > t1:
                     t1 = next_start
 
-            # Score all unused candidates
-            scored = []
-            for cand in pool:
-                cid = cand["id"]
-                if cid in used_in_video:
-                    continue
-                c_tags = set(cand.get("tags") or [])
-                desc = str(cand.get("description", "")) + " " + str(cand.get("school", ""))
-                tag_hits = len(q_terms & c_tags)
-                desc_hits = sum(1 for qt in q_terms if qt in desc)
-                # Prefer real videos (~60-70% of shots) + quality score - cooldown penalty
-                type_bonus = 2.2 if (cand["type"] == "video" and video_count < 11) else (0.8 if cand["type"] == "photo" else 0.3)
-                fresh_bonus = 0.6 if cid.startswith("fresh_") else 0.0
-                score = tag_hits * 3.0 + desc_hits * 1.5 + type_bonus + fresh_bonus + float(cand.get("quality_score", 4)) * 0.2
-                score -= recent_penalty.get(cid, 0.0)
-                scored.append((score, cand))
+            seg_dur = max(0.5, t1 - t0)
+            if is_pip:
+                shots_here = 1
+            else:
+                # Keep comfortable visual rhythm (~3-4.5s/shot; short segs <3.6s use 1 shot)
+                shots_here = 1 if seg_dur < 3.6 else default_shots_per_seg
 
-            scored.sort(key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
-            picks = [c for _, c in scored[:shots_per_seg]]
-            step_t = (t1 - t0) / float(shots_per_seg)
+            picks = _pick_candidates(q_terms, shots_here, t0)
+            step_t = seg_dur / float(shots_here)
 
             for j, pick in enumerate(picks):
-                used_in_video.add(pick["id"])
+                pid_asset = pick["id"]
+                prev_uses = used_count_in_video.get(pid_asset, 0)
+                used_count_in_video[pid_asset] = prev_uses + 1
                 s_start = round(t0 + j * step_t, 3)
-                s_end = round(t1 if j == shots_per_seg - 1 else t0 + (j + 1) * step_t, 3)
+                s_end = round(t1 if j == shots_here - 1 else t0 + (j + 1) * step_t, 3)
+                last_used_t_in_video[pid_asset] = s_end
+
+                start_offset = 0.0
                 if pick["type"] == "video":
                     motion = "none"
                     video_count += 1
+                    if prev_uses > 0:
+                        vid_dur = float(pick.get("duration_sec") or 6.0)
+                        start_offset = round((prev_uses * 2.3) % max(1.0, vid_dur - 1.5), 2)
                 else:
-                    motion = PHOTO_MOTIONS[photo_motion_idx % len(PHOTO_MOTIONS)]
+                    motion = PHOTO_MOTIONS[(photo_motion_idx + prev_uses) % len(PHOTO_MOTIONS)]
                     photo_motion_idx += 1
-                visuals.append({
+
+                vtype = "broll_pip" if is_pip else "broll_full"
+                vis_entry: dict[str, Any] = {
                     "start": s_start,
                     "end": s_end,
-                    "type": "broll_full",
+                    "type": vtype,
                     "src": pick["file"],
                     "motion": motion,
-                })
+                }
+                if start_offset > 0.0:
+                    vis_entry["start_offset"] = start_offset
+                visuals.append(vis_entry)
                 chosen_details.append({
                     "seg_id": sid,
-                    "asset_id": pick["id"],
+                    "visual_type": vtype,
+                    "asset_id": pid_asset,
                     "asset_type": pick["type"],
                     "src": pick["file"],
                     "motion": motion,
+                    "start_offset": start_offset,
+                    "reused_in_video": prev_uses > 0,
                     "start": s_start,
                     "end": s_end,
                     "tags": pick.get("tags") or [],
@@ -402,11 +471,15 @@ def run_broll_step(
         preview_jpg = run_dir / "broll_preview.jpg"
         _render_broll_preview_grid(chosen_details, preview_jpg)
 
+        pip_shots = sum(1 for v in visuals if v.get("type") == "broll_pip")
         plan = {
             "topic_id": run_dir.name,
+            "duration_tier": st["duration_tier"],
             "total_shots": len(visuals),
             "video_shots": video_count,
             "photo_shots": len(visuals) - video_count,
+            "pip_shots": pip_shots,
+            "reuse_fallback_count": reuse_fallback_count,
             "preview_jpg": str(preview_jpg),
             "visuals": visuals,
             "details": chosen_details,
@@ -418,7 +491,7 @@ def run_broll_step(
             history.append({
                 "topic_id": run_dir.name,
                 "used_at": utc_now_iso(),
-                "asset_ids": [d["asset_id"] for d in chosen_details],
+                "asset_ids": list(dict.fromkeys(d["asset_id"] for d in chosen_details)),
             })
             ledger["history"] = history[-100:]
             save_usage_ledger(profile, ledger)
@@ -431,10 +504,16 @@ def run_broll_step(
                 "total_shots": len(visuals),
                 "video_shots": video_count,
                 "photo_shots": len(visuals) - video_count,
+                "pip_shots": pip_shots,
+                "reuse_fallback_count": reuse_fallback_count,
                 "preview_jpg": str(preview_jpg),
             },
         )
-        print(f"[broll DONE] {run_dir.name}: {len(visuals)} shots ({video_count} video + {len(visuals)-video_count} photo) -> {preview_jpg.name}", flush=True)
+        print(
+            f"[broll DONE] {run_dir.name}: {len(visuals)} shots ({video_count} video + {len(visuals)-video_count} photo, "
+            f"{pip_shots} pip, reuse={reuse_fallback_count}) -> {preview_jpg.name}",
+            flush=True,
+        )
         return plan
     except Exception as e:
         set_step_status(run_dir, "broll", "failed", error=str(e))

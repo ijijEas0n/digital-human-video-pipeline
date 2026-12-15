@@ -21,7 +21,17 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { ApiError, api } from '../api'
-import type { AudioMixSettings, BrollItem, LocateResult, ReworkItem, ReworkPlan, RunDetail, SubtitleStyle } from '../types'
+import type {
+  AudioMixSettings,
+  BrollCategory,
+  BrollItem,
+  LocateResult,
+  ReworkItem,
+  ReworkPlan,
+  RunDetail,
+  SubtitleStyle,
+  TextEditScope,
+} from '../types'
 
 interface Props {
   detail: RunDetail
@@ -47,6 +57,59 @@ export function VideoReviewPage({
   onSwitchVersion,
   onUpdated,
 }: Props) {
+  const [continuingAudio, setContinuingAudio] = useState(false)
+  const [rerollingParaIdx, setRerollingParaIdx] = useState<number | null>(null)
+  const isAudioReviewPending = detail.review_status === 'audio_review_pending'
+
+  const chapterJumps = useMemo(() => {
+    const chs = detail.script?.chapters || []
+    const segTimings = detail.subtitles_aligned?.seg_timings || {}
+    const paras = detail.script?.paragraphs || []
+    const paraMap = new Map(paras.map((p) => [p.para_id, p.seg_ids || []]))
+    return chs
+      .map((ch) => {
+        const sids: string[] = []
+        for (const pid of ch.para_ids || []) {
+          sids.push(...(paraMap.get(pid) || []))
+        }
+        const firstSid = sids.find((sid) => segTimings[sid])
+        if (!firstSid) return null
+        return {
+          chapter_id: ch.chapter_id,
+          label: ch.label,
+          title: ch.title || ch.label,
+          start: segTimings[firstSid].start,
+        }
+      })
+      .filter((x): x is { chapter_id: string; label: string; title: string; start: number } => Boolean(x))
+  }, [detail.script?.chapters, detail.script?.paragraphs, detail.subtitles_aligned?.seg_timings])
+
+  const handleConfirmAudioContinue = async () => {
+    setContinuingAudio(true)
+    try {
+      await api.confirmAudioContinue(detail.run_id)
+      flash('配音已确认，后台已开始匹配画面、生成口型与合成成片')
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '继续制作失败')
+    } finally {
+      setContinuingAudio(false)
+    }
+  }
+
+  const handleRerollAudioDuringReview = async (paraIdx: number) => {
+    setRerollingParaIdx(paraIdx)
+    try {
+      await api.rerollAudioPara(detail.run_id, { para_idx: paraIdx, speed_tier: 'normal' })
+      flash(`第 ${paraIdx} 段已重新配音，可直接回听核对`)
+      onUpdated()
+    } catch (e) {
+      flash(e instanceof Error ? e.message : '重配失败')
+    } finally {
+      setRerollingParaIdx(null)
+    }
+  }
+
   const prefersReduced = useReducedMotion()
   const videoRef = useRef<HTMLVideoElement>(null)
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -113,6 +176,20 @@ export function VideoReviewPage({
   const [composerLoc, setComposerLoc] = useState<LocateResult | null>(null)
   const [noteInput, setNoteInput] = useState('')
   const [compiling, setCompiling] = useState(false)
+  // In-composer @ phrase/character picker + mandatory scope choice
+  const noteInputRef = useRef<HTMLInputElement | null>(null)
+  const [atPickerOpen, setAtPickerOpen] = useState(false)
+  const [brollPickerOpen, setBrollPickerOpen] = useState(false)
+  const [brollPickerCategory, setBrollPickerCategory] = useState<string>('recommended')
+  const [brollPickerKind, setBrollPickerKind] = useState<'all' | 'video' | 'photo'>('all')
+  const [brollPickerQuery, setBrollPickerQuery] = useState('')
+  const [brollPickerLoading, setBrollPickerLoading] = useState(false)
+  const [brollCategories, setBrollCategories] = useState<BrollCategory[]>([])
+  const [atTriggerIndex, setAtTriggerIndex] = useState<number | null>(null)
+  const [charSelStart, setCharSelStart] = useState<number | null>(null)
+  const [charSelEnd, setCharSelEnd] = useState<number | null>(null)
+  const [isCharDragging, setIsCharDragging] = useState(false)
+  const [lockedMention, setLockedMention] = useState<{ text: string; edit_scope: TextEditScope } | null>(null)
 
   // Consolidated rework draft isolated per (run_id, activeVer)
   const [reworkItems, setReworkItems] = useState<ReworkItem[]>(detail.rework_draft || [])
@@ -135,6 +212,16 @@ export function VideoReviewPage({
     setReworkItems(detail.rework_draft || [])
     setComposerOpen(false)
     setComposerLoc(null)
+    setAtPickerOpen(false)
+    setBrollPickerOpen(false)
+    setBrollPickerCategory('recommended')
+    setBrollPickerKind('all')
+    setBrollPickerQuery('')
+    setAtTriggerIndex(null)
+    setCharSelStart(null)
+    setCharSelEnd(null)
+    setIsCharDragging(false)
+    setLockedMention(null)
     setExpandedDetailId(null)
     setConfirmModal(null)
     setCurrentTime(0)
@@ -289,14 +376,59 @@ export function VideoReviewPage({
     }
   }, [reworkItems, detail.run_id, activeVer, isReadOnlyArchive])
 
-  // Load real B-roll candidates only on demand when user expands "微调"
+  // Load real B-roll candidates on demand for either the composer "换画面" picker or tray "微调"
   useEffect(() => {
-    if (!expandedDetailId || brollChoices.length > 0) return
+    if (!expandedDetailId && !brollPickerOpen) return
+    let cancelled = false
+    setBrollPickerLoading(true)
+    const reqCat = brollPickerOpen && brollPickerCategory !== 'recommended' ? brollPickerCategory : 'all'
+    const reqKind = brollPickerOpen ? brollPickerKind : 'all'
+    const reqQ = brollPickerOpen ? brollPickerQuery.trim() : ''
     api
-      .listBroll('all', '')
-      .then((r) => setBrollChoices(r.items.slice(0, 18)))
+      .listBroll(reqKind, reqQ, reqCat)
+      .then((r) => {
+        if (!cancelled) {
+          setBrollChoices(r.items)
+          if (r.categories?.length) setBrollCategories(r.categories)
+        }
+      })
       .catch(() => {})
-  }, [expandedDetailId, brollChoices.length])
+      .finally(() => {
+        if (!cancelled) setBrollPickerLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [expandedDetailId, brollPickerOpen, brollPickerCategory, brollPickerKind, brollPickerQuery])
+
+  // Scoped candidates for composer "换画面": never dump the entire library at once;
+  // default to top 4 sentence-matched recommendations, or narrow strictly by chosen scene category.
+  const scopedBrollChoices = useMemo(() => {
+    const curAssetId = composerLoc?.shot_detail?.asset_id
+    const filtered = brollChoices.filter((b) => b.id !== curAssetId)
+    if (brollPickerCategory !== 'recommended' || brollPickerQuery.trim()) {
+      return filtered.slice(0, 8)
+    }
+    const segText = (composerLoc?.seg_text || '').toLowerCase()
+    const curTags = (composerLoc?.shot_detail?.tags || []).map((t) => t.toLowerCase())
+    const scored = filtered.map((b) => {
+      const hay = `${(b.tags || []).join(' ')} ${b.description || ''} ${b.school || ''}`.toLowerCase()
+      let score = b.type === 'video' ? 1 : 0
+      for (const tg of b.tags || []) {
+        const tl = tg.toLowerCase()
+        if (tl && segText.includes(tl)) score += 4
+        if (tl && curTags.includes(tl)) score += 2
+      }
+      // 2-char Chinese keyword overlap with sentence text
+      for (let i = 0; i < segText.length - 1; i++) {
+        const bi = segText.slice(i, i + 2)
+        if (/^[\u4e00-\u9fff]{2}$/.test(bi) && hay.includes(bi)) score += 1
+      }
+      return { item: b, score }
+    })
+    scored.sort((a, b) => b.score - a.score)
+    return scored.slice(0, 4).map((x) => x.item)
+  }, [brollChoices, brollPickerCategory, brollPickerQuery, composerLoc])
 
   const flash = (msg: string) => {
     setToast(msg)
@@ -338,16 +470,56 @@ export function VideoReviewPage({
   }, [detail.voice_meta, detail.subtitles_aligned])
 
   const segTimings = detail.subtitles_aligned?.seg_timings || {}
+  const orderedSegTimings = useMemo(
+    () =>
+      Object.entries(segTimings).sort((a, b) =>
+        a[1].start !== b[1].start ? a[1].start - b[1].start : a[1].end - b[1].end
+      ),
+    [segTimings]
+  )
+
+  const segSeekTime = (tm: { start: number; end: number }) => {
+    const dur = Math.max(0, tm.end - tm.start)
+    return tm.start + Math.min(0.04, dur * 0.25)
+  }
+
   const activeSegId = useMemo(() => {
-    for (const [sid, tm] of Object.entries(segTimings)) {
+    let matched: string | null = null
+    // Pass 1: strict [start, end) interior; later segment wins on touching boundaries
+    for (let i = 0; i < orderedSegTimings.length; i++) {
+      const [sid, tm] = orderedSegTimings[i]
+      const isLast = i === orderedSegTimings.length - 1
+      if ((currentTime >= tm.start && currentTime < tm.end) || (isLast && currentTime >= tm.start && currentTime <= tm.end + 0.05)) {
+        matched = sid
+      }
+    }
+    if (matched) return matched
+    // Pass 2: slight browser seek rounding just before a segment start (-0.02s)
+    for (const [sid, tm] of orderedSegTimings) {
+      if (currentTime >= tm.start - 0.02 && currentTime < tm.end) {
+        matched = sid
+      }
+    }
+    if (matched) return matched
+    // Pass 3: brief trailing pause (+0.05s) only when no subsequent segment has started
+    for (const [sid, tm] of orderedSegTimings) {
       if (currentTime >= tm.start && currentTime <= tm.end + 0.05) return sid
     }
     return null
-  }, [segTimings, currentTime])
+  }, [orderedSegTimings, currentTime])
 
   const activeSubtitleText = useMemo(() => {
     const subs = detail.subtitles_aligned?.subtitles || []
-    const cur = subs.find((s) => currentTime >= s.start && currentTime <= s.end + 0.08)
+    let cur = null as (typeof subs)[number] | null
+    for (const s of subs) {
+      if (currentTime >= s.start && currentTime < s.end) cur = s
+    }
+    if (!cur) {
+      cur = subs.find((s) => currentTime >= s.start - 0.02 && currentTime < s.end) || null
+    }
+    if (!cur) {
+      cur = subs.find((s) => currentTime >= s.start && currentTime <= s.end + 0.08) || null
+    }
     return cur?.text || subs[0]?.text || '扣除专项后真实保研率仅两三成'
   }, [detail.subtitles_aligned, currentTime])
 
@@ -530,90 +702,233 @@ export function VideoReviewPage({
         flash(loc.error || '当前位置无法定位，请点击右侧具体句子后再标记')
         return
       }
+      const hasSegText = Boolean((loc.seg_text || '').trim())
       setComposerLoc(loc)
-      setNoteInput('')
+      setNoteInput(hasSegText ? '@' : '')
+      setAtPickerOpen(hasSegText)
+      setBrollPickerOpen(false)
+      setBrollPickerCategory('recommended')
+      setBrollPickerKind('all')
+      setBrollPickerQuery('')
+      setAtTriggerIndex(hasSegText ? 0 : null)
+      setCharSelStart(null)
+      setCharSelEnd(null)
+      setIsCharDragging(false)
+      setLockedMention(null)
       setComposerOpen(true)
     } catch {
       flash('无法定位当前时间点，请点击右侧具体句子后再标记')
     }
   }
 
-  const addQuickItem = async (action: 'swap_broll' | 'reroll_audio' | 'edit_subtitle' | 'patch_lipsync') => {
+  const handlePickBrollInComposer = (asset: BrollItem) => {
     if (!composerLoc?.valid) return
     const t = composerLoc.time_sec ?? currentTime
-    let draftItem: ReworkItem
-    if (action === 'swap_broll') {
-      draftItem = {
-        id: `rw_${Date.now()}`,
-        kind: 'executable',
-        action: 'swap_broll',
-        time_sec: t,
-        seg_id: composerLoc.seg_id,
-        label: '画面不搭 · 替换实拍素材',
-        params: { shot_idx: composerLoc.shot_idx, query_tags: ['校园', '实验室'] },
-      }
-    } else if (action === 'reroll_audio') {
-      draftItem = {
-        id: `rw_${Date.now()}`,
-        kind: 'executable',
-        action: 'reroll_audio',
-        time_sec: t,
-        seg_id: composerLoc.seg_id,
-        label: `第 ${composerLoc.para_idx} 段重配音`,
-        params: { para_idx: composerLoc.para_idx, speed_tier: 'normal' },
-      }
-    } else if (action === 'patch_lipsync') {
-      draftItem = {
-        id: `rw_${Date.now()}`,
-        kind: 'executable',
-        action: 'patch_lipsync',
-        time_sec: t,
-        seg_id: composerLoc.seg_id,
-        label: '重做本段露脸口型',
-        params: { seg_id: composerLoc.seg_id },
-      }
-    } else {
-      draftItem = {
+    const desc = asset.description || asset.school || asset.id
+    const draftItem: ReworkItem = {
+      id: `rw_${Date.now()}`,
+      kind: 'executable',
+      action: 'swap_broll',
+      time_sec: t,
+      seg_id: composerLoc.seg_id,
+      label: `换画面 → ${desc}`,
+      scope_desc: `仅替换当前画面并重合成（¥0，保留其他片段）`,
+      est_cost_cny: 0,
+      params: {
+        shot_idx: composerLoc.shot_idx,
+        asset_id: asset.id,
+        asset_desc: desc,
+      },
+    }
+    setReworkItems((prev) => [...prev, draftItem])
+    setBrollPickerOpen(false)
+    setAtPickerOpen(false)
+    setComposerOpen(false)
+  }
+
+  const addQuickItem = async (action: 'delete_segment') => {
+    if (!composerLoc?.valid) return
+    const t = composerLoc.time_sec ?? currentTime
+    const segTxt = composerLoc.seg_text || ''
+    const snippet = segTxt.slice(0, 18) + (segTxt.length > 18 ? '…' : '')
+    const draftItem: ReworkItem = {
+      id: `rw_${Date.now()}`,
+      kind: 'executable',
+      action: 'delete_segment',
+      time_sec: t,
+      seg_id: composerLoc.seg_id,
+      label: `删整句：「${snippet}」`,
+      scope_desc: '从成片裁掉本句并自动前移后续时间轴，¥0 不重做后面口型',
+      est_cost_cny: 0,
+      params: { seg_id: composerLoc.seg_id, seg_text: segTxt },
+    }
+    setReworkItems((prev) => [...prev, draftItem])
+    setComposerOpen(false)
+  }
+
+  const handleCompileNaturalLanguage = async (forceDeleteSelected = false) => {
+    const txt = forceDeleteSelected ? '' : noteInput.trim()
+    if (!forceDeleteSelected && !txt) return
+    const targetSegId = composerLoc?.valid ? composerLoc.seg_id : null
+    const t = composerLoc?.valid ? (composerLoc.time_sec ?? currentTime) : currentTime
+
+    // Deterministic fast path when user picked exact @span + mandatory scope and typed final text (or clicked 直接删除)
+    if (lockedMention && composerLoc?.valid) {
+      const replaceText = txt
+      const isAvatar = Boolean(composerLoc.is_lipsync_anchor ?? composerLoc.is_avatar)
+      const estCost =
+        lockedMention.edit_scope === 'subtitle_only'
+          ? 0
+          : lockedMention.edit_scope === 'subtitle_audio'
+            ? 0.03
+            : 0.48
+      const newItem: ReworkItem = {
         id: `rw_${Date.now()}`,
         kind: 'executable',
         action: 'edit_subtitle',
         time_sec: t,
         seg_id: composerLoc.seg_id,
-        label: `修正字幕：${composerLoc.sub_text || ''}`,
+        scope_missing: false,
+        label: replaceText
+          ? `改文字：「${lockedMention.text}」→「${replaceText}」`
+          : `删文字：「${lockedMention.text}」`,
+        est_cost_cny: estCost,
         params: {
-          sub_idx: composerLoc.sub_idx,
-          old_text: composerLoc.sub_text || '',
-          new_text: composerLoc.sub_text || '',
+          seg_id: composerLoc.seg_id,
+          para_idx: composerLoc.para_idx,
+          find_text: lockedMention.text,
+          replace_text: replaceText,
+          edit_scope: lockedMention.edit_scope,
+          scope_required: true,
+          is_avatar: isAvatar,
         },
       }
+      setReworkItems((prev) => [...prev, newItem])
+      setNoteInput('')
+      setLockedMention(null)
+      setAtPickerOpen(false)
+      setComposerOpen(false)
+      return
     }
 
-    setReworkItems((prev) => [...prev, draftItem])
-    if (action === 'edit_subtitle') {
-      setExpandedDetailId(draftItem.id)
-    }
-    setComposerOpen(false)
-  }
-
-  const handleCompileNaturalLanguage = async () => {
-    const txt = noteInput.trim()
-    if (!txt) return
     setCompiling(true)
     try {
-      const t = composerLoc?.valid ? (composerLoc.time_sec ?? currentTime) : currentTime
       const res = await api.compileRework(detail.run_id, {
         note: txt,
         time_sec: t,
+        seg_id: targetSegId,
         version: activeVer,
+        require_scope: true,
       })
       setReworkItems((prev) => [...prev, ...res.items])
       setNoteInput('')
+      setLockedMention(null)
+      setAtPickerOpen(false)
       setComposerOpen(false)
     } catch (e) {
       flash(e instanceof Error ? e.message : '解析失败，请直接点选快捷标签')
     } finally {
       setCompiling(false)
     }
+  }
+
+  const composerChars = useMemo(() => Array.from(composerLoc?.seg_text || ''), [composerLoc?.seg_text])
+
+  const pickedCharRange = useMemo(() => {
+    if (charSelStart === null || charSelEnd === null) return null
+    const lo = Math.min(charSelStart, charSelEnd)
+    const hi = Math.max(charSelStart, charSelEnd)
+    const text = composerChars.slice(lo, hi + 1).join('')
+    return text ? { lo, hi, text } : null
+  }, [charSelStart, charSelEnd, composerChars])
+
+  useEffect(() => {
+    if (!isCharDragging) return
+    const onUp = () => setIsCharDragging(false)
+    window.addEventListener('mouseup', onUp)
+    return () => window.removeEventListener('mouseup', onUp)
+  }, [isCharDragging])
+
+  useEffect(() => {
+    if (!atPickerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        handleCancelAtPicker()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [atPickerOpen, atTriggerIndex])
+
+  const handleNoteInputChange = (val: string, cursorPos: number | null) => {
+    if (atPickerOpen) return
+    const prev = noteInput
+    setNoteInput(val)
+    if (val.length > prev.length && composerChars.length > 0) {
+      const idx = cursorPos !== null ? cursorPos - 1 : val.length - 1
+      const ch = val[idx]
+      if (ch === '@' || ch === '＠') {
+        setAtTriggerIndex(idx)
+        setCharSelStart(null)
+        setCharSelEnd(null)
+        setIsCharDragging(false)
+        setAtPickerOpen(true)
+        noteInputRef.current?.blur()
+      }
+    }
+  }
+
+  const handleCancelAtPicker = () => {
+    setNoteInput((prev) => {
+      if (atTriggerIndex !== null && (prev[atTriggerIndex] === '@' || prev[atTriggerIndex] === '＠')) {
+        return prev.slice(0, atTriggerIndex) + prev.slice(atTriggerIndex + 1)
+      }
+      return prev
+    })
+    setAtPickerOpen(false)
+    setAtTriggerIndex(null)
+    setCharSelStart(null)
+    setCharSelEnd(null)
+    setIsCharDragging(false)
+    window.setTimeout(() => noteInputRef.current?.focus(), 0)
+  }
+
+  const handleConfirmAtPickWithScope = (scope: TextEditScope) => {
+    if (!pickedCharRange) return
+    const pickedText = pickedCharRange.text
+    setLockedMention({ text: pickedText, edit_scope: scope })
+    // Clear the input so the fixed "改成：" prefix + light placeholder appear cleanly right away
+    setNoteInput('')
+    setAtPickerOpen(false)
+    setAtTriggerIndex(null)
+    setCharSelStart(null)
+    setCharSelEnd(null)
+    window.setTimeout(() => noteInputRef.current?.focus(), 0)
+  }
+
+  const handlePickTextEditScope = (itemId: string, scope: TextEditScope) => {
+    setReworkItems((prev) =>
+      prev.map((it) => {
+        if (it.id !== itemId) return it
+        const p: Record<string, unknown> = { ...(it.params || {}), edit_scope: scope, scope_required: true }
+        const lipsyncCost = Number(p.lipsync_est_cost_cny ?? 0.45)
+        const estCost = scope === 'subtitle_only' ? 0 : scope === 'subtitle_audio' ? 0.03 : Number((0.03 + lipsyncCost).toFixed(2))
+        const scopeDesc =
+          scope === 'subtitle_only'
+            ? '仅修正画面显示字幕（¥0，不重配音、不重做口型）'
+            : scope === 'subtitle_audio'
+              ? `改文稿 + 仅重配本段声音并重对齐字幕（不重做口型）`
+              : `改文稿 + 重配本段声音并重对齐 + 重做本句露脸口型`
+        return {
+          ...it,
+          scope_missing: false,
+          est_cost_cny: estCost,
+          scope_desc: scopeDesc,
+          params: p,
+        }
+      })
+    )
   }
 
   const updateItemParams = (id: string, patch: Record<string, unknown>, newLabel?: string) => {
@@ -752,7 +1067,16 @@ export function VideoReviewPage({
   ]
   const displayItems = useMemo(() => {
     if (!plan) return reworkItems
-    return [...plan.executable_items, ...plan.clarification_items, ...plan.unsupported_items]
+    const execVisible = plan.executable_items.filter((it) => !it.params?.from_text_edit)
+    const pendingScope = plan.pending_scope_items || []
+    return [...pendingScope, ...execVisible, ...plan.clarification_items, ...plan.unsupported_items]
+  }, [plan, reworkItems])
+
+  const missingScopeCount = useMemo(() => {
+    if (plan && typeof plan.missing_scope_count === 'number') return plan.missing_scope_count
+    return reworkItems.filter(
+      (it) => it.kind === 'executable' && it.action === 'edit_subtitle' && it.params?.scope_required && !it.params?.edit_scope
+    ).length
   }, [plan, reworkItems])
 
   const markerTimes = useMemo(
@@ -898,6 +1222,53 @@ export function VideoReviewPage({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Phase A Audio Review Gate Banner (only shown when paused before paid lipsync) */}
+      {isAudioReviewPending && (
+        <div className="mx-6 mt-3 rounded-2xl border border-amber-200 bg-amber-50/85 px-4 py-3 text-[12.5px] text-amber-950">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="font-semibold">Phase A 配音已完成（尚未进入付费对口型）</div>
+              <div className="text-[11.5px] text-amber-800">
+                请先试听下方完整配音；若某段听感不满意，可点击对应段落低成本重配，确认无误后再继续生成人物口型与成片。
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={continuingAudio || rerollingParaIdx !== null}
+              onClick={handleConfirmAudioContinue}
+              className="flex h-9 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white hover:bg-[#2c2c30] disabled:opacity-50"
+            >
+              {continuingAudio ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
+              确认音质，继续做口型与成片
+            </button>
+          </div>
+          {detail.active_voice_file && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-3">
+              <audio
+                controls
+                className="h-9 min-w-[260px] flex-1"
+                src={api.mediaUrl(detail.run_id, detail.active_voice_file, detail.updated_at || undefined)}
+              />
+              {detail.voice_meta?.paragraphs && detail.voice_meta.paragraphs.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {detail.voice_meta.paragraphs.map((p, idx) => (
+                    <button
+                      key={p.para_id}
+                      type="button"
+                      disabled={rerollingParaIdx !== null}
+                      onClick={() => handleRerollAudioDuringReview(idx + 1)}
+                      className="cursor-pointer rounded-full border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      {rerollingParaIdx === idx + 1 ? '重配中…' : `重配第 ${idx + 1} 段`}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Live Reworking Status Bar */}
       {isWorking && (
@@ -1046,6 +1417,31 @@ export function VideoReviewPage({
                 )}
               </div>
             </div>
+
+            {/* Quick Chapter Jump Strip for Medium / Long Videos */}
+            {chapterJumps.length >= 2 && (
+              <div className="mt-2 flex w-full flex-wrap items-center gap-1 px-1">
+                {chapterJumps.map((ch, idx) => {
+                  const nextStart = chapterJumps[idx + 1]?.start ?? totalDur + 1
+                  const active = currentTime >= ch.start - 0.1 && currentTime < nextStart - 0.1
+                  return (
+                    <button
+                      key={ch.chapter_id}
+                      type="button"
+                      title={`${ch.title} (${fmtTime(ch.start)})`}
+                      onClick={() => seekTo(ch.start)}
+                      className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                        active
+                          ? 'bg-[#161618] text-white'
+                          : 'bg-[#efeff2] text-[#52525b] hover:bg-[#e4e4e7] hover:text-[#161618]'
+                      }`}
+                    >
+                      {idx + 1}.{ch.label}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
 
             {/* Lightweight Marked-Issue Dot Strip (no complex timeline!) */}
             {markerTimes.length > 0 && (
@@ -1524,78 +1920,428 @@ export function VideoReviewPage({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setComposerOpen(false)}
+                        onClick={() => {
+                          setAtPickerOpen(false)
+                          setComposerOpen(false)
+                        }}
                         className="cursor-pointer text-[#71717a] hover:text-[#161618]"
                       >
                         <X className="size-4" />
                       </button>
                     </div>
 
-                    {/* Context-Filtered Quick Issue Chips (only applicable actions!) */}
-                    <div className="flex flex-wrap gap-2">
-                      {composerLoc.applicable_quick_actions?.includes('swap_broll') && (
-                        <button
-                          type="button"
-                          onClick={() => addQuickItem('swap_broll')}
-                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                        >
-                          画面不搭
-                        </button>
-                      )}
-                      {composerLoc.applicable_quick_actions?.includes('reroll_audio') && (
-                        <button
-                          type="button"
-                          onClick={() => addQuickItem('reroll_audio')}
-                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                        >
-                          声音不对
-                        </button>
-                      )}
-                      {composerLoc.applicable_quick_actions?.includes('edit_subtitle') && (
-                        <button
-                          type="button"
-                          onClick={() => addQuickItem('edit_subtitle')}
-                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                        >
-                          字幕错字
-                        </button>
-                      )}
-                      {composerLoc.applicable_quick_actions?.includes('patch_lipsync') && (
-                        <button
-                          type="button"
-                          onClick={() => addQuickItem('patch_lipsync')}
-                          className="h-8 cursor-pointer rounded-full border border-black/[0.1] bg-white px-3.5 text-[12px] font-medium text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white"
-                        >
-                          口型不对
-                        </button>
-                      )}
-                    </div>
+                    {/* Focused Action Chips: only 换画面 (with visual picker) and 删整句 */}
+                    {(composerLoc.applicable_quick_actions?.includes('swap_broll') ||
+                      composerLoc.applicable_quick_actions?.includes('delete_segment')) && (
+                      <div className="flex flex-wrap gap-2">
+                        {composerLoc.applicable_quick_actions?.includes('swap_broll') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrollPickerOpen((open) => {
+                                const next = !open
+                                if (next) {
+                                  setAtPickerOpen(false)
+                                } else if (composerChars.length > 0 && !lockedMention) {
+                                  setAtPickerOpen(true)
+                                }
+                                return next
+                              })
+                            }}
+                            className={`h-8 cursor-pointer rounded-full border px-3.5 text-[12px] font-medium transition ${
+                              brollPickerOpen
+                                ? 'border-[#161618] bg-[#161618] text-white'
+                                : 'border-black/[0.1] bg-white text-[#161618] hover:border-[#161618] hover:bg-[#161618] hover:text-white'
+                            }`}
+                          >
+                            {brollPickerOpen ? '收起画面挑选' : '换画面'}
+                          </button>
+                        )}
+                        {composerLoc.applicable_quick_actions?.includes('delete_segment') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAtPickerOpen(false)
+                              setBrollPickerOpen(false)
+                              addQuickItem('delete_segment')
+                            }}
+                            className="h-8 cursor-pointer rounded-full border border-red-200 bg-white px-3.5 text-[12px] font-medium text-[#dc2626] hover:border-[#dc2626] hover:bg-[#dc2626] hover:text-white"
+                          >
+                            删整句
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-                    {/* Natural Language Input (direct 1-sentence feedback) */}
-                    <div className="flex items-center gap-2">
-                      <input
-                        value={noteInput}
-                        onChange={(e) => setNoteInput(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && !compiling && handleCompileNaturalLanguage()}
-                        placeholder="或直接一句话说明怎么改，如：换成校园教学楼实拍、这段读慢一点…"
-                        className="h-9 flex-1 rounded-full border border-black/[0.1] bg-white px-3.5 text-[12.5px] outline-none focus:border-[#161618]"
-                      />
-                      <button
-                        type="button"
-                        disabled={compiling || !noteInput.trim()}
-                        onClick={handleCompileNaturalLanguage}
-                        className="flex size-9 cursor-pointer items-center justify-center rounded-full bg-[#161618] text-white hover:bg-[#2c2c30] disabled:opacity-45"
-                      >
-                        {compiling ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
-                      </button>
+                    {/* Natural Language Input — inline locked @pill + fixed "改成：" + one-click 直接删除 */}
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-2">
+                        <div
+                          className={`flex min-h-9 flex-1 items-center gap-2 rounded-full border px-3 py-1 transition ${
+                            atPickerOpen
+                              ? 'cursor-not-allowed border-black/[0.08] bg-[#efeff2]'
+                              : 'border-black/[0.1] bg-white focus-within:border-[#161618]'
+                          }`}
+                        >
+                          {lockedMention && !atPickerOpen && (
+                            <>
+                              <span className="inline-flex max-w-[235px] shrink-0 items-center gap-1 rounded-full bg-[#161618] px-2.5 py-0.5 text-[11.5px] text-white">
+                                <span className="truncate">@「{lockedMention.text}」</span>
+                                <span className="shrink-0 text-white/70">
+                                  ·{' '}
+                                  {lockedMention.edit_scope === 'subtitle_only'
+                                    ? '仅改字幕'
+                                    : lockedMention.edit_scope === 'subtitle_audio'
+                                      ? '改字+重配音'
+                                      : '改字+配音+口型'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setLockedMention(null)
+                                    setNoteInput('')
+                                    window.setTimeout(() => noteInputRef.current?.focus(), 0)
+                                  }}
+                                  className="ml-0.5 shrink-0 cursor-pointer text-white/65 hover:text-white"
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              </span>
+                              <span className="shrink-0 select-none text-[12.5px] font-medium text-[#161618]">
+                                改成：
+                              </span>
+                            </>
+                          )}
+                          <input
+                            ref={noteInputRef}
+                            value={noteInput}
+                            disabled={atPickerOpen}
+                            onChange={(e) => handleNoteInputChange(e.target.value, e.target.selectionStart)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Backspace' && !noteInput && lockedMention && !atPickerOpen) {
+                                e.preventDefault()
+                                setLockedMention(null)
+                                return
+                              }
+                              if (e.key === 'Enter' && !compiling && !atPickerOpen) {
+                                handleCompileNaturalLanguage()
+                              }
+                            }}
+                            placeholder={
+                              atPickerOpen
+                                ? '先在下方选中字词并选改动类型，完成后继续输入…'
+                                : lockedMention
+                                  ? '输入最终要改成的完整字词（回车加入待返工）'
+                                  : '输入 @ 选中本句字词并选改动类型，或直接说明怎么改…'
+                            }
+                            className={`h-7 min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[#a1a1aa] ${
+                              atPickerOpen ? 'cursor-not-allowed text-[#71717a]' : 'text-[#161618]'
+                            }`}
+                          />
+                          {lockedMention && !atPickerOpen && !noteInput.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => handleCompileNaturalLanguage(true)}
+                              className="shrink-0 cursor-pointer rounded-full border border-black/[0.12] bg-[#f8f8f9] px-2.5 py-0.5 text-[11px] font-medium text-[#52525b] hover:border-[#dc2626]/40 hover:bg-red-50 hover:text-[#dc2626]"
+                            >
+                              直接删除
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={compiling || !noteInput.trim() || atPickerOpen}
+                          onClick={() => handleCompileNaturalLanguage()}
+                          className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#161618] text-white hover:bg-[#2c2c30] disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {compiling ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+                        </button>
+                      </div>
+
+                      {/* Scoped Visual B-roll Selector when user clicks "换画面" */}
+                      <AnimatePresence>
+                        {brollPickerOpen && (
+                          <motion.div
+                            initial={{ opacity: 0, y: -4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: -4 }}
+                            transition={{ duration: 0.14 }}
+                            className="space-y-2.5 rounded-2xl border border-black/[0.1] bg-white p-3.5 shadow-sm"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 text-[12px]">
+                                <span className="font-medium text-[#161618]">
+                                  先选画面范围
+                                  {composerLoc?.shot_detail && (
+                                    <span className="ml-1.5 font-mono text-[11px] font-normal text-[#71717a]">
+                                      {fmtTime(composerLoc.shot_detail.start)}–{fmtTime(composerLoc.shot_detail.end)}
+                                    </span>
+                                  )}
+                                </span>
+                                {composerLoc?.shot_detail?.description && (
+                                  <span className="ml-2 text-[11px] text-[#71717a]">
+                                    当前：{composerLoc.shot_detail.description}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setBrollPickerOpen(false)}
+                                className="shrink-0 cursor-pointer text-[11.5px] text-[#71717a] hover:text-[#161618]"
+                              >
+                                取消
+                              </button>
+                            </div>
+
+                            {/* Scene Scope Pills (narrow choice to a focused scope first) */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBrollPickerCategory('recommended')
+                                  setBrollPickerQuery('')
+                                }}
+                                className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition ${
+                                  brollPickerCategory === 'recommended' && !brollPickerQuery.trim()
+                                    ? 'border-[#161618] bg-[#161618] text-white'
+                                    : 'border-black/[0.1] bg-[#f8f8f9] text-[#52525b] hover:border-[#161618] hover:text-[#161618]'
+                                }`}
+                              >
+                                本句推荐 (4)
+                              </button>
+                              {brollCategories.map((cat) => {
+                                const active = brollPickerCategory === cat.name && !brollPickerQuery.trim()
+                                return (
+                                  <button
+                                    key={cat.name}
+                                    type="button"
+                                    onClick={() => {
+                                      setBrollPickerCategory(cat.name)
+                                      setBrollPickerQuery('')
+                                    }}
+                                    className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition ${
+                                      active
+                                        ? 'border-[#161618] bg-[#161618] text-white'
+                                        : 'border-black/[0.1] bg-[#f8f8f9] text-[#52525b] hover:border-[#161618] hover:text-[#161618]'
+                                    }`}
+                                  >
+                                    {cat.name} ({cat.count})
+                                  </button>
+                                )
+                              })}
+                            </div>
+
+                            {/* Compact kind filter + keyword search */}
+                            <div className="flex items-center gap-2">
+                              <div className="flex shrink-0 items-center rounded-full border border-black/[0.08] bg-[#f8f8f9] p-0.5 text-[11px]">
+                                {(
+                                  [
+                                    { k: 'all' as const, label: '全部' },
+                                    { k: 'video' as const, label: '视频' },
+                                    { k: 'photo' as const, label: '图片' },
+                                  ] as const
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.k}
+                                    type="button"
+                                    onClick={() => setBrollPickerKind(opt.k)}
+                                    className={`cursor-pointer rounded-full px-2 py-0.5 font-medium transition ${
+                                      brollPickerKind === opt.k
+                                        ? 'bg-white text-[#161618] shadow-xs'
+                                        : 'text-[#71717a] hover:text-[#161618]'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                              <input
+                                value={brollPickerQuery}
+                                onChange={(e) => setBrollPickerQuery(e.target.value)}
+                                placeholder="或搜具体场景：北航、实验室、图书馆…"
+                                className="h-7 flex-1 rounded-full border border-black/[0.1] bg-[#f8f8f9] px-3 text-[11.5px] outline-none focus:border-[#161618] focus:bg-white"
+                              />
+                            </div>
+
+                            {brollPickerLoading && scopedBrollChoices.length === 0 ? (
+                              <div className="flex items-center gap-2 py-4 text-[12px] text-[#71717a]">
+                                <Loader2 className="size-3.5 animate-spin" />
+                                正在加载该范围素材…
+                              </div>
+                            ) : scopedBrollChoices.length === 0 ? (
+                              <div className="py-4 text-center text-[12px] text-[#a1a1aa]">
+                                该范围暂无匹配素材，试试切换上方场景分类
+                              </div>
+                            ) : (
+                              <div className="grid max-h-52 grid-cols-4 gap-2 overflow-y-auto pr-0.5">
+                                {scopedBrollChoices.map((b) => (
+                                  <button
+                                    key={b.id}
+                                    type="button"
+                                    onClick={() => handlePickBrollInComposer(b)}
+                                    className="group relative aspect-[4/5] cursor-pointer overflow-hidden rounded-xl border border-black/[0.08] bg-[#f4f4f6] text-left transition hover:border-[#161618]"
+                                  >
+                                    <img
+                                      src={b.thumb_url}
+                                      alt={b.description || b.id}
+                                      className="h-full w-full object-cover transition duration-200 group-hover:scale-105"
+                                    />
+                                    <span className="absolute top-1 right-1 rounded bg-black/55 px-1 py-0.5 text-[9px] text-white">
+                                      {b.type === 'video' ? '视频' : '图'}
+                                    </span>
+                                    <div className="absolute inset-x-0 bottom-0 truncate bg-gradient-to-t from-black/80 via-black/55 to-transparent px-1.5 pt-3 pb-1 text-[10px] text-white">
+                                      {b.description || b.school || b.id}
+                                    </div>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+
+                      {/* Native-Style Seamless @ Picker + Mandatory 3-Column Edit Type Row */}
+                      <AnimatePresence>
+                        {atPickerOpen && composerChars.length > 0 && (
+                          <motion.div
+                            initial={{ opacity: 0, y: -4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={{ opacity: 0, y: -4 }}
+                            transition={{ duration: 0.14 }}
+                            className="space-y-3 rounded-2xl border border-black/[0.1] bg-white p-4 shadow-sm"
+                          >
+                            <div className="flex items-center justify-between text-[12px]">
+                              <span className="font-medium text-[#161618]">
+                                {pickedCharRange ? (
+                                  <>
+                                    已选「<span className="font-semibold">{pickedCharRange.text}</span>」，请选改动类型
+                                  </>
+                                ) : (
+                                  '单击或拖选本句中要改的字词'
+                                )}
+                              </span>
+                              <div className="flex items-center gap-3 text-[11.5px] text-[#71717a]">
+                                {pickedCharRange && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCharSelStart(null)
+                                      setCharSelEnd(null)
+                                    }}
+                                    className="cursor-pointer hover:text-[#161618]"
+                                  >
+                                    重选
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={handleCancelAtPicker}
+                                  className="cursor-pointer hover:text-[#161618]"
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            </div>
+
+                            <div
+                              className="flex flex-wrap gap-y-1 select-none rounded-xl border border-black/[0.06] bg-[#f8f8f9] px-3 py-2.5 leading-[1.85]"
+                              onMouseLeave={() => isCharDragging && setIsCharDragging(false)}
+                            >
+                              {composerChars.map((ch, idx) => {
+                                const selected =
+                                  pickedCharRange !== null && idx >= pickedCharRange.lo && idx <= pickedCharRange.hi
+                                return (
+                                  <span
+                                    key={idx}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault()
+                                      setCharSelStart(idx)
+                                      setCharSelEnd(idx)
+                                      setIsCharDragging(true)
+                                    }}
+                                    onMouseEnter={() => {
+                                      if (isCharDragging) setCharSelEnd(idx)
+                                    }}
+                                    onMouseUp={() => setIsCharDragging(false)}
+                                    className={`cursor-pointer rounded px-0.5 text-[15.5px] transition ${
+                                      selected
+                                        ? 'bg-[#161618] font-medium text-white'
+                                        : 'text-[#161618] hover:bg-black/[0.07]'
+                                    }`}
+                                  >
+                                    {ch}
+                                  </span>
+                                )
+                              })}
+                            </div>
+
+                            <div
+                              className={`grid grid-cols-3 gap-2 transition ${
+                                pickedCharRange ? 'opacity-100' : 'pointer-events-none opacity-40'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                disabled={!pickedCharRange}
+                                onClick={() => handleConfirmAtPickWithScope('subtitle_only')}
+                                className="flex cursor-pointer flex-col items-start rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2.5 text-left transition hover:border-[#161618] hover:bg-white"
+                              >
+                                <div className="flex w-full items-center justify-between gap-1">
+                                  <span className="text-[12.5px] font-semibold text-[#161618]">仅改字幕</span>
+                                  <span className="font-mono text-[11px] text-[#71717a]">¥0</span>
+                                </div>
+                                <span className="mt-1 text-[11px] text-[#71717a]">只改屏幕文字，不动声音</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={!pickedCharRange}
+                                onClick={() => handleConfirmAtPickWithScope('subtitle_audio')}
+                                className="flex cursor-pointer flex-col items-start rounded-xl border border-black/[0.1] bg-[#fafafa] px-3 py-2.5 text-left transition hover:border-[#161618] hover:bg-white"
+                              >
+                                <div className="flex w-full items-center justify-between gap-1">
+                                  <span className="text-[12.5px] font-semibold text-[#161618]">改字+重配音</span>
+                                  <span className="font-mono text-[11px] text-[#71717a]">¥0.03</span>
+                                </div>
+                                <span className="mt-1 text-[11px] text-[#71717a]">重配本段声音，不动口型</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={!pickedCharRange || !composerLoc?.is_lipsync_anchor}
+                                onClick={() => handleConfirmAtPickWithScope('subtitle_audio_lipsync')}
+                                className={`flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition ${
+                                  composerLoc?.is_lipsync_anchor
+                                    ? 'cursor-pointer border-black/[0.1] bg-[#fafafa] hover:border-[#161618] hover:bg-white'
+                                    : 'cursor-not-allowed border-black/[0.06] bg-[#f4f4f6] opacity-60'
+                                }`}
+                              >
+                                <div className="flex w-full items-center justify-between gap-1">
+                                  <span className="text-[12.5px] font-semibold text-[#161618]">改字+配音+口型</span>
+                                  {composerLoc?.is_lipsync_anchor && (
+                                    <span className="font-mono text-[11px] text-[#71717a]">~¥0.45</span>
+                                  )}
+                                </div>
+                                <span className="mt-1 text-[11px] text-[#71717a]">
+                                  {composerLoc?.is_lipsync_anchor ? '同步重做本句露脸口型' : '本句未出镜，无需改口型'}
+                                </span>
+                              </button>
+                            </div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                     </div>
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
 
-            {/* Synced Scrollable Script List */}
-            <div className="flex-1 overflow-y-auto px-4 py-3">
+            {/* Synced Scrollable Script List (softly dimmed while @ or B-roll picker is open) */}
+            <div
+              className={`flex-1 overflow-y-auto px-4 py-3 transition-opacity duration-150 ${
+                atPickerOpen || brollPickerOpen ? 'pointer-events-none opacity-35' : 'opacity-100'
+              }`}
+            >
               <div className="space-y-1">
                 {detail.script?.segments.map((seg) => {
                   const tm = segTimings[seg.id]
@@ -1604,7 +2350,7 @@ export function VideoReviewPage({
                   return (
                     <div
                       key={seg.id}
-                      onClick={() => tm && seekTo(tm.start)}
+                      onClick={() => tm && seekTo(segSeekTime(tm))}
                       className={`group flex cursor-pointer items-start justify-between gap-3 rounded-xl px-3 py-2.5 transition ${
                         isActive ? 'bg-[#f2f2f4]' : 'hover:bg-[#f8f8f9]'
                       }`}
@@ -1635,8 +2381,9 @@ export function VideoReviewPage({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation()
-                              seekTo(tm.start)
-                              openComposerAt(tm.start)
+                              const targetSec = segSeekTime(tm)
+                              seekTo(targetSec)
+                              openComposerAt(targetSec)
                             }}
                             className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] opacity-0 transition group-hover:opacity-100 hover:border-[#161618] hover:text-[#161618]"
                           >
@@ -1656,6 +2403,11 @@ export function VideoReviewPage({
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[12px] font-semibold text-[#161618]">
                     待返工（{displayItems.length}）
+                    {missingScopeCount > 0 && (
+                      <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-[10.5px] font-medium text-amber-800">
+                        {missingScopeCount} 处必选改动类型
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"
@@ -1666,17 +2418,22 @@ export function VideoReviewPage({
                   </button>
                 </div>
 
-                <div className="max-h-52 space-y-2 overflow-y-auto pr-0.5">
+                <div className="max-h-60 space-y-2 overflow-y-auto pr-0.5">
                   {displayItems.map((it) => {
                     const isDetailOpen = expandedDetailId === it.id
+                    const isTextEdit = it.kind === 'executable' && it.action === 'edit_subtitle'
+                    const chosenScope = (it.params?.edit_scope as TextEditScope | null | undefined) || null
+                    const isMissingScope = isTextEdit && Boolean(it.scope_missing || (it.params?.scope_required && !chosenScope))
+                    const isAvatarEdit = Boolean(it.params?.is_avatar)
+                    const lsCost = Number(it.params?.lipsync_est_cost_cny ?? 0.45)
                     return (
                       <div
                         key={it.id}
                         className={`rounded-xl border px-3 py-2 text-[12px] ${
                           it.kind === 'unsupported'
                             ? 'border-black/[0.06] bg-[#f4f4f6] text-[#52525b]'
-                            : it.kind === 'need_clarification'
-                              ? 'border-amber-300/60 bg-amber-50/70 text-[#27272a]'
+                            : it.kind === 'need_clarification' || isMissingScope
+                              ? 'border-amber-300/80 bg-amber-50/75 text-[#27272a]'
                               : 'border-black/[0.08] bg-white text-[#161618]'
                         }`}
                       >
@@ -1695,15 +2452,63 @@ export function VideoReviewPage({
                               <span className="font-medium">
                                 {it.kind === 'unsupported' ? `暂不支持：${it.label}` : it.label}
                               </span>
-                              {it.kind === 'executable' && typeof it.est_cost_cny === 'number' && (
+                              {it.kind === 'executable' && !isMissingScope && typeof it.est_cost_cny === 'number' && (
                                 <span className="font-mono text-[10.5px] text-[#8a8a92]">
                                   {it.est_cost_cny > 0 ? `约¥${it.est_cost_cny.toFixed(2)}` : '¥0'}
                                 </span>
                               )}
+                              {isMissingScope && (
+                                <span className="rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                  必选改动类型
+                                </span>
+                              )}
                             </div>
 
-                            {it.kind === 'executable' && it.scope_desc && (
+                            {it.kind === 'executable' && it.scope_desc && !isMissingScope && (
                               <div className="mt-0.5 text-[11px] text-[#71717a]">{it.scope_desc}</div>
+                            )}
+
+                            {/* Mandatory 3-level Edit Scope Picker for EVERY wording/subtitle edit */}
+                            {isTextEdit && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] font-medium text-[#52525b]">改动类型：</span>
+                                {(
+                                  [
+                                    { key: 'subtitle_only' as const, label: '仅改字幕', cost: '¥0', disabled: false },
+                                    { key: 'subtitle_audio' as const, label: '改字+重配音', cost: '¥0.03', disabled: false },
+                                    {
+                                      key: 'subtitle_audio_lipsync' as const,
+                                      label: isAvatarEdit ? '改字+配音+口型' : '改口型（本句未出镜）',
+                                      cost: isAvatarEdit ? `~¥${(0.03 + lsCost).toFixed(2)}` : '',
+                                      disabled: !isAvatarEdit,
+                                    },
+                                  ] as const
+                                ).map((opt) => {
+                                  const active = chosenScope === opt.key
+                                  return (
+                                    <button
+                                      key={opt.key}
+                                      type="button"
+                                      disabled={opt.disabled}
+                                      onClick={() => handlePickTextEditScope(it.id, opt.key)}
+                                      className={`flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                                        opt.disabled
+                                          ? 'cursor-not-allowed border-black/[0.06] bg-[#f4f4f6] text-[#a1a1aa]'
+                                          : active
+                                            ? 'cursor-pointer border-[#161618] bg-[#161618] text-white'
+                                            : 'cursor-pointer border-black/[0.14] bg-white text-[#27272a] hover:border-[#161618]'
+                                      }`}
+                                    >
+                                      <span>{opt.label}</span>
+                                      {opt.cost && (
+                                        <span className={`font-mono text-[10px] ${active ? 'text-white/75' : 'text-[#71717a]'}`}>
+                                          {opt.cost}
+                                        </span>
+                                      )}
+                                    </button>
+                                  )
+                                })}
+                              </div>
                             )}
 
                             {it.warnings?.length ? (
@@ -1886,18 +2691,20 @@ export function VideoReviewPage({
                       ? '只读归档样本，不可提交正式返工'
                       : !isLatestVer
                         ? `请先切回最新版本 ${latestVer} 再提交返工`
-                        : plan
-                          ? `共 ${plan.executable_items.length} 项可执行 · 单次合成 · 预估 ¥${plan.est_cost_cny.toFixed(2)}`
-                          : '多项返工将自动合并并只合成一次'}
+                        : missingScopeCount > 0
+                          ? `请先为上方 ${missingScopeCount} 处文字改动选择「改动类型」`
+                          : plan
+                            ? `共 ${plan.executable_items.filter((x) => !x.params?.from_text_edit).length} 项可执行 · 单次合成 · 预估 ¥${plan.est_cost_cny.toFixed(2)}`
+                            : '多项返工将自动合并并只合成一次'}
                   </span>
                   <button
                     type="button"
-                    disabled={submittingRework || isReadOnlyArchive || !isLatestVer || isApproved || isWorking}
+                    disabled={submittingRework || isReadOnlyArchive || !isLatestVer || isApproved || isWorking || missingScopeCount > 0}
                     onClick={() => doSubmitRework()}
                     className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12px] font-medium text-white hover:bg-[#2c2c30] disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     {submittingRework ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
-                    统一提交返工
+                    {missingScopeCount > 0 ? `请先选改动类型 (${missingScopeCount})` : '统一提交返工'}
                   </button>
                 </div>
               </div>

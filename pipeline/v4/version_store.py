@@ -20,6 +20,7 @@ VERSION_ARTIFACTS = (
     "audio_mix.json",
     "disclaimer.json",
     "broll_plan.json",
+    "avatar_chunks_manifest.json",
     "script.json",
     "audio_qa.json",
     "verify_result.json",

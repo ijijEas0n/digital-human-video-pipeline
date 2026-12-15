@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Check, CopyPlus, Loader2, Plus, RefreshCw, Sparkles, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
-import type { DerivativeAngleOption, ExistingBranchBrief } from '../types'
+import type { DerivativeAngleOption, DurationTier, ExistingBranchBrief, MaterialCapacityCheck } from '../types'
 
 interface Props {
   open: boolean
@@ -29,6 +29,8 @@ export function DerivativeModal({
   const [customAngles, setCustomAngles] = useState<DerivativeAngleOption[]>([])
   const [existingBranches, setExistingBranches] = useState<ExistingBranchBrief[]>([])
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
+  const [selectedTier, setSelectedTier] = useState<DurationTier>('short')
+  const [capacityByTier, setCapacityByTier] = useState<Partial<Record<DurationTier, MaterialCapacityCheck>>>({})
   const [customInput, setCustomInput] = useState('')
   const [warning, setWarning] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -44,6 +46,8 @@ export function DerivativeModal({
     setCustomAngles([])
     setExistingBranches([])
     setSelectedIds({})
+    setSelectedTier('short')
+    setCapacityByTier({})
     setCustomInput('')
 
     api
@@ -53,6 +57,7 @@ export function DerivativeModal({
         setAngles(res.angles || [])
         setExistingBranches(res.existing_branches || [])
         setWarning(res.warning || null)
+        setCapacityByTier(res.capacity_by_tier || {})
         // Auto-select the first available angle so single-click generation is effortless
         const firstAvail = (res.angles || []).find((a) => !a.used)
         if (firstAvail) {
@@ -162,6 +167,7 @@ export function DerivativeModal({
           description: a.description,
           hook_preview: a.hook_preview,
         })),
+        durationTier: selectedTier,
       })
       onSubmitted(selectedAngles.length)
       onClose()
@@ -419,6 +425,51 @@ export function DerivativeModal({
                   {error}
                 </div>
               )}
+
+              {/* Duration Tier Selector + Zero-Cost Material Capacity Hint */}
+              <div className="mt-3 space-y-2 rounded-2xl border border-black/[0.06] bg-[#f8f8fa] px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-[#52525b]">目标时长档位</span>
+                  <div className="flex items-center gap-0.5 rounded-full border border-black/[0.08] bg-white p-0.5 text-[11.5px]">
+                    {(
+                      [
+                        { id: 'short', label: '短片 ~75s' },
+                        { id: 'medium', label: '中视频 2–3分' },
+                        { id: 'long', label: '长口播 4–6分' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSelectedTier(opt.id)}
+                        className={`cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition ${
+                          selectedTier === opt.id
+                            ? 'bg-[#161618] text-white'
+                            : 'text-[#52525b] hover:text-[#141416]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {selectedTier !== 'short' && capacityByTier[selectedTier] && (
+                  <div
+                    className={`rounded-xl px-2.5 py-1.5 text-[11.5px] leading-snug ${
+                      capacityByTier[selectedTier]!.status === 'sufficient'
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : capacityByTier[selectedTier]!.status === 'tight'
+                          ? 'bg-amber-50 text-amber-800'
+                          : 'bg-red-50 text-red-700'
+                    }`}
+                  >
+                    {capacityByTier[selectedTier]!.message}
+                    {capacityByTier[selectedTier]!.status === 'insufficient' && (
+                      <span className="ml-1 opacity-85">（如需写长口播，可在「从直播创作」合并 2–3 个相关母料）</span>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Footer */}
@@ -427,7 +478,8 @@ export function DerivativeModal({
                 {selectedAngles.length > 0 ? (
                   <>
                     已选 <span className="font-mono font-semibold text-[#141416]">{selectedAngles.length}</span> 个角度 · 生成{' '}
-                    <span className="font-mono font-semibold text-[#141416]">{selectedAngles.length}</span> 篇衍生文案
+                    <span className="font-mono font-semibold text-[#141416]">{selectedAngles.length}</span> 篇
+                    {selectedTier === 'long' ? '长口播' : selectedTier === 'medium' ? '中视频' : '短片'}文案
                   </>
                 ) : (
                   '勾选想要的角度，勾几个生成几篇'

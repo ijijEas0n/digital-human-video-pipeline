@@ -4,7 +4,7 @@
   "export_dir": "~/Desktop",
   "budgets": {
     "note": "可配置候选测试默认值，非正式业务预授权额度；实际超限须人工确认",
-    "single_video_cap_cny": 3.0,
+    "single_video_cap_cny": 5.0,
     "batch_cap_cny": 20.0,
     "rework_confirm_threshold_cny": 1.0
   },

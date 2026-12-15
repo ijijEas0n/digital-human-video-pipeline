@@ -221,7 +221,7 @@ export function SettingsView() {
                             className="flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-black/[0.1] bg-white px-2.5 text-[11.5px] font-medium text-[#161618] hover:bg-[#f2f2f4] disabled:opacity-50"
                           >
                             {testingId === p.id ? <Loader2 className="size-3 animate-spin" /> : null}
-                            {p.id === 'runninghub' ? '查余额' : '测连通'}
+                            {p.id === 'runninghub' || p.id === 'wavespeed' ? '查余额' : '测连通'}
                           </button>
                         </div>
                       </div>

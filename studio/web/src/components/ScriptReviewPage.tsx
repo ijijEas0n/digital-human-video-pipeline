@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CopyPlus,
@@ -25,13 +26,104 @@ import type {
   ScriptDoc,
 } from '../types'
 
-const PARA_GROUPS = [
+const LEGACY_PARA_GROUPS = [
   [0, 1, 2],
   [3, 4, 5],
   [6, 7, 8],
   [9, 10, 11],
   [12, 13],
 ]
+
+interface ScriptSectionGroup {
+  chapterId: string | null
+  chapterLabel: string | null
+  chapterTitle: string | null
+  paraGroups: number[][]
+}
+
+function buildDynamicSections(draft: ScriptDoc): ScriptSectionGroup[] {
+  const segs = draft.segments || []
+  const idxById = new Map<string, number>()
+  segs.forEach((s, i) => idxById.set(s.id, i))
+
+  const paras: Array<{ para_id: string; chapter_id?: string | null; indices: number[] }> = []
+  if (draft.paragraphs && draft.paragraphs.length > 0) {
+    for (const p of draft.paragraphs) {
+      const indices = (p.seg_ids || [])
+        .map((sid) => idxById.get(sid))
+        .filter((v): v is number => typeof v === 'number')
+      if (indices.length > 0) {
+        paras.push({ para_id: p.para_id, chapter_id: p.chapter_id, indices })
+      }
+    }
+  } else if (segs.length === 14) {
+    LEGACY_PARA_GROUPS.forEach((indices, i) => {
+      paras.push({ para_id: `para_0${i + 1}`, chapter_id: null, indices })
+    })
+  } else {
+    for (let i = 0; i < segs.length; i += 3) {
+      const chunk: number[] = []
+      for (let k = i; k < Math.min(segs.length, i + 3); k++) chunk.push(k)
+      paras.push({ para_id: `para_${String(paras.length + 1).padStart(2, '0')}`, chapter_id: segs[i]?.chapter_id || null, indices: chunk })
+    }
+  }
+
+  if (draft.chapters && draft.chapters.length >= 2) {
+    const sections: ScriptSectionGroup[] = []
+    const paraById = new Map(paras.map((p) => [p.para_id, p]))
+    const usedParaIds = new Set<string>()
+    for (const ch of draft.chapters) {
+      const chParas: number[][] = []
+      const pids = ch.para_ids && ch.para_ids.length > 0
+        ? ch.para_ids
+        : paras.filter((p) => p.chapter_id === ch.chapter_id).map((p) => p.para_id)
+      for (const pid of pids) {
+        const p = paraById.get(pid)
+        if (p && !usedParaIds.has(pid)) {
+          chParas.push(p.indices)
+          usedParaIds.add(pid)
+        }
+      }
+      if (chParas.length > 0) {
+        sections.push({
+          chapterId: ch.chapter_id,
+          chapterLabel: ch.label,
+          chapterTitle: ch.title || ch.label,
+          paraGroups: chParas,
+        })
+      }
+    }
+    const leftovers = paras.filter((p) => !usedParaIds.has(p.para_id)).map((p) => p.indices)
+    if (leftovers.length > 0) {
+      sections.push({ chapterId: 'ch_other', chapterLabel: '收尾', chapterTitle: '总结与收尾', paraGroups: leftovers })
+    }
+    if (sections.length > 0) return sections
+  }
+
+  return [
+    {
+      chapterId: null,
+      chapterLabel: null,
+      chapterTitle: null,
+      paraGroups: paras.map((p) => p.indices),
+    },
+  ]
+}
+
+function visualBadgeStyle(vt: string): { label: string; cls: string } {
+  switch (vt) {
+    case 'avatar':
+      return { label: '出镜', cls: 'bg-[#161618] text-white' }
+    case 'avatar_pip':
+      return { label: '画中画', cls: 'bg-indigo-600 text-white' }
+    case 'info_card':
+      return { label: '信息卡', cls: 'bg-amber-100 text-amber-900' }
+    case 'cta':
+      return { label: '关注页', cls: 'bg-emerald-100 text-emerald-800' }
+    default:
+      return { label: '画面', cls: 'bg-[#efeff2] text-[#71717a]' }
+  }
+}
 
 function AutoTextarea({
   value,
@@ -113,6 +205,8 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
   const [approving, setApproving] = useState(false)
   const [rejecting, setRejecting] = useState(false)
   const [derivOpen, setDerivOpen] = useState(false)
+  const [pauseAfterAudio, setPauseAfterAudio] = useState(false)
+  const [collapsedChapters, setCollapsedChapters] = useState<Record<string, boolean>>({})
 
   const saveTimerRef = useRef<number | null>(null)
   const savingPromiseRef = useRef<Promise<boolean> | null>(null)
@@ -140,6 +234,8 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
     setSelection(null)
     setSelCandidate(null)
     setExpandedQuotes({})
+    setCollapsedChapters({})
+    setPauseAfterAudio(Boolean(detail.estimate?.exceeds_single_cap))
   }, [detail.run_id])
 
   // Auto-populate draft as soon as background batch writing finishes generating script.json
@@ -411,10 +507,15 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
         flash('最新改动保存失败，已阻止进入制作，请先修复保存错误')
         return
       }
-      await api.approveScript(detail.run_id, {
+      const approveRes = await api.approveScript(detail.run_id, {
         expected_rev: latestRevRef.current,
         expected_hash: latestHashRef.current,
+        pause_after_audio: pauseAfterAudio,
+        budget_confirmed: !pauseAfterAudio,
       })
+      if (approveRes.pause_reason) {
+        flash(approveRes.pause_reason)
+      }
       onSaved()
       // Show full-canvas animated production launch screen with live stage rail & explicit next-step buttons
       const nextSibling =
@@ -563,6 +664,21 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 AI 改全文
               </button>
 
+              {detail.estimate && (detail.duration_tier === 'medium' || detail.duration_tier === 'long' || detail.estimate.exceeds_single_cap) && (
+                <label
+                  title="勾选后，配音完成后将暂停让你试听确认，确认无误再扣费做人物口型"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] text-[#52525b] hover:text-[#161618]"
+                >
+                  <input
+                    type="checkbox"
+                    checked={pauseAfterAudio}
+                    onChange={(e) => setPauseAfterAudio(e.target.checked)}
+                    className="size-3 accent-[#161618]"
+                  />
+                  <span>先配音试听</span>
+                </label>
+              )}
+
               <button
                 type="button"
                 disabled={approving}
@@ -570,7 +686,12 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                 className="flex h-[34px] cursor-pointer items-center gap-1.5 rounded-full bg-[#161618] px-4 text-[12.5px] font-medium text-white shadow-[0_2px_8px_-2px_rgba(0,0,0,0.22)] transition hover:bg-[#2c2c30] active:scale-[0.98] disabled:opacity-50"
               >
                 {approving ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
-                通过并制作
+                <span>通过并制作</span>
+                {detail.estimate && (
+                  <span className="rounded-full bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] text-white/90">
+                    ~¥{detail.estimate.est_total_cny.toFixed(1)}
+                  </span>
+                )}
               </button>
             </>
           )}
@@ -812,118 +933,183 @@ export function ScriptReviewPage({ detail, siblingIds, onBack, onSwitchRun, onAp
                   )}
                 </AnimatePresence>
 
-                {/* Cohesive 5-Paragraph Document Flow with 「出镜 / 画面」 Labels */}
-                <div className="mt-5 space-y-4">
-                  {PARA_GROUPS.map((indices, pIdx) => (
-                    <div key={pIdx} className="space-y-0.5">
-                      {indices.map((segIdx) => {
-                        const seg = draft.segments[segIdx]
-                        if (!seg) return null
-                        const candSeg = fullCandidate?.candidate_script?.segments[segIdx]
-                        const isRejected = Boolean(fullRejectedSegs[seg.id])
-                        const hasFullChange = Boolean(candSeg && candSeg.text !== seg.text && !isRejected)
-                        const hasSelDiff = selCandidate?.seg_idx === segIdx
-                        const isAvatar = seg.visual_type === 'avatar'
-
-                        return (
-                          <div key={seg.id} className="group relative flex items-start gap-3 rounded-xl px-2 py-1 transition hover:bg-[#f8f8f9]">
-                            {/* Retained 「出镜 / 画面」 Label */}
-                            <div className="mt-1.5 flex w-9 shrink-0 items-center justify-end">
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
-                                  isAvatar ? 'bg-[#161618] text-white' : 'bg-[#efeff2] text-[#71717a]'
-                                }`}
-                              >
-                                {isAvatar ? '出镜' : '画面'}
+                {/* Dynamic Chaptered / Paragraph Document Flow supporting short, medium, and long tiers */}
+                <div className="mt-5 space-y-5">
+                  {buildDynamicSections(draft).map((sec, sIdx) => {
+                    const chKey = sec.chapterId || `sec_${sIdx}`
+                    const isCollapsed = Boolean(sec.chapterId && collapsedChapters[chKey])
+                    const segCountInSec = sec.paraGroups.reduce((acc, g) => acc + g.length, 0)
+                    return (
+                      <div key={chKey} className={sec.chapterId ? 'rounded-2xl border border-black/[0.06] bg-[#fafafb]/70 p-3.5' : ''}>
+                        {sec.chapterId && (
+                          <button
+                            type="button"
+                            onClick={() => setCollapsedChapters((prev) => ({ ...prev, [chKey]: !prev[chKey] }))}
+                            className="mb-2.5 flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+                          >
+                            <div className="flex items-center gap-2">
+                              <span className="rounded-full bg-[#161618] px-2 py-0.5 font-mono text-[10.5px] font-medium text-white">
+                                0{sIdx + 1} · {sec.chapterLabel}
                               </span>
+                              <span className="text-[13px] font-semibold text-[#161618]">{sec.chapterTitle}</span>
+                              <span className="text-[11px] text-[#71717a]">{segCountInSec} 句</span>
                             </div>
+                            <ChevronDown className={`size-4 text-[#71717a] transition-transform ${isCollapsed ? '-rotate-90' : ''}`} />
+                          </button>
+                        )}
+                        {!isCollapsed && (
+                          <div className="space-y-4">
+                            {sec.paraGroups.map((indices, pIdx) => (
+                              <div key={`${chKey}-p${pIdx}`} className="space-y-0.5">
+                                {indices.map((segIdx) => {
+                                  const seg = draft.segments[segIdx]
+                                  if (!seg) return null
+                                  const candSeg = fullCandidate?.candidate_script?.segments[segIdx]
+                                  const isRejected = Boolean(fullRejectedSegs[seg.id])
+                                  const hasFullChange = Boolean(candSeg && candSeg.text !== seg.text && !isRejected)
+                                  const hasSelDiff = selCandidate?.seg_idx === segIdx
+                                  const badge = visualBadgeStyle(seg.visual_type)
 
-                            <div className="min-w-0 flex-1">
-                              {hasSelDiff && selCandidate ? (
-                                <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[15px] leading-[1.8]">
-                                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                                    <span className="text-[11.5px] text-[#52525b]">
-                                      局部改写候选{selCandidate.reason ? ` · ${selCandidate.reason}` : ''}
-                                    </span>
-                                    <div className="flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => setSelCandidate(null)}
-                                        className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b]"
-                                      >
-                                        取消
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={adoptSelectionCandidate}
-                                        className="cursor-pointer rounded-full bg-[#161618] px-2.5 py-0.5 text-[11px] text-white"
-                                      >
-                                        采用
-                                      </button>
+                                  return (
+                                    <div key={seg.id} className="group relative flex items-start gap-3 rounded-xl px-2 py-1 transition hover:bg-[#f8f8f9]">
+                                      <div className="mt-1.5 flex w-11 shrink-0 items-center justify-end">
+                                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}>
+                                          {badge.label}
+                                        </span>
+                                      </div>
+
+                                      <div className="min-w-0 flex-1">
+                                        {hasSelDiff && selCandidate ? (
+                                          <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[15px] leading-[1.8]">
+                                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                                              <span className="text-[11.5px] text-[#52525b]">
+                                                局部改写候选{selCandidate.reason ? ` · ${selCandidate.reason}` : ''}
+                                              </span>
+                                              <div className="flex items-center gap-1.5">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setSelCandidate(null)}
+                                                  className="cursor-pointer rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b]"
+                                                >
+                                                  取消
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={adoptSelectionCandidate}
+                                                  className="cursor-pointer rounded-full bg-[#161618] px-2.5 py-0.5 text-[11px] text-white"
+                                                >
+                                                  采用
+                                                </button>
+                                              </div>
+                                            </div>
+                                            <p>
+                                              {seg.text.slice(0, selCandidate.start_offset)}
+                                              <span className="rounded bg-red-100 px-1 text-red-700 line-through">
+                                                {selCandidate.original_span}
+                                              </span>{' '}
+                                              <span className="rounded bg-emerald-100 px-1 font-medium text-emerald-800">
+                                                {selCandidate.replacement_span}
+                                              </span>
+                                              {seg.text.slice(selCandidate.end_offset)}
+                                            </p>
+                                          </div>
+                                        ) : hasFullChange && candSeg ? (
+                                          fullViewMode === 'clean' ? (
+                                            <div className="rounded-xl bg-[#f4f4f6]/80 px-2.5 py-1.5 text-[15px] leading-[1.8] text-[#161618]">
+                                              {candSeg.text}
+                                            </div>
+                                          ) : (
+                                            <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14.5px] leading-[1.75]">
+                                              <div className="text-[#9c9ca5] line-through">{seg.text}</div>
+                                              <div className="mt-1 font-medium text-[#161618]">{candSeg.text}</div>
+                                              <div className="mt-2 flex items-center gap-2">
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setFullRejectedSegs((prev) => ({ ...prev, [seg.id]: true }))
+                                                  }
+                                                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] hover:text-[#161618]"
+                                                >
+                                                  <RotateCcw className="size-3" />
+                                                  保留原句
+                                                </button>
+                                              </div>
+                                            </div>
+                                          )
+                                        ) : (
+                                          <>
+                                            <AutoTextarea
+                                              value={seg.text}
+                                              disabled={isReadOnly}
+                                              onSelect={(e) => handleTextSelect(segIdx, e)}
+                                              onChange={(val) => {
+                                                mutateDraft((cur) => {
+                                                  cur.segments[segIdx].text = val
+                                                  return cur
+                                                })
+                                              }}
+                                              className="block w-full resize-none overflow-hidden bg-transparent py-0.5 text-[15px] leading-[1.8] text-[#161618] outline-none disabled:cursor-default"
+                                            />
+                                            {seg.visual_type === 'info_card' && seg.card_spec && (
+                                              <div className="mt-1 mb-1.5 rounded-xl border border-amber-200/80 bg-amber-50/55 px-3 py-2 text-[11.5px] text-[#52525b]">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                  <span className="rounded bg-amber-200/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-900">
+                                                    {seg.card_spec.template}
+                                                  </span>
+                                                  <input
+                                                    value={seg.card_spec.heading || ''}
+                                                    disabled={isReadOnly}
+                                                    onChange={(e) =>
+                                                      mutateDraft((cur) => {
+                                                        const cs = cur.segments[segIdx].card_spec
+                                                        if (cs) cs.heading = e.target.value
+                                                        return cur
+                                                      })
+                                                    }
+                                                    placeholder="信息卡标题"
+                                                    className="min-w-[160px] flex-1 bg-transparent font-medium text-[#161618] outline-none"
+                                                  />
+                                                </div>
+                                                {seg.card_spec.items && seg.card_spec.items.length > 0 && (
+                                                  <div className="mt-1 flex flex-wrap gap-1.5 text-[11px] text-[#71717a]">
+                                                    {seg.card_spec.items.map((it, ii) => (
+                                                      <span key={ii} className="rounded-md bg-white/80 px-2 py-0.5">
+                                                        {ii + 1}. {it}
+                                                      </span>
+                                                    ))}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            )}
+                                          </>
+                                        )}
+                                      </div>
                                     </div>
-                                  </div>
-                                  <p>
-                                    {seg.text.slice(0, selCandidate.start_offset)}
-                                    <span className="rounded bg-red-100 px-1 text-red-700 line-through">
-                                      {selCandidate.original_span}
-                                    </span>{' '}
-                                    <span className="rounded bg-emerald-100 px-1 font-medium text-emerald-800">
-                                      {selCandidate.replacement_span}
-                                    </span>
-                                    {seg.text.slice(selCandidate.end_offset)}
-                                  </p>
-                                </div>
-                              ) : hasFullChange && candSeg ? (
-                                fullViewMode === 'clean' ? (
-                                  <div className="rounded-xl bg-[#f4f4f6]/80 px-2.5 py-1.5 text-[15px] leading-[1.8] text-[#161618]">
-                                    {candSeg.text}
-                                  </div>
-                                ) : (
-                                  <div className="rounded-xl border border-black/[0.1] bg-[#f8f8f9] p-3 text-[14.5px] leading-[1.75]">
-                                    <div className="text-[#9c9ca5] line-through">{seg.text}</div>
-                                    <div className="mt-1 font-medium text-[#161618]">{candSeg.text}</div>
-                                    <div className="mt-2 flex items-center gap-2">
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setFullRejectedSegs((prev) => ({ ...prev, [seg.id]: true }))
-                                        }
-                                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-2.5 py-0.5 text-[11px] text-[#52525b] hover:text-[#161618]"
-                                      >
-                                        <RotateCcw className="size-3" />
-                                        保留原句
-                                      </button>
-                                    </div>
-                                  </div>
-                                )
-                              ) : (
-                                <AutoTextarea
-                                  value={seg.text}
-                                  disabled={isReadOnly}
-                                  onSelect={(e) => handleTextSelect(segIdx, e)}
-                                  onChange={(val) => {
-                                    mutateDraft((cur) => {
-                                      cur.segments[segIdx].text = val
-                                      return cur
-                                    })
-                                  }}
-                                  className="block w-full resize-none overflow-hidden bg-transparent py-0.5 text-[15px] leading-[1.8] text-[#161618] outline-none disabled:cursor-default"
-                                />
-                              )}
-                            </div>
+                                  )
+                                })}
+                              </div>
+                            ))}
                           </div>
-                        )
-                      })}
-                    </div>
-                  ))}
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
 
                 {/* Quiet Document Footer */}
                 <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.055] pt-4 text-[12px] text-[#71717a]">
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span>{totalChars} 字</span>
                     <span className="text-black/20">·</span>
                     <span>约 {Math.round(totalChars / 5.7)} 秒</span>
+                    <span className="text-black/20">·</span>
+                    <span>{draft.segments.length} 句</span>
+                    {detail.estimate && (
+                      <>
+                        <span className="text-black/20">·</span>
+                        <span>预估费用 ¥{detail.estimate.est_total_cny.toFixed(2)}（约 {detail.estimate.est_wall_min} 分钟）</span>
+                      </>
+                    )}
                     <span className="text-black/20">·</span>
                     <span className="font-mono">v{scriptRev}</span>
                   </div>

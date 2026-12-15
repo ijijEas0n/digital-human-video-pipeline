@@ -38,6 +38,7 @@ REVIEW_STATUSES = {
     "script_pending",
     "script_rejected",
     "producing",
+    "audio_review_pending",
     "video_pending",
     "reworking",
     "approved",
@@ -82,8 +83,8 @@ def atomic_write_json(path: pathlib.Path, data: Any) -> None:
 
 
 def compute_script_hash(script: dict[str, Any]) -> str:
-    """Deterministic fingerprint of spoken script content, title, and segment visual structure."""
-    canonical = {
+    """Deterministic fingerprint of spoken script content, title, visual structure, chapters, and cards."""
+    canonical: dict[str, Any] = {
         "title": script.get("title_recommended") or {},
         "tagline": script.get("tagline") or "",
         "segments": [
@@ -92,10 +93,23 @@ def compute_script_hash(script: dict[str, Any]) -> str:
                 "text": s.get("text", ""),
                 "visual_type": s.get("visual_type"),
                 "guide_text": s.get("guide_text"),
+                **(
+                    {"card_spec": s.get("card_spec")}
+                    if s.get("card_spec") is not None
+                    else {}
+                ),
             }
             for s in (script.get("segments") or [])
         ],
     }
+    if script.get("duration_tier"):
+        canonical["duration_tier"] = script.get("duration_tier")
+    if script.get("chapters"):
+        canonical["chapters"] = script.get("chapters")
+    if script.get("paragraphs"):
+        canonical["paragraphs"] = script.get("paragraphs")
+    if script.get("title_hold_sec") is not None:
+        canonical["title_hold_sec"] = script.get("title_hold_sec")
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -181,7 +195,14 @@ def load_profile(profile_path: str | pathlib.Path | None = None) -> dict[str, An
     for py_key in ("venv_main_python", "venv_audio_python"):
         raw_py = str(paths.get(py_key) or "").strip()
         if not raw_py or raw_py == "auto" or not pathlib.Path(raw_py).expanduser().is_file():
-            paths[py_key] = py_exe
+            resolved_py = py_exe
+            if py_key == "venv_audio_python" and not is_standalone_mode():
+                import importlib.util
+                if importlib.util.find_spec("faster_whisper") is None:
+                    dev_audio_py = pathlib.Path.home() / "dsh_cache" / ".venv_audio" / "bin" / "python"
+                    if dev_audio_py.is_file():
+                        resolved_py = str(dev_audio_py)
+            paths[py_key] = resolved_py
 
     prof["paths"] = paths
     return prof
@@ -420,13 +441,43 @@ def normalize_tts_text(text: str, pron_map: dict[str, str]) -> str:
 
 
 def validate_script_dict(script: dict[str, Any], profile: dict[str, Any]) -> list[str]:
-    """Return a list of validation errors (empty list == valid)."""
+    """Return a list of validation errors (empty list == valid). Supports both v4.2 14-seg & v5.0 multi-duration."""
+    from .script_structure import (
+        VALID_CARD_TEMPLATES,
+        VALID_VISUAL_TYPES,
+        resolve_script_structure,
+    )
+
     errors: list[str] = []
     segs = script.get("segments") or []
-    expected_ids = [f"seg_{i:02d}" for i in range(1, 15)]
+    st = resolve_script_structure(script, profile)
+    tier = st["duration_tier"]
+    spec = st["tier_spec"]
+
+    min_segs, max_segs = spec["seg_count_range"]
     actual_ids = [s.get("id") for s in segs]
-    if actual_ids != expected_ids:
-        errors.append(f"Expected 14 segments seg_01..seg_14, got {len(actual_ids)}: {actual_ids[:5]}...")
+    if st["is_legacy_v4"] or (tier == "short" and not script.get("paragraphs")):
+        expected_ids = [f"seg_{i:02d}" for i in range(1, 15)]
+        if actual_ids != expected_ids:
+            errors.append(f"Expected 14 segments seg_01..seg_14, got {len(actual_ids)}: {actual_ids[:5]}...")
+    else:
+        if not (min_segs <= len(segs) <= max_segs):
+            errors.append(
+                f"Duration tier '{tier}' expects [{min_segs}, {max_segs}] segments, got {len(segs)}"
+            )
+        expected_ids = [f"seg_{i:02d}" for i in range(1, len(segs) + 1)]
+        if actual_ids != expected_ids:
+            errors.append(f"Segment IDs must be contiguous seg_01..seg_{len(segs):02d}, got {actual_ids[:5]}...")
+
+        # Validate paragraph coverage when explicit paragraphs are provided
+        if isinstance(script.get("paragraphs"), list) and script.get("paragraphs"):
+            covered: list[str] = []
+            for p in st["paragraphs"]:
+                covered.extend(p["seg_ids"])
+            if covered != expected_ids:
+                errors.append(
+                    f"paragraphs.seg_ids must cover every segment in exact order without duplicates (covered {len(covered)} vs {len(expected_ids)})"
+                )
 
     title = script.get("title_recommended") or {}
     if not title.get("line1") or not title.get("line2"):
@@ -434,8 +485,9 @@ def validate_script_dict(script: dict[str, Any], profile: dict[str, Any]) -> lis
 
     full_text = "".join(str(s.get("text", "")) for s in segs)
     zh_chars = len(re.findall(r"[\u4e00-\u9fff0-9A-Za-z]", full_text))
-    if zh_chars < 260 or zh_chars > 620:
-        errors.append(f"Total text length {zh_chars} chars outside safe range [260, 620]")
+    safe_min, safe_max = spec["safe_chars_range"]
+    if zh_chars < safe_min or zh_chars > safe_max:
+        errors.append(f"Total text length {zh_chars} chars outside safe range [{safe_min}, {safe_max}] for tier '{tier}'")
 
     banned = profile.get("banned_words") or []
     hits = [w for w in banned if w in full_text]
@@ -443,8 +495,16 @@ def validate_script_dict(script: dict[str, Any], profile: dict[str, Any]) -> lis
         errors.append(f"Contains banned absolute words: {hits}")
 
     for s in segs:
+        sid = s.get("id")
         if PAUSE_TAG_RE.search(str(s.get("text", ""))):
-            errors.append(f"{s.get('id')} contains raw pause tag <#...#> in display text")
+            errors.append(f"{sid} contains raw pause tag <#...#> in display text")
+        vt = s.get("visual_type")
+        if vt is not None and vt not in VALID_VISUAL_TYPES:
+            errors.append(f"{sid} invalid visual_type '{vt}' (allowed: {VALID_VISUAL_TYPES})")
+        if vt == "info_card":
+            cs = s.get("card_spec")
+            if not isinstance(cs, dict) or cs.get("template") not in VALID_CARD_TEMPLATES:
+                errors.append(f"{sid} visual_type='info_card' requires card_spec with template in {VALID_CARD_TEMPLATES}")
 
     return errors
 

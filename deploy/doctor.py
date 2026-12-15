@@ -143,11 +143,13 @@ def _check_providers(profile: dict[str, Any], check_network: bool) -> list[dict[
     webapp_id = str((profile.get("runninghub") or {}).get("webapp_id") or "")
     out: list[dict[str, Any]] = []
 
+    active_ls = str(profile.get("lipsync_provider") or "runninghub").strip().lower()
     labels = {
         "atlascloud": "Atlas Cloud（写稿主模型）",
         "deepseek": "DeepSeek（精修/回退）",
         "minimax": "MiniMax（语音合成）",
-        "runninghub": "RunningHub（数字人口型）",
+        "wavespeed": "WaveSpeedAI（官方 LatentSync 对口型）" if active_ls == "wavespeed" else "WaveSpeedAI（备选对口型）",
+        "runninghub": "RunningHub（数字人口型）" if active_ls == "runninghub" else "RunningHub（备选对口型）",
     }
     for pid, label in labels.items():
         key = read_provider_key(pid)
@@ -203,6 +205,26 @@ def _check_providers(profile: dict[str, Any], check_network: bool) -> list[dict[
                         "detail": f"密钥有效，但当前音色「{voice_id}」不在你的 MiniMax 账号下（MiniMax 克隆音色仅限克隆者本人账号调用）",
                         "fix": "运行 python scripts/clone_minimax_voice.py --source <授权音频或底片> 克隆到自己账号，或在设置页填入本账号已有 voice_id",
                     })
+            elif pid == "wavespeed":
+                req = urllib.request.Request(
+                    "https://api.wavespeed.ai/api/v3/balance",
+                    headers={"Authorization": f"Bearer {key}", "User-Agent": "dsh-doctor/1.0"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    d = json.loads(resp.read().decode("utf-8"))
+                if d.get("code") != 200:
+                    out.append({"name": f"provider_{pid}", "label": label, "status": "fail", "detail": f"鉴权失败: {d.get('message')}", "fix": "核对 WaveSpeed API Key"})
+                    continue
+                bal_usd = float((d.get("data") or {}).get("balance") or 0.0)
+                status = "ok" if bal_usd >= 0.5 else "warn"
+                out.append({
+                    "name": f"provider_{pid}",
+                    "label": label,
+                    "status": status,
+                    "detail": f"余额 ${bal_usd:.2f}（约 ¥{bal_usd * 7.25:.2f}）· 官方 Serverless LatentSync",
+                    "fix": "" if status == "ok" else "请确保 WaveSpeed 余额充足（支持支付宝充值）",
+                })
             elif pid == "runninghub":
                 req = urllib.request.Request(
                     "https://www.runninghub.cn/uc/openapi/accountStatus",

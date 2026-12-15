@@ -192,10 +192,54 @@ def align_chunks_to_words(chunk_metas: list[dict], p_start: float, p_end: float,
     return res, f"whisper_aligned ({matched_count}/{n_orig})", round(match_ratio, 3)
 
 
+def _load_whisper_model() -> WhisperModel:
+    print("[whisper] Loading faster-whisper small...", flush=True)
+    try:
+        return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
+    except Exception:
+        if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
+            os.environ["HF_HUB_OFFLINE"] = "0"
+            return WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=False)
+        raise RuntimeError("未找到本地 faster-whisper small 模型，请先运行安装/自检脚本完成模型预下载")
+
+
+def _transcribe_wav(model: WhisperModel, wav_path: pathlib.Path, hint: str, offset_sec: float = 0.0) -> tuple[list[dict], list[dict], str, float]:
+    segments_gen, info = model.transcribe(
+        str(wav_path),
+        language="zh",
+        beam_size=1,
+        condition_on_previous_text=False,
+        word_timestamps=True,
+        vad_filter=False,
+        initial_prompt=hint,
+    )
+    words: list[dict] = []
+    segs: list[dict] = []
+    for ws in segments_gen:
+        w_list = []
+        for w in (ws.words or []):
+            wd = {
+                "word": w.word,
+                "start": round(w.start + offset_sec, 3),
+                "end": round(w.end + offset_sec, 3),
+                "prob": round(w.probability, 3),
+            }
+            words.append(wd)
+            w_list.append(wd)
+        segs.append({
+            "start": round(ws.start + offset_sec, 3),
+            "end": round(ws.end + offset_sec, 3),
+            "text": ws.text,
+            "words": w_list,
+        })
+    return words, segs, info.language, float(info.duration or 0.0)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--from-cache", action="store_true")
+    ap.add_argument("--only-paras", default=None, help="Comma-separated 1-based paragraph indices for incremental align")
     args = ap.parse_args()
 
     run_dir = pathlib.Path(args.run_dir).resolve()
@@ -204,60 +248,120 @@ def main() -> None:
     voice_meta = json.loads((run_dir / "voice_meta.json").read_text(encoding="utf-8"))
     voice_wav = run_dir / "voice.wav"
     words_cache = run_dir / "whisper_words.json"
+    aligned_out = run_dir / "subtitles_aligned.json"
 
-    # Build domain hint prompt from script highlights & title
+    script_by_id = {s["id"]: s for s in script["segments"]}
+    only_para_set: set[int] = set()
+    if args.only_paras:
+        for tok in str(args.only_paras).split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                only_para_set.add(int(tok))
+
+    # Build domain hint prompt from script highlights (expanded limit for long multi-chapter scripts)
     hl_words = []
     for s in script.get("segments") or []:
         hl_words.extend(s.get("highlight") or [])
-    hint = "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文", "实习"] + hl_words[:20])) + "。"
+    global_hint = "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文", "实习"] + hl_words[:45])) + "。"
 
-    if args.from_cache and words_cache.is_file():
-        cached = json.loads(words_cache.read_text(encoding="utf-8"))
-        whisper_words = [w for seg in cached["segments"] for w in seg["words"]]
-        whisper_segs = cached["segments"]
-    else:
-        print("[whisper] Loading faster-whisper small...", flush=True)
-        try:
-            model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=True)
-        except Exception:
-            if os.environ.get("WHISPER_ALLOW_DOWNLOAD", "").strip() in ("1", "true", "yes"):
-                os.environ["HF_HUB_OFFLINE"] = "0"
-                model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=8, local_files_only=False)
-            else:
-                raise RuntimeError("未找到本地 faster-whisper small 模型，请先运行安装/自检脚本完成模型预下载")
-        segments_gen, info = model.transcribe(
-            str(voice_wav),
-            language="zh",
-            beam_size=1,
-            condition_on_previous_text=False,
-            word_timestamps=True,
-            vad_filter=False,
-            initial_prompt=hint,
-        )
-        whisper_words = []
-        whisper_segs = []
-        for ws in segments_gen:
-            w_list = []
-            for w in (ws.words or []):
-                wd = {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3), "prob": round(w.probability, 3)}
-                whisper_words.append(wd)
-                w_list.append(wd)
-            whisper_segs.append({"start": round(ws.start, 3), "end": round(ws.end, 3), "text": ws.text, "words": w_list})
+    can_incremental = (
+        bool(only_para_set)
+        and not args.from_cache
+        and words_cache.is_file()
+        and aligned_out.is_file()
+        and all((run_dir / "tts_paras" / f"{voice_meta['paragraphs'][i - 1]['para_id']}.wav").is_file() for i in only_para_set if 1 <= i <= len(voice_meta["paragraphs"]))
+    )
+
+    prev_aligned = json.loads(aligned_out.read_text(encoding="utf-8")) if can_incremental else None
+    prev_words_doc = json.loads(words_cache.read_text(encoding="utf-8")) if (args.from_cache or can_incremental) and words_cache.is_file() else None
+
+    whisper_words: list[dict] = []
+    whisper_segs: list[dict] = []
+    para_words_override: dict[str, list[dict]] = {}
+
+    if can_incremental and prev_words_doc is not None:
+        model = _load_whisper_model()
+        existing_words = [w for seg in (prev_words_doc.get("segments") or []) for w in (seg.get("words") or [])]
+        # Replace word spans only for target paragraphs, keeping other paragraphs intact
+        keep_words = list(existing_words)
+        for p_idx in sorted(only_para_set):
+            if not (1 <= p_idx <= len(voice_meta["paragraphs"])):
+                continue
+            para = voice_meta["paragraphs"][p_idx - 1]
+            pid = para["para_id"]
+            p_start = float(para["start"])
+            p_end = float(para["end"])
+            p_hl = []
+            for sid in para["seg_ids"]:
+                p_hl.extend((script_by_id.get(sid) or {}).get("highlight") or [])
+            p_hint = "，".join(dict.fromkeys(["保研", "985", "211", "北航", "科研", "论文"] + p_hl[:24])) + "。"
+            pw = run_dir / "tts_paras" / f"{pid}.wav"
+            new_w, _, _, _ = _transcribe_wav(model, pw, p_hint, offset_sec=p_start)
+            para_words_override[pid] = new_w
+            keep_words = [w for w in keep_words if not (p_start - 0.05 <= (w["start"] + w["end"]) / 2.0 <= p_end + 0.05)]
+            keep_words.extend(new_w)
+        keep_words.sort(key=lambda w: (w["start"], w["end"]))
+        whisper_words = keep_words
         words_cache.write_text(
-            json.dumps({"language": info.language, "duration": info.duration, "segments": whisper_segs}, ensure_ascii=False, indent=2),
+            json.dumps(
+                {
+                    "language": prev_words_doc.get("language", "zh"),
+                    "duration": float(voice_meta.get("total_duration") or prev_words_doc.get("duration") or 0.0),
+                    "segments": [{"start": 0.0, "end": float(voice_meta.get("total_duration") or 0.0), "text": "", "words": whisper_words}],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        print(f"[whisper] Incrementally transcribed paras {sorted(only_para_set)} in {time.perf_counter()-t0:.2f}s", flush=True)
+    elif args.from_cache and prev_words_doc is not None:
+        whisper_words = [w for seg in prev_words_doc["segments"] for w in seg["words"]]
+        whisper_segs = prev_words_doc["segments"]
+    else:
+        model = _load_whisper_model()
+        whisper_words, whisper_segs, lang, dur = _transcribe_wav(model, voice_wav, global_hint, offset_sec=0.0)
+        words_cache.write_text(
+            json.dumps({"language": lang, "duration": dur, "segments": whisper_segs}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         print(f"[whisper] Transcribed {len(whisper_words)} words in {time.perf_counter()-t0:.2f}s", flush=True)
 
-    script_by_id = {s["id"]: s for s in script["segments"]}
+    prev_report_by_pid = {r["para_id"]: r for r in ((prev_aligned or {}).get("report") or [])}
+    prev_subs_by_seg: dict[str, list[dict]] = {}
+    if can_incremental and prev_aligned:
+        for s_item in prev_aligned.get("subtitles") or []:
+            prev_subs_by_seg.setdefault(str(s_item.get("seg_id") or ""), []).append(s_item)
+
     all_subtitles = []
     seg_timings = {}
     align_report = []
 
-    for para in voice_meta["paragraphs"]:
+    for p_idx, para in enumerate(voice_meta["paragraphs"], start=1):
         pid = para["para_id"]
         p_start = float(para["start"])
         p_end = float(para["end"])
+
+        # Reuse untouched paragraphs directly in incremental mode when timeline bounds didn't shift
+        if (
+            can_incremental
+            and p_idx not in only_para_set
+            and pid in prev_report_by_pid
+            and all(sid in prev_subs_by_seg for sid in para["seg_ids"])
+        ):
+            reused_items = [x for sid in para["seg_ids"] for x in prev_subs_by_seg[sid]]
+            if reused_items and abs(float(reused_items[0]["start"]) - p_start) <= 0.02 and abs(float(reused_items[-1]["end"]) - p_end) <= 0.02:
+                all_subtitles.extend(reused_items)
+                align_report.append(prev_report_by_pid[pid])
+                for sid in para["seg_ids"]:
+                    items = prev_subs_by_seg[sid]
+                    seg_timings[sid] = {
+                        "start": items[0]["start"],
+                        "end": items[-1]["end"],
+                        "duration": round(items[-1]["end"] - items[0]["start"], 3),
+                    }
+                continue
+
         chunk_metas = []
         for sid in para["seg_ids"]:
             s_info = script_by_id[sid]
@@ -269,7 +373,10 @@ def main() -> None:
                     "highlight": [kw for kw in highlights if kw in ch],
                 })
 
-        p_words = [w for w in whisper_words if p_start - 0.15 <= (w["start"] + w["end"]) / 2.0 <= p_end + 0.15]
+        if pid in para_words_override:
+            p_words = para_words_override[pid]
+        else:
+            p_words = [w for w in whisper_words if p_start - 0.15 <= (w["start"] + w["end"]) / 2.0 <= p_end + 0.15]
         asr_text = "".join(w["word"] for w in p_words)
         aligned, method, ratio = align_chunks_to_words(chunk_metas, p_start, p_end, p_words)
         all_subtitles.extend(aligned)
@@ -297,7 +404,7 @@ def main() -> None:
         "seg_timings": seg_timings,
         "subtitles": all_subtitles,
     }
-    (run_dir / "subtitles_aligned.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    aligned_out.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[whisper] Saved {len(all_subtitles)} subtitles in {elapsed:.2f}s", flush=True)
 
 

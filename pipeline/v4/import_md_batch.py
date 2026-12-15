@@ -29,50 +29,74 @@ def parse_markdown_scripts(md_path: pathlib.Path) -> list[dict]:
         line2 = m_l2.group(1).strip() if m_l2 else "这三个关键细节别忽略"
         tagline = m_tag.group(1).strip() if m_tag else "Baoyan / 985 / Research / Planning"
 
-        # Extract the 14 spoken lines marked 【露脸】/【空镜】/【结尾关注页】
+        # Extract spoken lines marked 【露脸】/【空镜】/【画中画】/【信息卡】/【结尾关注页】
         spoken_lines = []
         for raw_line in body.splitlines():
-            m = re.search(r"【(露脸|空镜|结尾关注页)】\s*(.+)$", raw_line.strip())
+            m = re.search(r"【(露脸|空镜|画中画|信息卡|结尾关注页)】\s*(.+)$", raw_line.strip())
             if m:
                 role, content = m.group(1), m.group(2).strip()
                 spoken_lines.append((role, content))
 
-        if len(spoken_lines) != 14:
-            raise ValueError(f"第 {num:02d} 条解析出 {len(spoken_lines)} 句（标准 4:6 需为 14 句）")
+        if len(spoken_lines) < 6:
+            raise ValueError(f"第 {num:02d} 条仅解析出 {len(spoken_lines)} 句，内容过短")
 
+        is_legacy_14 = len(spoken_lines) == 14
+        tier = "long" if len(spoken_lines) >= 36 else ("medium" if len(spoken_lines) >= 18 else "short")
         segments = []
+        role_map = {
+            "露脸": "avatar",
+            "画中画": "avatar_pip",
+            "空镜": "broll_full",
+            "信息卡": "info_card",
+            "结尾关注页": "avatar" if is_legacy_14 else "cta",
+        }
         for idx, (role, content) in enumerate(spoken_lines, start=1):
             sid = f"seg_{idx:02d}"
-            vtype = "avatar" if role in ("露脸", "结尾关注页") else "broll_full"
+            vtype = role_map.get(role, "broll_full")
             hl = [kw for kw in DEFAULT_HIGHLIGHT_HINTS if kw in content][:3]
             guide = None
-            if sid == "seg_03":
-                guide = "这三件事"
-            elif sid == "seg_04":
-                guide = "第一件事"
-            elif sid == "seg_07":
-                guide = "第二件事"
-            elif sid == "seg_10":
-                guide = "第三件事"
-            elif sid == "seg_14":
+            if is_legacy_14:
+                if sid == "seg_03":
+                    guide = "这三件事"
+                elif sid == "seg_04":
+                    guide = "第一件事"
+                elif sid == "seg_07":
+                    guide = "第二件事"
+                elif sid == "seg_10":
+                    guide = "第三件事"
+                elif sid == "seg_14":
+                    guide = "点击左下角关注"
+            elif idx == len(spoken_lines) or role == "结尾关注页":
                 guide = "点击左下角关注"
-            segments.append({
+            seg_obj = {
                 "id": sid,
                 "text": content,
                 "guide_text": guide,
                 "visual_type": vtype,
-                "broll_tags": hl if vtype == "broll_full" else [],
+                "broll_tags": hl if vtype in ("broll_full", "avatar_pip") else [],
                 "highlight": hl,
                 "est_duration_sec": round(len(content) / 5.5, 1),
-            })
+            }
+            if vtype == "info_card":
+                seg_obj["card_spec"] = {
+                    "template": "bullet_points",
+                    "kicker": "核心要点",
+                    "heading": content[:16],
+                    "items": [content[:30]],
+                }
+            segments.append(seg_obj)
 
-        results.append({
+        doc = {
             "topic_id": f"topic_{num:02d}",
             "title_recommended": {"id": "opt_1", "line1": line1, "line2": line2},
             "tagline": tagline,
             "segments": segments,
             "tts_text_full": "".join(s["text"] for s in segments),
-        })
+        }
+        if not is_legacy_14:
+            doc["schema_version"] = "v5.0"
+            doc["duration_tier"] = tier
+        results.append(doc)
     return results
 
 

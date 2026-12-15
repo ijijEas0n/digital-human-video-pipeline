@@ -22,7 +22,7 @@ FALLBACK_SETTINGS: dict[str, Any] = {
     "transcript_roots": [],
     "export_dir": "~/Desktop",
     "budgets": {
-        "single_video_cap_cny": 3.0,
+        "single_video_cap_cny": 5.0,
         "batch_cap_cny": 20.0,
         "rework_confirm_threshold_cny": 1.0,
     },
