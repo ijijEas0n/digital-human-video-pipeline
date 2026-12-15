@@ -158,6 +158,7 @@ export function OverviewPage({
   const [selectedTier, setSelectedTier] = useState<DurationTier>('short')
   const [mergeTopicsMode, setMergeTopicsMode] = useState(false)
   const [capacityCheck, setCapacityCheck] = useState<MaterialCapacityCheck | null>(null)
+  const [perTopicCapacity, setPerTopicCapacity] = useState<Record<string, MaterialCapacityCheck>>({})
   const [importName, setImportName] = useState('')
   const [importText, setImportText] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
@@ -563,26 +564,95 @@ export function OverviewPage({
   useEffect(() => {
     if (!createOpen || modalStep !== 'pick_topics' || !selectedTranscript || selectedTopicsList.length === 0) {
       setCapacityCheck(null)
+      setPerTopicCapacity({})
       return
     }
     if (selectedTier === 'short' && !mergeTopicsMode) {
       setCapacityCheck(null)
+      setPerTopicCapacity({})
       return
     }
     let cancelled = false
-    const checkList = mergeTopicsMode ? selectedTopicsList : [selectedTopicsList[0]]
-    api
-      .checkLivestreamCapacity(selectedTranscript, checkList, selectedTier)
-      .then((res) => {
-        if (!cancelled) setCapacityCheck(res)
+    if (mergeTopicsMode && selectedTopicsList.length >= 2) {
+      setPerTopicCapacity({})
+      api
+        .checkLivestreamCapacity(selectedTranscript, selectedTopicsList, selectedTier)
+        .then((res) => {
+          if (!cancelled) setCapacityCheck(res)
+        })
+        .catch(() => {
+          if (!cancelled) setCapacityCheck(null)
+        })
+    } else {
+      setCapacityCheck(null)
+      Promise.all(
+        selectedTopicsList.map((t) =>
+          api
+            .checkLivestreamCapacity(selectedTranscript, [t], selectedTier)
+            .then((res) => [t.topic_id, res] as const)
+            .catch(() => null)
+        )
+      ).then((entries) => {
+        if (cancelled) return
+        const map: Record<string, MaterialCapacityCheck> = {}
+        for (const e of entries) {
+          if (e) map[e[0]] = e[1]
+        }
+        setPerTopicCapacity(map)
       })
-      .catch(() => {
-        if (!cancelled) setCapacityCheck(null)
-      })
+    }
     return () => {
       cancelled = true
     }
   }, [createOpen, modalStep, selectedTranscript, selectedTopicsList, selectedTier, mergeTopicsMode])
+
+  const topicDisplayNumMap = useMemo(() => {
+    const m: Record<string, string> = {}
+    displayedTopics.forEach((t, idx) => {
+      m[t.topic_id] = String(idx + 1).padStart(2, '0')
+    })
+    return m
+  }, [displayedTopics])
+
+  const separateCapacitySummary = useMemo(() => {
+    if (mergeTopicsMode || selectedTier === 'short' || selectedTopicsList.length === 0) return null
+    const entries = selectedTopicsList
+      .map((t) => ({ topic: t, num: topicDisplayNumMap[t.topic_id] || t.topic_id, cap: perTopicCapacity[t.topic_id] }))
+      .filter((x): x is { topic: MotherTopic; num: string; cap: MaterialCapacityCheck } => Boolean(x.cap))
+    if (entries.length === 0) return null
+    if (entries.length === 1) {
+      const only = entries[0]
+      const tTitle = only.topic.topic_name || only.topic.title_line1 || only.topic.topic_id
+      return {
+        single: true as const,
+        status: only.cap.status,
+        label: `母料 ${only.num}《${tTitle.slice(0, 18)}${tTitle.length > 18 ? '…' : ''}》：`,
+        message: only.cap.message,
+        recommendedTier: only.cap.recommended_tier,
+        recommendedLabel: only.cap.recommended_label,
+      }
+    }
+    const ok = entries.filter((x) => x.cap.status === 'sufficient')
+    const tight = entries.filter((x) => x.cap.status === 'tight')
+    const ins = entries.filter((x) => x.cap.status === 'insufficient')
+    const worst: 'sufficient' | 'tight' | 'insufficient' =
+      ins.length > 0 ? 'insufficient' : tight.length > 0 ? 'tight' : 'sufficient'
+    const parts: string[] = []
+    if (ok.length > 0) parts.push(`${ok.length} 篇充足`)
+    if (tight.length > 0) parts.push(`${tight.length} 篇略紧（${tight.map((x) => x.num).join('、')}）`)
+    if (ins.length > 0) parts.push(`${ins.length} 篇偏薄（${ins.map((x) => x.num).join('、')}）`)
+    const sampleBad = ins[0] || tight[0]
+    return {
+      single: false as const,
+      status: worst,
+      label: `已选 ${entries.length} 个母料（分别生成 ${entries.length} 篇）：`,
+      message:
+        parts.join(' · ') +
+        (worst !== 'sufficient' ? ' — 各卡片已标具体字数，也可勾选上方「合并」把薄母料拼厚' : '，均可直接生成'),
+      recommendedTier: sampleBad?.cap.recommended_tier || selectedTier,
+      recommendedLabel: sampleBad?.cap.recommended_label || '短片 (~75秒)',
+    }
+  }, [mergeTopicsMode, selectedTier, selectedTopicsList, perTopicCapacity, topicDisplayNumMap])
 
   const handleStartAnalyze = async (force = false) => {
     if (!selectedTranscript) {
@@ -2093,6 +2163,25 @@ export function OverviewPage({
                                     已产出 {genCount} 条
                                   </span>
                                 )}
+                                {!mergeTopicsMode && selectedTier !== 'short' && sel.checked && perTopicCapacity[t.topic_id] && (
+                                  <span
+                                    title={perTopicCapacity[t.topic_id].message}
+                                    className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                                      perTopicCapacity[t.topic_id].status === 'sufficient'
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : perTopicCapacity[t.topic_id].status === 'tight'
+                                          ? 'bg-amber-100/80 text-amber-800'
+                                          : 'bg-red-50 text-red-700'
+                                    }`}
+                                  >
+                                    {perTopicCapacity[t.topic_id].status === 'sufficient'
+                                      ? '原话充足'
+                                      : perTopicCapacity[t.topic_id].status === 'tight'
+                                        ? '原话略紧'
+                                        : '原话偏薄'}{' '}
+                                    {perTopicCapacity[t.topic_id].evidence_chars}字
+                                  </span>
+                                )}
                               </div>
 
                               {(t.evidence_summary || t.hook) && (
@@ -2203,7 +2292,7 @@ export function OverviewPage({
                       )}
                     </div>
 
-                    {capacityCheck && (
+                    {mergeTopicsMode && capacityCheck && (
                       <div
                         className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
                           capacityCheck.status === 'sufficient'
@@ -2213,7 +2302,17 @@ export function OverviewPage({
                               : 'bg-red-50 text-red-700'
                         }`}
                       >
-                        <span>{capacityCheck.message}</span>
+                        <span>
+                          <strong className="font-semibold">
+                            合并已选 {selectedTopicsList.length} 个母料（
+                            {selectedTopicsList
+                              .slice(0, 5)
+                              .map((t) => topicDisplayNumMap[t.topic_id] || t.topic_id)
+                              .join('、')}
+                            {selectedTopicsList.length > 5 ? '…' : ''}）：
+                          </strong>
+                          {capacityCheck.message}
+                        </span>
                         {capacityCheck.status !== 'sufficient' && capacityCheck.recommended_tier !== selectedTier && (
                           <button
                             type="button"
@@ -2223,6 +2322,33 @@ export function OverviewPage({
                             改选{capacityCheck.recommended_label}
                           </button>
                         )}
+                      </div>
+                    )}
+
+                    {!mergeTopicsMode && separateCapacitySummary && (
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11.5px] ${
+                          separateCapacitySummary.status === 'sufficient'
+                            ? 'bg-emerald-50 text-emerald-800'
+                            : separateCapacitySummary.status === 'tight'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-red-50 text-red-700'
+                        }`}
+                      >
+                        <span>
+                          <strong className="font-semibold">{separateCapacitySummary.label}</strong>
+                          {separateCapacitySummary.message}
+                        </span>
+                        {separateCapacitySummary.status !== 'sufficient' &&
+                          separateCapacitySummary.recommendedTier !== selectedTier && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedTier(separateCapacitySummary.recommendedTier)}
+                              className="shrink-0 cursor-pointer rounded-full bg-white/90 px-2.5 py-0.5 font-medium text-[#161618] shadow-xs hover:bg-white"
+                            >
+                              改选{separateCapacitySummary.recommendedLabel}
+                            </button>
+                          )}
                       </div>
                     )}
                   </div>
