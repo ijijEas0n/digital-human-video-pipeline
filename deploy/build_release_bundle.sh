@@ -128,7 +128,8 @@ print("  [PASS] 安全与体积门禁全部通过（零成品视频、零克隆�
 PY
 
 OUT_TAR="$OUT_DIR/digital-human-studio-${TAG}.tar.gz"
-tar -czf "$OUT_TAR" -C "$STAGE" "digital-human-studio-${TAG}"
+find "$PKG_ROOT" -name '._*' -delete 2>/dev/null || true
+COPYFILE_DISABLE=1 tar --exclude='._*' --exclude='.DS_Store' -czf "$OUT_TAR" -C "$STAGE" "digital-human-studio-${TAG}"
 (cd "$OUT_DIR" && shasum -a 256 "$(basename "$OUT_TAR")" > "$(basename "$OUT_TAR").sha256")
 
 echo "[4/4] Release 归档已生成:"

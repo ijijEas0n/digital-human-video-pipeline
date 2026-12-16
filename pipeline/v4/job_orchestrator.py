@@ -1249,7 +1249,19 @@ class StudioJobManager:
 def _friendly_error_zh(stage: str, raw_error: str) -> str:
     low = raw_error.lower()
     if "balance" in low or "insufficient" in low or "余额" in raw_error:
-        return "外部服务余额不足，制作已暂停，充值后可从断点重试"
+        if "minimax" in low or stage == "audio":
+            return "MiniMax 语音合成余额不足，制作已暂停（未进入付费对口型）；前往「设置」→ MiniMax「去充值」充值后点「从断点重试」即可继续"
+        if "wavespeed" in low:
+            return "WaveSpeedAI 人物对口型余额不足，制作已暂停（已完成配音与已提交任务自动复用）；前往「设置」→ WaveSpeedAI「去充值」充值后点「从断点重试」即可继续"
+        if "runninghub" in low:
+            return "RunningHub 人物对口型余额不足，制作已暂停（已完成配音与已提交任务自动复用）；前往「设置」→ RunningHub「去充值」充值后点「从断点重试」即可继续"
+        if "atlas" in low:
+            return "Atlas Cloud 余额不足，请前往「设置」→ Atlas Cloud「去充值」充值后重试"
+        if "deepseek" in low:
+            return "DeepSeek 官方余额不足，请前往「设置」→ DeepSeek「去充值」充值后重试"
+        if stage == "lipsync":
+            return "人物对口型服务余额不足，制作已暂停；前往「设置」对应服务商充值后点「从断点重试」即可继续"
+        return "外部服务余额不足，制作已暂停，前往「设置」充值后可从断点重试"
     if stage == "audio":
         return f"配音或音频质检未通过（未进入付费对口型）：{raw_error}"
     if stage == "broll":

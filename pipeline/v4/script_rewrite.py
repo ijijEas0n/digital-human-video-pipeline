@@ -298,7 +298,22 @@ def suggest_selection_rewrite_options(
 
     generic_ban = {"更口语", "更精简", "更有冲击力", "优化表达", "更流畅", "更自然"}
     try:
-        res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=512)
+        if chat_fn is chat_json:
+            st_models = (load_studio_settings().get("models") or {}).get("script_selection_rewrite") or {}
+            use_provider = str(st_models.get("provider") or "deepseek")
+            use_model = str(st_models.get("model") or model)
+            fb_provider = str(st_models.get("fallback_provider") or ("atlascloud" if use_provider == "deepseek" else "deepseek"))
+            fb_model = str(st_models.get("fallback_model") or ("google/gemini-3.7-flash" if fb_provider == "atlascloud" else "deepseek-flash"))
+            res_json, meta = chat_json_provider(
+                [{"role": "user", "content": prompt}],
+                provider=use_provider,
+                model=use_model,
+                max_tokens=2048,
+                fallback_provider=fb_provider,
+                fallback_model=fb_model,
+            )
+        else:
+            res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=2048)
         raw_opts = (res_json or {}).get("options") if isinstance(res_json, dict) else None
         cleaned: list[dict[str, str]] = []
         seen_labels: set[str] = set(excl_set)
@@ -396,7 +411,22 @@ def rewrite_selection_candidate(
         f"【直播原话依据】\n{quotes_text}"
     )
 
-    res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
+    if chat_fn is chat_json:
+        st_models = (load_studio_settings().get("models") or {}).get("script_selection_rewrite") or {}
+        use_provider = str(st_models.get("provider") or "deepseek")
+        use_model = str(st_models.get("model") or model)
+        fb_provider = str(st_models.get("fallback_provider") or ("atlascloud" if use_provider == "deepseek" else "deepseek"))
+        fb_model = str(st_models.get("fallback_model") or ("google/gemini-3.7-flash" if fb_provider == "atlascloud" else "deepseek-flash"))
+        res_json, meta = chat_json_provider(
+            [{"role": "user", "content": prompt}],
+            provider=use_provider,
+            model=use_model,
+            max_tokens=4096,
+            fallback_provider=fb_provider,
+            fallback_model=fb_model,
+        )
+    else:
+        res_json, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
     replacement = str((res_json or {}).get("replacement") or "").strip()
     if not replacement:
         raise ValueError("模型未返回有效替换文本，请重试或换个说法")

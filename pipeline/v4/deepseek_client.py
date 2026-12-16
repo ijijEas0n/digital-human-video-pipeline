@@ -306,6 +306,13 @@ def chat_json_provider(
         if fallback_provider and fallback_model:
             use_provider = fallback_provider
             use_model = fallback_model
+    elif use_provider == "deepseek" and not read_provider_key("deepseek"):
+        if fallback_provider == "atlascloud" and fallback_model and read_provider_key("atlascloud"):
+            use_provider = "atlascloud"
+            use_model = fallback_model
+        elif read_provider_key("atlascloud"):
+            use_provider = "atlascloud"
+            use_model = "google/gemini-3.7-flash"
 
     if use_provider != "atlascloud":
         return chat_json(messages, model=use_model, max_tokens=max_tokens, timeout=timeout)

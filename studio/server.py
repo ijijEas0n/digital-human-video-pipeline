@@ -2944,15 +2944,20 @@ def verify_and_save_provider_key(req: VerifyAndSaveKeyReq) -> dict[str, Any]:
         clean_cand = chk["clean_key"]
         norm_note = chk.get("normalized_note") or ""
 
-    # Run live free read-only check in memory first (existing disk key stays untouched!)
+    # Run live free read-only check in memory first (existing disk key & status stay untouched!)
     eff_voice_id = req.voice_id.strip() if req.voice_id and req.voice_id.strip() else None
+    saved_voice_id = str(vp.get("voice_id") or "").strip()
+    is_testing_saved_config = (
+        clean_cand is None
+        and (pid != "minimax" or not eff_voice_id or eff_voice_id == saved_voice_id)
+    )
     res = verify_provider_key_live(
         pid,
         candidate_key=clean_cand,
         profile=profile,
         settings=settings,
         voice_id_override=eff_voice_id,
-        persist_status=(clean_cand is None),
+        persist_status=is_testing_saved_config,
     )
 
     saved = False

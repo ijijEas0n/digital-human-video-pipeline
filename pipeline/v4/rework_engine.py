@@ -1165,7 +1165,25 @@ def compile_natural_language_rework(
   ]
 }}"""
 
-    raw_res, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
+    if chat_fn is chat_json:
+        from .deepseek_client import chat_json_provider
+        from .studio_config import load_studio_settings
+
+        st_models = (load_studio_settings().get("models") or {}).get("rework_compiler") or {}
+        use_provider = str(st_models.get("provider") or "deepseek")
+        use_model = str(st_models.get("model") or model)
+        fb_provider = str(st_models.get("fallback_provider") or ("atlascloud" if use_provider == "deepseek" else "deepseek"))
+        fb_model = str(st_models.get("fallback_model") or ("google/gemini-3.7-flash" if fb_provider == "atlascloud" else "deepseek-flash"))
+        raw_res, meta = chat_json_provider(
+            [{"role": "user", "content": prompt}],
+            provider=use_provider,
+            model=use_model,
+            max_tokens=4096,
+            fallback_provider=fb_provider,
+            fallback_model=fb_model,
+        )
+    else:
+        raw_res, meta = chat_fn([{"role": "user", "content": prompt}], model=model, max_tokens=4096)
     raw_items = (raw_res or {}).get("items") or []
     if not raw_items:
         raw_items = [{

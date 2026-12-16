@@ -41,6 +41,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
+@pytest.fixture(autouse=True)
+def _isolate_install_registry(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent pytest runs from polluting ~/.config/digital-human-studio/installs.json."""
+    monkeypatch.setenv("DSH_INSTALL_REGISTRY", str(tmp_path / "test_installs.json"))
+
+
 def _make_wav(path: pathlib.Path, duration_sec: float = 0.6, sr: int = 16000) -> pathlib.Path:
     n = max(1, int(sr * duration_sec))
     t = np.linspace(0, duration_sec, n, endpoint=False)
@@ -1342,6 +1348,123 @@ def test_round3_independent_verification_closures(tmp_path: pathlib.Path, monkey
     r_imp = client.post("/api/video/transcripts/import", data={"live_name": "r3_managed_test", "content": sample_txt})
     assert r_imp.status_code == 200, r_imp.text
     assert r_imp.json()["transcript"]["is_managed"] is True
+
+
+def test_live_e2e_hardening_closures(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """Regression coverage for bugs caught during live paid E2E verification (LIVE-04..08)."""
+    from fastapi.testclient import TestClient
+    import pipeline.v4.deepseek_client as dc
+    import pipeline.v4.job_orchestrator as jo
+    import pipeline.v4.provider_verify as pv
+    import pipeline.v4.script_rewrite as sr
+    import studio.server as srv
+
+    dsh_home = tmp_path / "live_e2e_home"
+    (dsh_home / "data" / "config").mkdir(parents=True)
+    monkeypatch.setenv("DSH_HOME", str(dsh_home))
+    monkeypatch.setenv("DSH_DATA_DIR", str(dsh_home / "data"))
+    monkeypatch.setenv("DSH_RUNTIME_DIR", str(dsh_home / "app" / "runtime"))
+    monkeypatch.setenv("DSH_ISOLATED_SECRETS", "1")
+
+    # LIVE-04: Probing an unsaved nonexistent MiniMax voice_id MUST NOT clobber cached verified status
+    pv.write_provider_secret_atomic("minimax", "sk-api-valid-test-minimax-token-1234567890")
+    pv.save_provider_status_entry(
+        "minimax",
+        {"ok": True, "status_code": "ok", "message": "已核验可用", "saved_unverified": False},
+        "sk-api-valid-test-minimax-token-1234567890",
+        profile={"lipsync_provider": "wavespeed"},
+        settings={},
+        voice_id_override="baoyan_xuejie_clean_v4",
+    )
+    called_persist: list[bool] = []
+
+    def _fake_verify_live(pid, candidate_key=None, profile=None, settings=None, voice_id_override=None, persist_status=True):
+        called_persist.append(bool(persist_status))
+        return {
+            "ok": False,
+            "provider": pid,
+            "status_code": "model_or_resource_unavailable",
+            "message": f"音色 {voice_id_override} 不在账号下",
+            "voices": [{"voice_id": "baoyan_xuejie_clean_v4", "name": "baoyan_xuejie_clean_v4"}],
+            "voice_found": False,
+        }
+
+    srv = importlib.reload(srv)
+    monkeypatch.setattr(srv, "verify_provider_key_live", _fake_verify_live)
+    client = TestClient(srv.app)
+    r_probe = client.post(
+        "/api/video/config/verify-and-save",
+        json={"provider": "minimax", "voice_id": "wrong_voice_999", "save_if_valid": False},
+    )
+    assert r_probe.status_code == 200
+    assert r_probe.json()["ok"] is False
+    assert called_persist == [False], "Probing an unsaved candidate voice_id MUST pass persist_status=False!"
+    # Cached verified status for saved voice remains intact!
+    st_after = pv.get_cached_provider_status("minimax", "sk-api-valid-test-minimax-token-1234567890", profile={"lipsync_provider": "wavespeed"}, settings={})
+    assert st_after["ok"] is True
+
+    # LIVE-05: suggest_selection_rewrite_options uses max_tokens >= 2048 so thinking models don't truncate JSON
+    seen_max_tokens: list[int] = []
+
+    def _fake_chat(msgs, model=None, max_tokens=512):
+        seen_max_tokens.append(int(max_tokens))
+        return (
+            {
+                "options": [
+                    {"label": "补下保去向", "instruction": "补原话下保去向不编造", "hint": "更有细节"},
+                    {"label": "拆短句断句", "instruction": "拆成两句更顺口", "hint": "更好念"},
+                    {"label": "强化反差感", "instruction": "点出直保难度反差", "hint": "更抓耳"},
+                ]
+            },
+            {"est_cny": 0.005},
+        )
+
+    sc_demo = {
+        "segments": [
+            {"id": "seg_01", "text": "想保研冲名校搞算法，先搞懂学院规则。", "visual_type": "avatar"},
+            {"id": "seg_02", "text": "现在计算机保研下保严重，排名靠前也很难直保。", "visual_type": "broll_full"},
+        ]
+    }
+    res_sug = sr.suggest_selection_rewrite_options(
+        script=sc_demo,
+        seg_id="seg_02",
+        start_offset=0,
+        end_offset=11,
+        expected_span="现在计算机保研下保严重",
+        chat_fn=_fake_chat,
+    )
+    assert res_sug["source"] == "ai"
+    assert seen_max_tokens and seen_max_tokens[0] >= 2048
+
+    # LIVE-06: chat_json_provider falls back deepseek -> atlascloud for 3-key customers without DeepSeek
+    monkeypatch.setattr(dc, "read_provider_key", lambda pid: "apikey-atlas-only-valid-12345" if pid == "atlascloud" else "")
+    atlas_called: list[str] = []
+
+    def _fake_atlas(msgs, model="google/gemini-3.7-flash", max_tokens=2048, timeout=120):
+        atlas_called.append(model)
+        return {"content": '{"ok": true}', "est_cny": 0.002, "model": model, "provider": "atlascloud"}
+
+    monkeypatch.setattr(dc, "atlas_chat_completion", _fake_atlas)
+    parsed, meta = dc.chat_json_provider(
+        [{"role": "user", "content": "hi"}],
+        provider="deepseek",
+        model="deepseek-flash",
+        fallback_provider="atlascloud",
+        fallback_model="google/gemini-3.7-flash",
+    )
+    assert parsed == {"ok": True} and atlas_called == ["google/gemini-3.7-flash"]
+
+    # LIVE-07: _friendly_error_zh names exact provider on insufficient balance
+    assert "MiniMax" in jo._friendly_error_zh("audio", "MiniMax error: {'status_code': 1008, 'status_msg': 'insufficient balance'}")
+    assert "WaveSpeedAI" in jo._friendly_error_zh("lipsync", "WaveSpeed HTTP 402 insufficient balance")
+    assert "RunningHub" in jo._friendly_error_zh("lipsync", "RunningHub 余额不足")
+
+    # LIVE-08: Concurrent WaveSpeedAI account balance delta MUST NOT inflate deterministic per-chunk ledger cost
+    import pipeline.v4.step_lipsync as sl
+    src_txt = pathlib.Path(sl.__file__).read_text(encoding="utf-8")
+    assert "0.6 * total_usd <= actual_usd_delta <= 1.4 * total_usd" not in src_txt
+    assert "if total_usd <= 0.001 and actual_usd_delta > 0.001:" in src_txt
+
 
 
 

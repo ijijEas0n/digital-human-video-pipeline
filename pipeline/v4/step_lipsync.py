@@ -1244,12 +1244,10 @@ def run_lipsync_step(
         if lipsync_provider == "wavespeed":
             ws_bal_after = ws_get_balance(api_key)
             actual_usd_delta = round(max(0.0, ws_bal_before - ws_bal_after), 4)
-            # Prefer per-chunk deterministic ledger sum so concurrent WaveSpeed jobs never cross-contaminate billing;
-            # only adopt exact balance delta when it is close to chunk-sum (within 0.6x–1.4x, indicating single-job run)
-            if total_usd > 0.001 and 0.6 * total_usd <= actual_usd_delta <= 1.4 * total_usd:
-                total_usd = actual_usd_delta
-                total_money = round(actual_usd_delta * usd_to_cny, 4)
-            elif total_usd <= 0.001 and actual_usd_delta > 0.001:
+            # Authoritatively use per-chunk deterministic ledger sum when available so concurrent
+            # WaveSpeed jobs on the same account NEVER cross-contaminate per-video cost accounting.
+            # Only fall back to account-wide balance delta when per-chunk sum is unavailable.
+            if total_usd <= 0.001 and actual_usd_delta > 0.001:
                 total_usd = actual_usd_delta
                 total_money = round(actual_usd_delta * usd_to_cny, 4)
             status_after: dict[str, Any] = {"data": {"remainMoney": round(ws_bal_after * usd_to_cny, 2), "remainUsd": ws_bal_after}}
